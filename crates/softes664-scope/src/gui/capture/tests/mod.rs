@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+// SPDX-License-Identifier: Apache-2.0
+// softes664-scope: capture and visualization tool of softes664
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Instant;
+
+use super::machine::{Asked, Channel, EndSystem, Line, Tone};
+use super::own::{Found, Own, Taken};
+use super::steady::Steady;
+use super::*;
+use crate::agent::tcpdump::test_bins;
+use crate::remote::address::Address;
+use crate::remote::client::{self, CaptureTable, Request};
+use crate::remote::proto::{
+    self, Event, FileInfo, Finished, Network, Outcome, PortInfo, Running, Start, TableInfo,
+};
+use crate::test_data::table_of;
+
+mod chooser;
+mod count;
+mod dialog;
+mod live;
+mod machine;
+mod origin;
+mod own;
+mod stalled;
+pub(in crate::gui) mod states;
+mod table_list;
+mod table_search;
+mod words;
+mod worker;
+
+fn data(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(name)
+}
+
+const ADDRESS: &str = "unix:///run/agent.sock";
+const FILE: &str = "20261211T101500Z-es-1.scope.pcapng";
+
+fn port(name: &str, end_system: &str, net: Network, link: bool) -> PortInfo {
+    PortInfo {
+        name: name.into(),
+        end_system: end_system.into(),
+        network: net,
+        link,
+    }
+}
+
+/// `es-1` with channels B and A in the order of the file, between them `es-2` with channel A.
+fn ports() -> Vec<PortInfo> {
+    vec![
+        port("eth2", "es-1", Network::B, true),
+        port("eth3", "es-2", Network::A, true),
+        port("eth1", "es-1", Network::A, true),
+    ]
+}
+
+fn table_info(path: &str, mtime: i64) -> TableInfo {
+    TableInfo {
+        path: path.into(),
+        size: 10,
+        mtime,
+    }
+}
+
+fn tables() -> Vec<TableInfo> {
+    vec![table_info("/w/new.bin", 9), table_info("/w/old.bin", 1)]
+}
+
+/// A dialog that connects to [`ADDRESS`].
+fn connecting() -> Machine {
+    let mut m = Machine::new(Ok(PathBuf::from("/out")));
+    m.address = ADDRESS.into();
+    m.connect().unwrap();
+    m
+}
+
+/// The agent has answered: its lists, and what became of the own capture.
+fn answer(m: &mut Machine, found: Found) {
+    m.on(Report::Connected {
+        ports: ports(),
+        tables: tables(),
+        taken: Vec::new(),
+        found,
+    });
+}
+
+/// No own capture was found.
+fn nothing() -> Found {
+    Found::Nothing(Vec::new())
+}
+
+/// The own capture `running` was found, in the reservation `r-1`.
+fn found(running: Running) -> Found {
+    found_at(running, Steady::now())
+}
+
+/// [`found`] by a command sent at `heard`.
+fn found_at(running: Running, heard: Steady) -> Found {
+    let id = "r-1".into();
+    Found::Running {
+        id,
+        running,
+        heard,
+        stopping: false,
+    }
+}
+
+/// The End System `end_system` in use by alice@laptop.
+fn taken_by_alice(end_system: &str) -> Taken {
+    Taken {
+        end_system: end_system.into(),
+        by: Some(("alice@laptop".into(), "board test".into())),
+    }
+}
+
+fn connected() -> Machine {
+    let mut m = connecting();
+    answer(&mut m, nothing());
+    m
+}
+
+fn good_table(mbps: u32) -> Box<CaptureTable> {
+    Box::new(CaptureTable::decode(table_of(mbps)).unwrap())
+}
+
+/// `es-1` with both channels and a table of the machine, read: ready to start.
+fn ready() -> Machine {
+    let mut m = connected();
+    m.choose_end_system("es-1");
+    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    m
+}
+
+/// Chooses the table at `path` of the capture machine, whose reading gives `read`.
+fn choose_table(m: &mut Machine, path: &str, read: Result<Box<CaptureTable>, Vec<Line>>) {
+    let path = path.to_owned();
+    assert_eq!(m.choose_table(&path), Job::Table { path: path.clone() });
+    m.on(Report::Table { path, read });
+}
+
+/// The capture [`FILE`] of `es-1` after `elapsed_ms`, with `frames` on each of its ports.
+fn running(elapsed_ms: u64, frames: u64, errors: &[&str]) -> Running {
+    Running {
+        file: FILE.into(),
+        end_system: "es-1".into(),
+        ports: vec!["eth1".into(), "eth2".into()],
+        elapsed_ms,
+        frames: [("eth1".to_owned(), frames), ("eth2".to_owned(), frames)].into(),
+        bytes: frames * 100,
+        errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+    }
+}
+
+/// The own capture that a former run of the viewer started, taken up.
+fn resumed() -> Machine {
+    let mut m = connecting();
+    answer(&mut m, found(running(65_000, 500, &[])));
+    m
+}
+
+/// What a [`Job::Start`] asks for.
+fn start_job(m: &mut Machine) -> Asked {
+    match m.start() {
+        Some(Job::Start(asked)) => *asked,
+        job => panic!("{job:?}"),
+    }
+}
+
+/// The agent has reserved `es-1` as `id`.
+fn reserved(id: &str) -> Report {
+    reserved_at(id, Steady::now())
+}
+
+/// [`reserved`] by a command sent at `heard`.
+fn reserved_at(id: &str, heard: Steady) -> Report {
+    let own = Own {
+        id: id.into(),
+        end_system: "es-1".into(),
+        file: None,
+    };
+    Report::Reserved { own, heard }
+}
+
+/// How an agent refuses a `reserve` with a field that it does not know, as one of an older version
+/// does `resumable`.
+fn refusal_of_an_older_agent() -> Event {
+    let reserve = r#"{"cmd":"reserve","end_systems":["es-1"],"who":"w","why":"y","newer":true}"#;
+    proto::parse_command(reserve).expect_err("an unknown field")
+}
+
+/// One line of an error.
+fn error(text: &str) -> Vec<Line> {
+    vec![Line::error(text)]
+}
+
+/// The texts of `lines`.
+fn texts_of(lines: &[Line]) -> Vec<&str> {
+    lines.iter().map(|l| l.text.as_str()).collect()
+}
+
+/// What stands under the address now, a time that counts written as `0:ss`.
+fn told(m: &Machine) -> Vec<String> {
+    let lines = m.lines(Steady::now()).into_iter();
+    lines
+        .map(|l| match l.text.split_once(" in 0:") {
+            Some((before, after)) if l.tone == Tone::Strong => {
+                let (seconds, rest) = after.split_at(2);
+                assert!((1..60).contains(&seconds.parse().unwrap()), "{}", l.text);
+                format!("{before} in 0:ss{rest}")
+            }
+            _ => l.text,
+        })
+        .collect()
+}
+
+/// The agent has started the capture [`FILE`] in the reservation `r-1`.
+fn begun(m: &mut Machine) {
+    m.on(reserved("r-1"));
+    m.on(Report::Started { file: FILE.into() });
+}

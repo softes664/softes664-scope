@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Example systemd unit of the capture agent: copy it to /etc/systemd/system/. docs/agent-service.md
+# tells how to install the service and what each right is for.
+
+[Unit]
+Description=Capture agent of softes664-scope
+# At a shutdown the agent is then stopped before the network is taken down.
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/softes664-scope agent
+
+# The socket belongs to this group: its members may use the agent.
+User=softes664-scope
+Group=softes664-scope
+
+# CAP_NET_RAW: record the frames. CAP_NET_ADMIN: set the speed of a card, switch it on and off, and
+# turn on its hardware time stamps.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+
+# /run/softes664-scope, for the socket, and /var/lib/softes664-scope, for tables and captures.
+RuntimeDirectory=softes664-scope
+RuntimeDirectoryMode=0750
+StateDirectory=softes664-scope
+
+# The end goes to the agent alone, which ends its tcpdumps itself, finishes the files and puts the
+# cards back, one End System after another: up to about 24 s each on a stalled disk. 180 s are
+# enough for 6 End Systems; raise it for more.
+KillMode=mixed
+TimeoutStopSec=180
+
+Restart=on-failure
+# Exit code 2: the configuration file is refused. It would be refused again.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

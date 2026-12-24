@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-unknown-linux-musl"]

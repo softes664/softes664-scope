@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[package]
+name = "softes664-scope"
+description = "Viewer of softes664 End System captures against the configuration table schedule"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["gui"]
+gui = [
+    "dep:eframe",
+    "dep:egui",
+    "dep:rfd",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+]
+
+[dependencies]
+scope-core.workspace = true
+scope-file.workspace = true
+clap.workspace = true
+eframe = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+signal-hook.workspace = true
+base64.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-app-kit = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+
+[dev-dependencies]
+assert_cmd.workspace = true
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+egui_system_font_provider = "0.38"
+predicates.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { workspace = true, features = ["NSArray", "NSDate", "NSRunLoop"] }
+
+# AppKit's menus need the main thread, which the tests of the harness do not run on.
+[[test]]
+name = "edit_menu"
+harness = false
+
+[[example]]
+name = "touch_spike"
+required-features = ["gui"]
+
+[lints]
+workspace = true

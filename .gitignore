@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+/target
+# local bench configuration (see the bench/*.example.toml files)
+/bench/bench.toml
+/bench/agent.toml
+/bench/leak-extra.txt

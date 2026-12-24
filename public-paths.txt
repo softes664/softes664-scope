@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The public part of this repository: what the open copy holds, and nothing else.
+#
+# One entry per line; '#' starts a comment line. An entry ending in '/' opens that whole folder,
+# recursively. Any other entry names one file, at the root or below it. Everything not listed is
+# closed, so a new file outside the listed folders stays closed until a commit lists it here.
+# tools/open-copy.sh builds the open tree from a commit's tracked files and refuses an entry that
+# the commit does not track, a duplicate, an entry inside a folder entry and one that is not a
+# canonical relative path.
+
+# Folders (whole)
+.github/
+assets/
+crates/scope-core/
+crates/scope-decode/
+crates/scope-file/
+crates/softes664-scope/
+docs/release-notes/
+tests/
+tools/sender/
+
+# User docs, one by one; the rest of docs/ stays closed
+docs/agent-protocol.md
+docs/agent-service.md
+docs/fault-scenarios.md
+docs/file-format.md
+docs/guide.md
+docs/info-json.md
+docs/trio-format.md
+
+# The agent's example configuration and systemd unit
+packaging/agent.toml
+packaging/softes664-scope-agent.service
+
+# Bench examples; the bench's own configuration (bench/*.toml) stays closed
+bench/bench.example.toml
+
+# Scripts, one by one
+tools/about.hbs
+tools/about.toml
+tools/archive-readme.txt
+tools/archive.sh
+tools/bench-lib.sh
+tools/bench-smoke.sh
+tools/bench-target.sh
+tools/build-agent.sh
+tools/deploy-agent.sh
+tools/deploy-disk-full-check.sh
+tools/disk-full-check.sh
+tools/header-check.sh
+tools/leak-patterns.txt
+tools/leak-scan.sh
+tools/module-size.sh
+tools/render-dialog.sh
+tools/render-view.sh
+tools/open-copy.sh
+tools/scenario-bench.sh
+tools/test-agent-build.sh
+tools/test-agent.sh
+tools/test-archive.sh
+tools/test-bench-target.sh
+tools/test-header-check.sh
+tools/test-module-size.sh
+tools/test-open-copy.sh
+tools/test-scenario-bench.sh
+tools/test-sender.sh
+tools/test-verify.sh
+tools/test-workflow.sh
+tools/verify.sh
+
+# Root files
+.editorconfig
+.gitignore
+CITATION.cff
+CONTRIBUTING.md
+Cargo.lock
+Cargo.toml
+LICENSE
+NOTICE
+README.md
+THIRD-PARTY-NOTICES.md
+clippy.toml
+deny.toml
+public-paths.txt
+rust-toolchain.toml
+rustfmt.toml

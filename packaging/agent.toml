@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Example configuration of the capture agent: copy it to /etc/softes664-scope/agent.toml and list
+# the capture ports of the host. The agent reads it once, at its start.
+# `softes664-scope agent --config FILE --check` checks a file without starting the agent.
+
+# The keys below show their defaults. Every path is absolute.
+#socket = "/run/softes664-scope/agent.sock"
+#data_dir = "/var/lib/softes664-scope"
+#tcpdump = "/usr/bin/tcpdump"
+
+# Folders of configuration tables besides `tables` in the data folder; `*` and `?` match within one
+# path component, e.g. ["/srv/builds/*/tables"].
+#table_roots = []
+
+# One entry per capture port: the host's interface, the End System it is cabled to, and the network
+# ("A" or "B") of that cable. An End System has at most one port per network.
+[[port]]
+name = "cap0"
+end_system = "es-1"
+network = "A"
+
+[[port]]
+name = "cap1"
+end_system = "es-1"
+network = "B"

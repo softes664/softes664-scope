@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+cff-version: 1.2.0
+title: "softes664-scope"
+message: "If you use softes664-scope, please cite the software."
+type: software
+abstract: "A desktop viewer for captures of an ARINC 664 Part 7 End System against the schedule of its configuration table, with a capture agent for the capture host."
+authors:
+  - family-names: Tarandevich
+    given-names: Konstantin
+version: 0.1.0
+license: Apache-2.0
+repository-code: "https://github.com/softes664/softes664-scope"

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Stable options only; the widths are the defaults the code is written to.
+edition = "2024"
+style_edition = "2024"
+max_width = 100

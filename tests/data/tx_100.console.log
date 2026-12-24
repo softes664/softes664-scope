@@ -1,0 +1,30 @@
+board-run: board lock /srv/scope/board-run.lock taken
+board-run: no U-Boot prompt, power-cycling the board
+board-run: loaded es_tx_run.bin, 40969 bytes at 0x10800000
+board-run: loaded table tx_100.bin, 1752 bytes at 0x11000000
+go 0x10800000
+## Starting application at 0x10800000 ...
+
+es_tx_run: TX core bench image
+
+### softes664 report code=0x000001e1 detail=0x00000000
+es_tx_run: started
+es_tx_run: link ms_ticks=0x00570312
+es_tx_run: run tpm=0x00000bb8 speed=0x00000064 periods=0x00000028 first_sched=0x00b3ab5f last_sched=0x019ddc7f refused=0x00000001
+es_tx_run: net net=0x00000000 starts=0x000008c0 late_max=0x0000001d lb=0x00000249 late_over=0x00000000 dropped=0x00000000 other_rc=0x00000000
+es_tx_run: tx net=0x00000000 spacing=0x00000000 late=0x00000000 held=0x00000000 unavailable=0x00000001 refused=0x00000000 not_sent=0x00000000 tx_errors=0x00000000 lost=0x00000000
+es_tx_run: net net=0x00000001 starts=0x00000000 late_max=0x00000000 lb=0x00000072 late_over=0x00000000 dropped=0x00000000 other_rc=0x00000000
+es_tx_run: tx net=0x00000001 spacing=0x00000000 late=0x00000000 held=0x00000000 unavailable=0x00000000 refused=0x00000000 not_sent=0x00000000 tx_errors=0x00000000 lost=0x00000000
+es_tx_run: vl vl=0x00000000 starts_a=0x00000280 starts_b=0x00000000 dropped=0x00000000 not_sent_a=0x00000000 skipped_a=0x00000000
+es_tx_run: vl vl=0x00000001 starts_a=0x00000140 starts_b=0x00000000 dropped=0x00000000 not_sent_a=0x00000000 skipped_a=0x00000000
+es_tx_run: vl vl=0x00000002 starts_a=0x00000500 starts_b=0x00000000 dropped=0x00000001 not_sent_a=0x00000000 skipped_a=0x00000001
+es_tx_run: sched late=0x00000000 repeated_late=0x00000000 arm_late=0x00000000 spurious=0x00000000 overrun=0x00000000 le=0x00000249
+es_tx_run: port port=0x00000000 written=0x00000141 overflow=0x00000000 error=0x00000000
+es_tx_run: port port=0x00000001 written=0x00000141 overflow=0x00000000 error=0x00000000
+es_tx_run: port port=0x00000002 written=0x00000288 overflow=0x0000caa0 error=0x00000000
+es_tx_run: main largest_step=0x00000642 degraded=0x00000000 lost=0x00000000 latched=0x00000000
+es_tx_run: done
+
+### softes664 exit rc=0x00000000
+board-run: board powered off
+

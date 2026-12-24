@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Clippy's default limits for function length and cognitive complexity; fixed, never raised.
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25
+
+# The blocking dialogs of rfd run an event loop of their own inside the window's event handler: on
+# macOS the next window event then ends the program.
+disallowed-types = [
+    { path = "rfd::FileDialog", reason = "blocks the event loop and aborts on macOS; use gui::chooser::Chooser" },
+    { path = "rfd::MessageDialog", reason = "blocks the event loop and can abort on macOS; show the message in the window" },
+]

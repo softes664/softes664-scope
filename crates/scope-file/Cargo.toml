@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[package]
+name = "scope-file"
+description = "Capture files of softes664-scope: classic pcap, our pcapng and the old trio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+scope-core.workspace = true
+scope-decode.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+# Its tests (argument handling, exit codes, the files written) run with the crate's.
+[[example]]
+name = "gen_scenario"
+test = true
+
+[lints]
+workspace = true

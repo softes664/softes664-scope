@@ -1,0 +1,506 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Fault scenarios: a base schedule from the configuration table plus the faults of each scenario,
+# and the warnings scope shows on its synthetic capture (keys of docs/info-json.md).
+#
+# An ID is never reused for other faults; a scenario changes only with a new version. `nth` counts
+# a VL's frames on one network from 0 in the base schedule. Faults sit after the first period, over
+# which the channels are phased: VL 17 from frame 16, VL 18 from 8, VL 19 from 32. VL 19 message k
+# is frames 2k (first fragment) and 2k+1. Clause numbers are of ARINC 664 Part 7.
+
+[defaults]
+table = "synth:tx_100_ab"
+periods = 4
+
+[[scenario]]
+id = "FS-01"
+version = 1
+title = "No fault: the base schedule on A and B"
+clause = "-"
+es_counter = "none"
+scope = {}
+
+[[scenario]]
+id = "FS-02"
+version = 1
+title = "Frame on A only: the copy on B is missing"
+clause = "3.2.6.2.2"
+es_counter = "none (redundancy management delivers the A copy)"
+faults = [{ kind = "drop", net = "B", vl = 17, nth = 20 }]
+scope = { copy_missing = 1 }
+
+[[scenario]]
+id = "FS-03"
+version = 1
+title = "Frame on B only: the copy on A is missing"
+clause = "3.2.6.2.2"
+es_counter = "none (redundancy management delivers the B copy)"
+faults = [{ kind = "drop", net = "A", vl = 17, nth = 20 }]
+scope = { copy_missing = 1 }
+
+[[scenario]]
+id = "FS-04"
+version = 1
+title = "Frame lost on both networks"
+clause = "3.2.6.2.1"
+es_counter = "none (one lost frame is accepted)"
+faults = [{ kind = "drop", net = "both", vl = 17, nth = 20 }]
+scope = { missing = 2 }
+
+[[scenario]]
+id = "FS-05"
+version = 1
+title = "Copy on B 100 us before its copy on A"
+clause = "3.2.6.2.2"
+es_counter = "none"
+faults = [{ kind = "shift", net = "B", vl = 18, nth = 10, ns = -100_000 }]
+# The other B frames read up to 100 us late against the moved one, within the
+# allowed jitter.
+scope = {}
+
+[[scenario]]
+id = "FS-06"
+version = 1
+title = "Copies 600 us apart, over the 0.5 ms the sender may leave between them"
+clause = "3.2.6.1"
+es_counter = "none"
+faults = [{ kind = "shift", net = "B", vl = 18, nth = 10, ns = -600_000 }]
+scope = { copy_skew = 1 }
+
+[[scenario]]
+id = "FS-07"
+version = 1
+title = "Copies 4.9 ms apart, within a SkewMax of 5 ms"
+clause = "3.2.6.2.2"
+es_counter = "none (SkewMax of 5 ms assumed)"
+faults = [{ kind = "shift", net = "B", vl = 18, nth = 10, ns = -4_900_000 }]
+scope = { copy_skew = 1 }
+
+[[scenario]]
+id = "FS-08"
+version = 1
+title = "Copies 5.1 ms apart, beyond a SkewMax of 5 ms"
+clause = "3.2.6.2.2"
+es_counter = "delivered twice (SkewMax of 5 ms assumed)"
+faults = [{ kind = "shift", net = "B", vl = 18, nth = 10, ns = -5_100_000 }]
+scope = { copy_skew = 1 }
+gap = "SkewMax is not known to scope"
+
+[[scenario]]
+id = "FS-09"
+version = 1
+title = "Frame on A 220 us after its slot"
+clause = "3.2.4.3"
+es_counter = "none"
+faults = [{ kind = "shift", net = "A", vl = 17, nth = 20, ns = 220_000 }]
+scope = { late = 1 }
+
+[[scenario]]
+id = "FS-10"
+version = 1
+title = "Extra frame 500 us after its predecessor, within one BAG, on both networks"
+clause = "3.2.2"
+es_counter = "none (BAG policing is the switch's)"
+faults = [{ kind = "extra", net = "both", vl = 17, after_nth = 20, ns = 500_000 }]
+# The added frame (SN 21 at 162.5 ms) has no slot on either network: unmatched on A and on B.
+# The VL's later frames carry SNs and IPv4 identifications one higher alike on A and B, so their
+# copies still pair.
+scope = { unmatched = 2 }
+
+[[scenario]]
+id = "FS-11"
+version = 1
+title = "Frame on A carries an unknown VL ID in its destination MAC"
+clause = "3.2.5.1, 3.4.1.1"
+es_counter = "filter: unknown VL"
+faults = [{ kind = "dst_vl", net = "A", vl = 17, nth = 20, to = 99 }]
+scope = { unmatched = 1, copy_missing = 1 }
+
+[[scenario]]
+id = "FS-12"
+version = 1
+title = "Frame on A whose source MAC names network B"
+clause = "3.2.5.2"
+es_counter = "filter: source MAC"
+faults = [{ kind = "src_mac", net = "A", vl = 17, nth = 20, byte = 5, value = 0x40 }]
+# The frame (SN 20 at 162 ms) is the one on port A naming B: networks_mixed on A, once. It still
+# fills its slot on A.
+scope = { networks_mixed = 1 }
+
+[[scenario]]
+id = "FS-13"
+version = 2
+title = "Frame on A with a changed constant field in its source MAC"
+clause = "3.2.5.2"
+es_counter = "filter: source MAC"
+faults = [{ kind = "src_mac", net = "A", vl = 17, nth = 20, byte = 1, value = 0x55 }]
+# Frame 20 on A has the source MAC 02:55:00:...: the second byte of the constant field is not 0,
+# source_mac. The frame keeps its slot and its copy.
+scope = { source_mac = 1 }
+
+[[scenario]]
+id = "FS-14"
+version = 1
+title = "Capture ports swapped: A's frames on the port set as B and back"
+clause = "3.2.5.2"
+es_counter = "filter: source MAC"
+swap_ports = true
+scope = { port_network_differs = 2 }
+
+[[scenario]]
+id = "FS-15"
+version = 1
+title = "VL on network A only, one of its frames also sent on B"
+clause = "3.2.6.2.2, 3.4.1.1"
+es_counter = "filter: network"
+faults = [
+    { kind = "vl_networks", vl = 17, networks = "A" },
+    { kind = "wrong_net", vl = 17, nth = 20, to = "B" },
+]
+# The frame sent on B (SN 20 at 162 ms) has no slot there, the VL being on A only: unmatched on B.
+scope = { unmatched = 1 }
+
+[[scenario]]
+id = "FS-16"
+version = 1
+title = "One frame lost on A: the next SN on A is PSN+2"
+clause = "3.2.6.2.1"
+es_counter = "none (accepted)"
+faults = [{ kind = "drop", net = "A", vl = 17, nth = 20 }]
+scope = { copy_missing = 1 }
+
+[[scenario]]
+id = "FS-17"
+version = 2
+title = "Two frames lost on A: the next SN on A is PSN+3"
+clause = "3.2.6.2.1"
+es_counter = "integrity error A"
+faults = [{ kind = "drop", net = "A", vl = 17, nth = 20, count = 2 }]
+# The two empty slots on A are filled on B: copy_missing on A, twice. Frame 22 on A (SN 22) follows
+# SN 19, outside the receiver's window: sn_rejected.
+scope = { copy_missing = 2, sn_rejected = 1 }
+
+[[scenario]]
+id = "FS-18"
+version = 2
+title = "SN repeated on A"
+clause = "3.2.6.2.1"
+es_counter = "integrity error A"
+# Frame 21 carries frame 20's SN.
+faults = [{ kind = "sn", net = "A", vl = 17, nth = 21, value = 20 }]
+# Frame 21 on A repeats its PSN 20: sn_rejected. Frame 22 (SN 22) is in the window after it. Frame 21
+# (SN 20, IPv4 identification 21) has no copy with its SN on B; it pairs with B's frame 21 by its
+# identification, and the two SNs differ: copy_sn_differs, on B's frame 21, the copy without an SN
+# warning of its own.
+scope = { sn_rejected = 1, copy_sn_differs = 1 }
+
+[[scenario]]
+id = "FS-19"
+version = 2
+title = "SN jumps far ahead on A"
+clause = "3.2.6.2.1"
+es_counter = "integrity error A"
+# PSN is 19 (frame 19); the SN goes on from PSN+100.
+faults = [{ kind = "sn_from", net = "A", vl = 17, nth = 20, value = 119 }]
+# Frame 20 on A (SN 119) after SN 19: sn_rejected; the frames after it count on from 119, in the
+# window. A's frames from 20 on carry SNs from 119 with their own IPv4 identifications: each pairs
+# with its copy on B by identification, and every such pair differs. They are one stretch:
+# copy_sn_differs once, on B's frame 20, the copy without an SN warning of its own.
+scope = { sn_rejected = 1, copy_sn_differs = 1 }
+
+[[scenario]]
+id = "FS-20"
+version = 2
+title = "SN wraps from 255 to 0 instead of 1"
+clause = "3.2.6.1"
+es_counter = "none (SN 0 accepted)"
+periods = 17
+faults = [{ kind = "sn_from", net = "both", vl = 17, nth = 256, value = 0 }]
+# Frame 256 carries SN 0 after 255 on A and on B: sn_restart on each. The SNs change alike on A and
+# B, so the copies still pair.
+scope = { sn_restart = 2 }
+
+[[scenario]]
+id = "FS-21"
+version = 2
+title = "SN restarts at 0 on A only"
+clause = "3.2.6.2.1"
+es_counter = "none"
+faults = [{ kind = "sn_from", net = "A", vl = 17, nth = 20, value = 0 }]
+# Frame 20 on A carries SN 0 after 19: sn_restart. A's frames from 20 on carry SNs from 0 with their
+# own IPv4 identifications: each pairs with its copy on B by identification, and every such pair
+# differs. They are one stretch: copy_sn_differs once, on B's frame 20, the copy without an SN
+# warning of its own.
+scope = { sn_restart = 1, copy_sn_differs = 1 }
+
+[[scenario]]
+id = "FS-22"
+version = 2
+title = "SN restarts at 0 on both networks, as after a restart of the sender"
+clause = "3.2.6.1"
+es_counter = "none"
+faults = [{ kind = "sn_from", net = "both", vl = 17, nth = 20, value = 0 }]
+# Frame 20 carries SN 0 after 19 on A and on B: sn_restart on each. The SNs change alike on A and B,
+# so the copies still pair.
+scope = { sn_restart = 2 }
+
+[[scenario]]
+id = "FS-23"
+version = 2
+title = "Two SNs swapped on A"
+clause = "3.2.6.2.1"
+es_counter = "integrity error A"
+faults = [{ kind = "sn_swap", net = "A", vl = 17, nth = 20 }]
+# A's SNs run 19, 21, 20, 22: frame 21 (SN 20) after 21 is outside the window, sn_rejected; 21
+# after 19 and 22 after 20 are in it. Frames 20 and 21 on A (SNs swapped, IPv4 identifications
+# kept) pair with their copies on B by identification, and both pairs differ. They are one stretch:
+# copy_sn_differs once, on A's frame 20: neither copy of pair 20 has an SN warning of its own, and
+# they are at the same time.
+scope = { sn_rejected = 1, copy_sn_differs = 1 }
+
+[[scenario]]
+id = "FS-24"
+version = 2
+title = "Frame longer than the VL's Lmax (140 bytes with FCS, Lmax 128)"
+clause = "3.3.3.1, 4.1.1.2, 4.2.1"
+es_counter = "filter: length"
+faults = [{ kind = "length", net = "both", vl = 17, nth = 20, len = 136 }]
+# Frame 20 is 140 bytes with its FCS on A and on B, over the 128 of VL 17 in the table:
+# frame_long on each copy. Its IPv4 and UDP lengths are those of the longer frame, so nothing
+# else is wrong, and both copies keep their slots.
+scope = { frame_long = 2 }
+
+[[scenario]]
+id = "FS-25"
+version = 3
+title = "Frame on A shorter than the Ethernet minimum"
+clause = "3.3.3.1, 4.1.1.2, 4.2.1"
+es_counter = "filter: length"
+faults = [{ kind = "length", net = "A", vl = 17, nth = 20, len = 50 }]
+# Frame 20 on A is 54 bytes with its FCS, under 64: frame_short. Its IPv4 total length is that of the
+# shorter frame, so nothing else is wrong, and it keeps its slot, its SN and its copy.
+scope = { frame_short = 1 }
+# On the bench the sending card sent the frame as 60 bytes, the 50 planned and ten zero bytes.
+bench = "the I210 pads a frame shorter than 60 bytes, so the short frame cannot be sent"
+
+[[scenario]]
+id = "FS-26"
+version = 2
+title = "Frame on A with a wrong FCS"
+clause = "3.3.3.1"
+es_counter = "FCS error A"
+faults = [{ kind = "fcs_bad", net = "A", vl = 17, nth = 20 }]
+# The synthetic capture leaves the frame out, as a port drops it; on the bench the capture port
+# dropped it too, counting one receive CRC error.
+scope = { copy_missing = 1 }
+
+[[scenario]]
+id = "FS-27"
+version = 2
+title = "Frame on A with a wrong IPv4 header checksum"
+clause = "3.3.3.2.1, Table 2-3"
+es_counter = "IP error"
+faults = [{ kind = "ip_checksum", net = "A", vl = 17, nth = 20 }]
+# Frame 20 on A has a header checksum one off the right one: ip_checksum. The frame keeps its slot
+# and its copy.
+scope = { ip_checksum = 1 }
+
+[[scenario]]
+id = "FS-28"
+version = 2
+title = "Frame on A with an IPv4 total length 4 bytes too long"
+clause = "3.3.3.2.1"
+es_counter = "IP error"
+faults = [{ kind = "ip_len", net = "A", vl = 17, nth = 20, delta = 4 }]
+# Frame 20 on A says 4 bytes more than it holds up to the SN: ip_length. Its header checksum is
+# right, and the frame keeps its slot and its copy.
+scope = { ip_length = 1 }
+
+[[scenario]]
+id = "FS-29"
+version = 2
+title = "Frame on A to another UDP destination port"
+clause = "3.4.1.1, 3.4.1.5.1"
+es_counter = "filter: port"
+faults = [{ kind = "udp_dst", net = "A", vl = 17, nth = 20, value = 2999 }]
+# Frame 20 on A goes to UDP port 2999, and the one port of VL 17 in the table sends 1100 → 2100:
+# udp_ports. Its IPv4 destination is that port's, and the frame keeps its slot and its copy.
+scope = { udp_ports = 1 }
+
+[[scenario]]
+id = "FS-30"
+version = 2
+title = "Frame on A to another IPv4 destination"
+clause = "3.4.1.1, 3.4.1.4.2"
+es_counter = "filter: IP"
+faults = [{ kind = "ip_dst", net = "A", vl = 17, nth = 20, value = "224.224.0.99" }]
+# Frame 20 on A goes to 224.224.0.99, and the one port of VL 17 in the table to 224.224.0.17:
+# ip_destination. Its header checksum is right, and the frame keeps its slot and its copy.
+scope = { ip_destination = 1 }
+
+[[scenario]]
+id = "FS-31"
+version = 1
+title = "Frame on A with IP protocol 6 instead of UDP"
+clause = "3.3.3.2.1"
+es_counter = "filter: protocol"
+faults = [{ kind = "ip_proto", net = "A", vl = 17, nth = 20, value = 6 }]
+# The frame (162 ms on A) is not UDP: unparsed. Its slot on A stays empty while the copy on B
+# fills it: copy_missing on A.
+scope = { copy_missing = 1, unparsed = 1 }
+
+[[scenario]]
+id = "FS-32"
+version = 1
+title = "Last fragment of a message lost on A"
+clause = "3.3.3.2.2, 3.2.6.2.2"
+es_counter = "none (the copy on B is taken)"
+faults = [{ kind = "drop", net = "A", vl = 19, nth = 41 }]
+scope = { copy_missing = 1, incomplete_message = 1 }
+
+[[scenario]]
+id = "FS-33"
+version = 1
+title = "Last fragment of a message lost on both networks"
+clause = "3.3.3.2.2"
+es_counter = "reassembly error"
+faults = [{ kind = "drop", net = "both", vl = 19, nth = 41 }]
+scope = { missing = 2, incomplete_message = 2 }
+
+[[scenario]]
+id = "FS-34"
+version = 1
+title = "Last fragment of a message 1.5 ms late on both networks, under BAG/2"
+clause = "3.3.3.2.2"
+es_counter = "reassembly time-out (depends on the receiver's time-out)"
+faults = [{ kind = "shift", net = "both", vl = 19, nth = 41, ns = 1_500_000 }]
+# The last fragment (SN 41 at 165.5 ms) is 1.5 ms after its slot, above the allowed
+# jitter: late on A and on B. The message still ends before the next one starts, so it is complete.
+scope = { late = 2 }
+
+[[scenario]]
+id = "FS-35"
+version = 1
+title = "VL on network A only (no redundancy)"
+clause = "3.2.6.2.2"
+es_counter = "none"
+faults = [{ kind = "vl_networks", vl = 17, networks = "A" }]
+scope = {}
+
+[[scenario]]
+id = "FS-36"
+version = 2
+title = "Three frames in a row lost on both networks (3 BAGs)"
+clause = "3.3.1.1.1.2"
+es_counter = "sampling: stale (depends on the port)"
+faults = [{ kind = "drop", net = "both", vl = 17, nth = 20, count = 3 }]
+# Three empty slots on A and on B: missing, six. Frame 23 (SN 23) follows SN 19 on each network,
+# outside the receiver's window: sn_rejected, twice.
+scope = { missing = 6, sn_rejected = 2 }
+
+[[scenario]]
+id = "FS-37"
+version = 1
+title = "Burst of 8 messages (16 frames) on both networks, the queue depth"
+clause = "3.3.1.1.2.2"
+es_counter = "queue overflow (depends on the port)"
+faults = [{ kind = "burst", net = "both", vl = 19, after_nth = 41, count = 16 }]
+# The 16 added frames (SN 42 to 57, from 164.05 ms) have no slot: unmatched, 16 on each network.
+# They form 8 whole messages, and the next scheduled frame keeps its slot.
+scope = { unmatched = 32 }
+
+[[scenario]]
+id = "FS-38"
+version = 1
+title = "Burst of 150 frames at line rate on both networks"
+clause = "3.2.4.2"
+es_counter = "none"
+faults = [{ kind = "burst", net = "both", vl = 17, after_nth = 17, count = 150 }]
+# The 150 added frames (SN 18 to 167, 138.01 to 139.57 ms) have no slot: unmatched, 150 on each
+# network. The next scheduled frame keeps its slot.
+scope = { unmatched = 300 }
+
+[[scenario]]
+id = "FS-39"
+version = 1
+title = "Frame 2.2 ms late on both networks, more than BAG/2"
+clause = "3.2.4.3"
+es_counter = "none"
+faults = [{ kind = "shift", net = "both", vl = 19, nth = 41, ns = 2_200_000 }]
+# The last fragment of a message (SN 41 at 166.2 ms) comes before the next one of VL 19 is due and
+# keeps its slot: late on A and on B, and no other frame is.
+scope = { late = 2 }
+
+[[scenario]]
+id = "FS-40"
+version = 1
+title = "Frame 12 ms late on both networks, after the next one of its VL"
+clause = "3.2.4.3, 3.2.6.2.1"
+es_counter = "integrity error on A and on B"
+faults = [{ kind = "shift", net = "both", vl = 17, nth = 20, ns = 12_000_000 }]
+# The frame (SN 20 at 174 ms) comes after frame 21 of VL 17 and keeps its slot, so it is late on A and
+# on B. Its SN is behind the one before it, outside the receiver's window: sn_rejected on each.
+scope = { late = 2, sn_rejected = 2 }
+
+[[scenario]]
+id = "FS-41"
+version = 1
+title = "One VL 2.2 ms later from a frame on, on both networks"
+clause = "3.2.4.3"
+es_counter = "none"
+faults = [{ kind = "shift_from", net = "both", vl = 17, nth = 20, ns = 2_200_000 }]
+# VL 18 and VL 19 stay at their slots and hold the reference of the channel: each of the 44 frames of
+# VL 17 from frame 20 on is late, on A and on B.
+scope = { late = 88 }
+
+[[scenario]]
+id = "FS-42"
+version = 1
+title = "All VLs 2.2 ms later from 160 ms on, on both networks"
+clause = "3.2.4.3"
+es_counter = "none"
+faults = [
+    { kind = "shift_from", net = "both", vl = 17, nth = 20, ns = 2_200_000 },
+    { kind = "shift_from", net = "both", vl = 18, nth = 10, ns = 2_200_000 },
+    { kind = "shift_from", net = "both", vl = 19, nth = 40, ns = 2_200_000 },
+]
+# The channel moves with its first frame after 160 ms: that one is late on A and on B, and the
+# frames after it count from the new reference.
+scope = { late = 2 }
+
+[[scenario]]
+id = "FS-43"
+version = 1
+title = "Frame 400 us early on both networks"
+clause = "3.2.4.3"
+es_counter = "none"
+faults = [{ kind = "shift", net = "both", vl = 18, nth = 10, ns = -400_000 }]
+# The early frame keeps its slot; it moves the reference of no other frame.
+scope = {}
+
+[[scenario]]
+id = "FS-44"
+version = 1
+title = "Network B 0.4 ms later from 160 ms on, as on another way through the network"
+clause = "3.2.4.3, 3.2.6.1"
+es_counter = "none"
+faults = [
+    { kind = "shift_from", net = "B", vl = 17, nth = 20, ns = 400_000 },
+    { kind = "shift_from", net = "B", vl = 18, nth = 10, ns = 400_000 },
+    { kind = "shift_from", net = "B", vl = 19, nth = 40, ns = 400_000 },
+]
+# B moves with its first frame after 160 ms: that one is late, and the frames after it count from the
+# new reference. The copies are 0.4 ms apart, under the 0.5 ms allowed.
+scope = { late = 1 }
+
+[[scenario]]
+id = "FS-45"
+version = 1
+title = "Restart of the End System between two messages, 107.3 ms without frames"
+clause = "3.2.6.1"
+es_counter = "none (SN 0 accepted)"
+faults = [{ kind = "restart", at_ns = 254_000_000, gap_ns = 107_300_000 }]
+# Every VL starts again with SN 0 in the first slots of the table: sn_restart on each of the three VLs
+# on A and on B. The time without frames misses none, and lateness counts anew from the restart.
+scope = { sn_restart = 6 }

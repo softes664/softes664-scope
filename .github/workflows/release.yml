@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The open copy's release, run by GitHub Actions in the public repository: the four archives
+# built by tools/archive.sh, and for a version tag the GitHub Release that carries them.
+#
+# Three ways in:
+#
+#   * a tag push `v*` builds and checks the archives, then `publish` creates the Release;
+#   * a push to the branch `release-candidate` builds and checks them and publishes nothing;
+#   * a dispatch does the same as a `release-candidate` push, on the ref it is given.
+#
+# Jobs: `archive`, one matrix leg per archive (macOS arm64 and x86_64 with the viewer, Linux
+# x86_64 with the viewer, Linux x86_64 musl without it, the capture agent), each building with
+# tools/archive.sh, unpacking its archive and running the binary where the runner can (`--version`,
+# `info` on a sample capture); then `publish`, which runs only on a tag push, needs `archive` (every
+# leg) and takes each archive by the tag's version, so a tag that does not name the crate version
+# releases nothing. Its release body is docs/release-notes/<version>.md. One release run per ref
+# at a time.
+#
+# Hygiene: every action is pinned by full commit SHA with its tag in a comment; top-level
+# `permissions: contents: read`, and `contents: write` for `publish` alone; no secrets are read
+# (the Release is made with the run's own token). Every job carries
+# `if: github.server_url == 'https://github.com'`, so the file is inert on any other server.
+# tools/test-workflow.sh checks these rules statically; it does not reach how GitHub's runners
+# behave.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [release-candidate]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_ABOUT_VERSION: 0.9.3
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+  ZIG_VERSION: 0.17.1
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+            run: true
+            zig: false
+          # Cross-built on the arm64 runner; the binary is not run here.
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+            os: macos-15
+            run: false
+            zig: false
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            run: true
+            zig: false
+          - platform: linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            run: true
+            zig: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      RUN: ${{ matrix.run }}
+      ZIG: ${{ matrix.zig }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add "$TARGET"
+          if [ "$ZIG" = true ]; then
+            cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          fi
+          cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION" --features cli
+      - name: archive
+        run: tools/archive.sh "$TARGET" dist
+      - name: check the archive
+        run: |
+          set -euo pipefail
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz -C unpacked
+          bin=$(echo unpacked/*/softes664-scope)
+          file -b "$bin" | tee file.txt
+          case $PLATFORM in
+          macos-x86_64) grep -q 'x86_64' file.txt ;;
+          linux-x86_64-musl)
+            grep -q 'static' file.txt
+            if grep -q 'dynamically linked' file.txt; then exit 1; fi
+            ;;
+          esac
+          if [ "$RUN" = true ]; then
+            "$bin" --version
+            "$bin" info tests/data/sabre_tx100.scope.pcapng
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.server_url == 'https://github.com' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [archive]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: the version and the tag
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${REF_NAME#v}
+          note="docs/release-notes/$version.md"
+          if [ ! -f "$note" ]; then
+            echo "No release note at $note: nothing is released." >&2
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "note=$note" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: downloaded
+
+      - name: the release files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release-files
+          for from in downloaded/archive-*; do
+            platform=${from#downloaded/archive-}
+            archive="softes664-scope-$VERSION-$platform.tar.gz"
+            if [ ! -f "$from/$archive" ] || [ ! -f "$from/SHA256SUMS" ]; then
+              echo "No $archive with its SHA256SUMS from $platform (does the tag name the crate version?): nothing is released." >&2
+              exit 1
+            fi
+            (cd "$from" && sha256sum -c SHA256SUMS)
+            cp "$from/$archive" release-files/
+            cp "$from/SHA256SUMS" "release-files/SHA256SUMS-$platform"
+          done
+          ls -l release-files
+
+      - name: create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTE: ${{ steps.version.outputs.note }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release-files/* --verify-tag \
+            --title "softes664-scope $VERSION" --notes-file "$NOTE"

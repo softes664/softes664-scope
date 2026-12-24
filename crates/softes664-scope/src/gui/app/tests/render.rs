@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+// SPDX-License-Identifier: Apache-2.0
+// softes664-scope: capture and visualization tool of softes664
+//! The viewer drawn to a PNG with the GPU and no window: `tools/render-view.sh` runs
+//! [`render_view_png`], which takes the `view` arguments from the environment, and
+//! `tools/render-dialog.sh` runs [`render_dialog_png`] for a state of the capture dialog.
+
+use std::ffi::OsString;
+use std::sync::Arc;
+
+use clap::Parser;
+use egui_kittest::Harness;
+
+use super::*;
+use crate::gui::app::legend::line_id;
+use crate::gui::capture::tests::states;
+use crate::gui::start;
+use crate::{Cli, Command};
+
+/// Separator of the `view` arguments in `SCOPE_RENDER_ARGS` (ASCII unit separator).
+const ARG_SEP: char = '\u{1f}';
+/// Passes drawn before the picture, enough for the start's reveal to finish.
+const PASSES: usize = 60;
+
+/// Draws `view ARGS` to `SCOPE_RENDER_OUT` (PNG). `SCOPE_RENDER_ARGS` holds the `view` arguments
+/// (the file first), split by U+001F; `SCOPE_RENDER_SCALE` the pixels per point (default 1);
+/// `SCOPE_RENDER_FIELD`, if set, the name of a field of the frame `--at` or `--find` selected to
+/// select in the details, as the field tree (titled Fields) names it, e.g. `Destination port`;
+/// it panics without a selected frame or with a name that is no field of it;
+/// `SCOPE_RENDER_SUMMARY`, if set to 1, shows the summary block, as its button does;
+/// `SCOPE_RENDER_LEGEND`, if set to 1, shows the list of the legend, with a pointer on its line;
+/// `SCOPE_RENDER_SIZE` the window, as for [`render_dialog_png`].
+#[test]
+#[ignore = "draws with the GPU; run by tools/render-view.sh"]
+fn render_view_png() {
+    let args = std::env::var("SCOPE_RENDER_ARGS").expect("SCOPE_RENDER_ARGS holds the view args");
+    let argv = ["softes664-scope", "view"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(args.split(ARG_SEP).map(str::to_owned));
+    let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("view arguments: {e}"));
+    let Some(Command::View {
+        path: Some(path),
+        flags,
+    }) = cli.command
+    else {
+        panic!("SCOPE_RENDER_ARGS starts with the file to show");
+    };
+    let run = scope_file::open::open(&path).unwrap_or_else(|e| panic!("{e}"));
+    let start = start::resolve(&run, &flags).unwrap_or_else(|e| panic!("{e}"));
+    let mut h = harness(size(), |cc| App::new(cc, Some((path, run)), &start));
+    h.state_mut().summary_open = std::env::var("SCOPE_RENDER_SUMMARY").is_ok_and(|v| v == "1");
+    h.run_steps(PASSES);
+    if let Ok(name) = std::env::var("SCOPE_RENDER_FIELD") {
+        select_field(h.state_mut(), &name);
+        h.run_steps(PASSES);
+    }
+    if std::env::var("SCOPE_RENDER_LEGEND").is_ok_and(|v| v == "1") {
+        let line = h.ctx.read_response(line_id());
+        let line = line.expect("the line of the legend").rect;
+        h.event(Event::PointerMoved(line.center()));
+        h.run_steps(PASSES);
+    }
+    save(&mut h);
+}
+
+/// Draws the viewer, without a run unless the state opens one, and the capture dialog over it, in
+/// the state `SCOPE_RENDER_STATE` (one of [`states::STATES`]), to `SCOPE_RENDER_OUT` (PNG);
+/// `SCOPE_RENDER_SIZE` the window, `WIDTHxHEIGHT` in points (default 1440x900);
+/// `SCOPE_RENDER_SCALE` the pixels per point (default 1).
+#[test]
+#[ignore = "draws with the GPU; run by tools/render-dialog.sh"]
+fn render_dialog_png() {
+    let state = std::env::var("SCOPE_RENDER_STATE").expect("SCOPE_RENDER_STATE names the state");
+    let temp = tempfile::tempdir().expect("a folder");
+    let mut h = harness(size(), |cc| {
+        let mut app = App::new(cc, None, &start::Start::default());
+        app.capture = states::dialog(&state, temp.path());
+        app
+    });
+    h.run_steps(PASSES);
+    if states::scrolled(&state) {
+        // to the end of the form, the pointer in its margin
+        let margin = size() / 2.0 - Vec2::new(290.0, 0.0);
+        h.event(egui::Event::PointerMoved(margin.to_pos2()));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(PASSES);
+        h.event(egui::Event::PointerGone);
+        h.run_steps(PASSES);
+    }
+    save(&mut h);
+}
+
+/// The window to draw, `SCOPE_RENDER_SIZE` as `WIDTHxHEIGHT` in points, [`SCREEN`] without it.
+fn size() -> Vec2 {
+    std::env::var("SCOPE_RENDER_SIZE").map_or(SCREEN, |s| {
+        let (w, h) = s
+            .split_once('x')
+            .expect("SCOPE_RENDER_SIZE is WIDTHxHEIGHT");
+        Vec2::new(w.parse().expect("a width"), h.parse().expect("a height"))
+    })
+}
+
+/// The viewer that `app` makes in a window of `size`, at the scale `SCOPE_RENDER_SCALE`.
+fn harness<'a>(
+    size: Vec2,
+    app: impl FnOnce(&mut eframe::CreationContext<'a>) -> App,
+) -> Harness<'a, App> {
+    let scale = std::env::var("SCOPE_RENDER_SCALE").map_or(1.0, |s| {
+        s.parse::<f32>().expect("SCOPE_RENDER_SCALE is a number")
+    });
+    Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(scale)
+        .allow_missing_glyphs()
+        .build_eframe(|cc| {
+            // The window's own fallback for glyphs its fonts lack (eframe's `system_fonts`).
+            cc.egui_ctx.add_font_provider(Arc::new(
+                egui_system_font_provider::SystemFontProvider::new(),
+            ));
+            app(cc)
+        })
+}
+
+/// Draws `h` to `SCOPE_RENDER_OUT`.
+fn save(h: &mut Harness<'_, App>) {
+    let out: OsString = std::env::var_os("SCOPE_RENDER_OUT").expect("SCOPE_RENDER_OUT is the PNG");
+    let img = h.render().unwrap_or_else(|e| panic!("render: {e}"));
+    img.save(&out)
+        .unwrap_or_else(|e| panic!("{}: {e}", Path::new(&out).display()));
+}
+
+/// Selects the field `name` of the selected frame in the details, as a click on its row does.
+fn select_field(app: &mut App, name: &str) {
+    let doc = app.doc.as_ref().expect("a run");
+    let sel = app
+        .selected
+        .expect("a selected frame (view --find or --at)");
+    app.field_sel = Some(field_named(&doc.run, sel, name));
+}

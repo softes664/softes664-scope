@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# cargo-about configuration: the third-party licence texts for a release archive.
+# tools/about.hbs renders them as THIRD-PARTY-LICENSES.html; that file is generated at archive time
+# and never committed. Usage:
+#   cargo about generate -c tools/about.toml tools/about.hbs -o THIRD-PARTY-LICENSES.html
+#
+# The accepted list matches the licence allowlist in deny.toml.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+# The workspace's own crates are covered by LICENSE and NOTICE.
+private = { ignore = true }
+# Build tools do not ship in the binary.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# cargo-deny configuration: the licence gate, advisories, sources and duplicate versions.
+# Run with `cargo deny check` (tools/verify.sh runs it).
+
+[graph]
+# Check the dependency graph with every feature on, so the GUI's crates are included.
+all-features = true
+
+[advisories]
+# Every advisory against a crate in the graph fails the check: vulnerabilities, unmaintained,
+# unsound and yanked releases. An ignored advisory is listed here with its reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+#
+# The four below are "unmaintained" notices, not vulnerabilities. Each reaches us only through
+# eframe 0.38 (the latest release) on Linux, and none has a safe upgrade. Drop an entry when
+# eframe moves off the crate.
+ignore = [
+    # ttf-parser: through ab_glyph, sctk-adwaita and winit (Wayland window decorations).
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained; only via eframe 0.38 -> winit on Linux, no upgrade" },
+    # zvariant, zbus_names, zvariant_derive: merged into zbus 6; we get zbus 5 through
+    # accesskit_unix (screen-reader support).
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
+]
+
+[licenses]
+# Licences compatible with Apache-2.0. MIT, BSD, Zlib, ISC, BSL, Unicode, OFL and the Ubuntu font
+# licence ask for their notices to ship with binaries: tools/about.toml generates them into
+# THIRD-PARTY-LICENSES.html in each release archive.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    # The fonts bundled by egui (epaint_default_fonts).
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# The workspace's own crates are not published (publish = false).
+ignore = true
+
+[bans]
+# Two major versions of one crate are reported, not refused: egui's platform crates pull some in.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

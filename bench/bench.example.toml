@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The bench the scripts work with. Copy to bench/bench.toml (not tracked) and set your own
+# values; a SCOPE_* variable, when set, wins over its key here.
+
+# The bench host the deploy scripts install to (tools/deploy-agent.sh,
+# tools/deploy-disk-full-check.sh); SCOPE_BENCH.
+target = "user@bench-host"
+
+# The address of the capture agent on the bench host, as `capture --host` takes it
+# (SCOPE_CAPTURE_HOST), and the host's Wake-on-LAN, "MAC broadcast:port" (SCOPE_BENCH_WOL):
+# tools/bench-smoke.sh and tools/scenario-bench.sh.
+capture_host = "ssh://user@bench-host"
+bench_wol = "00:00:5e:00:53:01 192.0.2.255:9"
+
+# The fault scenario run (tools/scenario-bench.sh).
+# The timed sender (SCOPE_SENDER) and its ports on networks A and B (SCOPE_SENDER_PORTS).
+sender = "user@sender-host"
+sender_ports = "eth0,eth1"
+# Wake-on-LAN of the sender (SCOPE_SENDER_WOL).
+sender_wol = "00:00:5e:00:53:02 192.0.2.255:9"
+# The End System that the bench host captures, channels A and B, as its agent names it
+# (SCOPE_CAPTURE_END_SYSTEM).
+capture_end_system = "es-1"
+# A command run on the bench host before the run (SCOPE_BENCH_BUSY): exit 1 means the host is free,
+# exit 0 that a board is in use there; the run refuses on every exit code but 1. `false` is always
+# free; give your host's own check. A command with double quotes goes in single quotes (a TOML
+# literal string).
+bench_busy = "false"
