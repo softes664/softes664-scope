@@ -476,3 +476,68 @@ fn an_lb_is_refused_as_any_unknown_key() {
     assert!(matches!(e.kind, FileErrorKind::Syntax(_)), "{e}");
     assert!(e.to_string().contains("lb_ns"), "{e}");
 }
+
+/// The one scenario of a file, with the lines `extra`.
+fn only(extra: &str) -> Scenario {
+    parse_with(&one("FS-90", extra)).unwrap().remove(0).scenario
+}
+
+const BURST: &str =
+    "faults = [{ kind = \"burst\", net = \"A\", vl = 17, after_nth = 17, count = 10 }]
+scope = {}";
+
+#[test]
+fn speed_is_put_into_the_table_before_the_frames_are_made() {
+    let f = only(&format!("speed = 10\n{BURST}")).frames().unwrap();
+    assert_eq!(f.speed_mbps, 10);
+    let t = scope_decode::table::decode(&f.table).unwrap();
+    assert_eq!(t.diagnostics, [], "its CRC among them");
+    assert_eq!(t.table.speed_mbps, 10);
+    // 107 bytes and 24 more of preamble, FCS and gap, at 800 ns a byte
+    let added: Vec<i64> = f
+        .planned
+        .iter()
+        .filter(|p| p.nth.is_none())
+        .map(|p| p.t_ns)
+        .collect();
+    assert_eq!(added.len(), 10);
+    assert_eq!(added[0], 138_000_000 + 104_800);
+    assert!(added.windows(2).all(|w| w[1] - w[0] == 104_800));
+    // the base schedule keeps its times
+    let base = only("scope = {}").frames().unwrap();
+    let times = |f: &[crate::scenario::Planned]| -> Vec<i64> {
+        let base = f.iter().filter(|p| p.nth.is_some());
+        base.map(|p| p.t_ns).collect()
+    };
+    assert_eq!(times(&f.planned), times(&base.planned));
+}
+
+#[test]
+fn without_a_speed_the_table_is_as_it_was() {
+    assert_eq!(only("scope = {}").table, synth::table_bytes());
+    assert_eq!(only("speed = 100\nscope = {}").table, synth::table_bytes());
+}
+
+#[test]
+fn a_schedule_that_does_not_fit_its_speed_is_refused() {
+    let long = BURST.replace("count = 10", "count = 100");
+    let e = only(&format!("speed = 10\n{long}")).frames().unwrap_err();
+    assert!(
+        matches!(e, crate::scenario::ScenarioError::Overlap { .. }),
+        "{e}"
+    );
+    assert!(only(&format!("speed = 100\n{long}")).frames().is_ok());
+}
+
+#[test]
+fn a_speed_no_table_has_is_refused() {
+    for speed in ["0", "25", "10000"] {
+        let e = err_of(&one("FS-90", &format!("speed = {speed}\nscope = {{}}")));
+        assert!(matches!(e.kind, FileErrorKind::Invalid(_)), "{e}");
+        assert!(e.to_string().contains("speed"), "{e}");
+    }
+    for speed in ["-10", "\"fast\""] {
+        let e = err_of(&one("FS-90", &format!("speed = {speed}\nscope = {{}}")));
+        assert!(matches!(e.kind, FileErrorKind::Shape { .. }), "{e}");
+    }
+}

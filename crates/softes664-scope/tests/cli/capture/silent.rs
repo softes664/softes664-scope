@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// The longest an abort may take here, well before the 300 s of an answer that does not come.
+/// The longest an abort may take here, well before an answer that does not come is given up.
 const SOON: Duration = Duration::from_secs(3);
 
 /// `capture` through ssh with the table arguments `table`.

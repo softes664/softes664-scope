@@ -4,8 +4,8 @@
 # softes664-scope: capture and visualization tool of softes664
 # Tests of tools/header-check.sh on fixture trees in a temp dir:
 # 1. a tree whose files carry the header in each type's comment syntax (after a shebang in a
-#    script, with LF or CRLF line ends) passes, with exempt files (LICENSE, a PNG, JSON) that
-#    carry none;
+#    script, with LF or CRLF line ends) passes, with exempt files (LICENSE, a PNG, JSON, a Cargo.lock
+#    at the root and in a folder, the recorder's configuration file) that carry none;
 # 2. each of these fails with status 1, naming the file: each line missing in turn, the lines in
 #    the wrong order, the old one-line form (the licence line alone), the header below other text,
 #    the header above a shebang, another type's comment syntax, a file type with no rule, an empty
@@ -39,7 +39,7 @@ run() {
 
 # good DIR: a tree where every file carries the header or is exempt.
 good() {
-    mkdir -p "$1/src" "$1/tools" "$1/docs" "$1/assets"
+    mkdir -p "$1/src" "$1/tools" "$1/docs" "$1/assets" "$1/packaging"
     { hdr '// '; echo '//! A module.'; } >"$1/src/lib.rs"
     { hdr '// '; echo '/* A header. */'; } >"$1/tools/x.h"
     { echo '#!/usr/bin/env bash'; hdr '# '; echo 'set -eu'; } >"$1/tools/run.sh"
@@ -55,6 +55,8 @@ good() {
     echo 'Apache License' >"$1/LICENSE"
     printf '\x89PNG\r\n' >"$1/assets/icon.png"
     echo '{}' >"$1/data.json"
+    echo 'version = 4' | tee "$1/Cargo.lock" >"$1/tools/Cargo.lock"
+    echo 'card=8086:1521 mode=adapter' >"$1/packaging/capture-recorder.conf"
 }
 
 # 1. the positive case
@@ -95,6 +97,7 @@ bad not-at-top src/lib.rs < <(echo '//! A module.'; hdr '// ')
 bad above-shebang tools/run.sh < <(hdr '# '; echo '#!/usr/bin/env bash')
 bad wrong-syntax src/main.rs < <(hdr '# '; echo 'fn main() {}')
 bad no-rule docs/other.html < <(hdr '<!-- ' ' -->'; echo '# Guide')
+bad other-conf packaging/other.conf < <(hdr '# '; echo 'card=8086:1521 mode=adapter')
 bad empty-file Cargo.toml </dev/null
 bad service-without-header agent.service < <(echo '[Service]')
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The session thread against a test server with the fake tcpdump.
+//! The session thread against a test server with the stand-in recorder.
 
 use super::*;
 
@@ -52,14 +52,16 @@ fn a_port_that_ends_shows_and_the_capture_goes_on() {
     assert!(m.take_opened().is_some(), "{:?}", m.address_lines);
 }
 
-/// A stop the agent fails (a stream still open after it): the file is set aside, and the
-/// message says so rather than offering it for a fetch.
+/// A stop the agent fails (a full disk): the file is set aside, and the message says so rather than
+/// offering it for a fetch.
 #[test]
 fn a_failed_stop_shows_the_agents_message() {
     let tmp = tempfile::tempdir().unwrap();
-    let _server = serve(tmp.path(), "cap0=idle,hold_stdout:40");
+    sysfs(tmp.path());
+    let _server = test_bins::serve_on_a_full_disk(tmp.path(), PORT, "cap0=nopace");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
+    until(&w, &mut m, |m| !m.channel_lines.is_empty());
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
     let text = told(&m).join(" ");
@@ -91,7 +93,7 @@ fn a_card_that_was_not_put_back_does_not_lose_the_capture() {
         until_ended(&w, &mut m);
         let dest = tmp.path().join("mac").join(&file);
         assert_eq!(m.take_opened(), Some(dest.clone()), "{}", said(&m));
-        let lines = [vec![Line::good(words::SAVED)], card_left()].concat();
+        let lines = [card_left(), vec![Line::good(words::SAVED)]].concat();
         assert_eq!((&m.phase, &m.address_lines[..]), (&Phase::Idle, &lines[..]));
         let run = scope_file::open(&dest).unwrap();
         assert_eq!(run.channels[0].frames.len(), 2240);

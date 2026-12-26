@@ -20,7 +20,7 @@ impl SmokeEnv {
         Self::on(CaptureEnv::new(), "cap0=nopace")
     }
 
-    /// With the agent of `env`, whose fake tcpdump has the modes `fake`.
+    /// With the agent of `env`, whose stand-in recorder has the modes `fake`.
     fn on(env: CaptureEnv, fake: &str) -> Self {
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
         for folder in ["root/tools", "root/bench", "bin", "home/tables"] {

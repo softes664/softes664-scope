@@ -5,30 +5,37 @@
 //!
 //! A server on the unix socket of its configuration file (`server`): one JSON command per line, one
 //! answer per command. The main thread runs the commands; a start and a stop block it until they
-//! are done, and command lines that arrive meanwhile wait their turn. A capture has per port a pcap
-//! reader and a stderr reader, and one file writer; there is one capture per End System at a time.
+//! are done, and command lines that arrive meanwhile wait their turn. A capture has per port a guarded
+//! recorder, a reader of its file and one of its stderr, and one file writer; there is one capture per
+//! End System at a time.
 //! A client may reserve End Systems (`reserve`); a capture started in a reservation ends with it.
 //! SIGTERM, SIGINT or SIGHUP ends the agent, which finishes the running captures first (the files
-//! are kept).
+//! are kept) and gives up a start in progress.
 //!
 //! The agent's own messages go to stderr with `elog!`, never `eprintln!`: whoever read stderr may
 //! be gone, and a failed `eprintln!` panics before the capture is finished.
 
 // Private unless the rest of the binary needs them: `main` runs the guard and names its
-// subcommand, tests elsewhere use the test programs of `tcpdump`.
+// subcommand, tests elsewhere use the programs of `test_bins`.
+mod access;
 mod capture;
 mod captures;
 mod config;
+mod faults;
 pub(crate) mod guard;
+mod owed;
 mod phc;
+mod port_lock;
 mod ports;
-mod raw;
+mod ready;
+mod recorder;
 mod reserve;
 mod server;
 mod speed;
 mod start;
 mod store;
-pub(crate) mod tcpdump;
+#[cfg(test)]
+pub(crate) mod test_bins;
 #[cfg(test)]
 mod test_group;
 
@@ -38,12 +45,16 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use self::capture::FileEnd;
 use self::captures::Captures;
-use self::config::FileConfig;
+pub use self::config::Instead;
+use self::config::{FileConfig, Loaded};
+use self::owed::Owed;
 use self::ports::Port;
+use self::ready::Ready;
 use self::reserve::Reservations;
 use self::server::Link;
 use self::speed::Cards;
@@ -52,7 +63,7 @@ use crate::remote::proto::{self, Command, Event, PROTO, PortInfo};
 /// Longest command line; a longer one is refused and skipped.
 const MAX_LINE: u64 = 64 << 20;
 
-/// Buffer of a connection and of each port's pcap stream (the client's `CHUNK`).
+/// Buffer of a connection and of each port's reader (the client's `CHUNK`).
 const PIPE_BUF: usize = 1 << 16;
 
 /// To the main thread.
@@ -75,19 +86,28 @@ pub(crate) enum Msg {
     Heard { conn: u64, at: Instant },
     /// A signal asks the agent to end.
     Shutdown,
-    /// A port's pcap header was read: accepted, or why not.
-    Header {
+    /// The recorder of a port records: its file has the first two blocks, read at `at_ns` since the Unix
+    /// epoch, or the time of its [`Msg::PortEnded`] when it was gone before they were read.
+    Started {
         run_id: u64,
         port: usize,
-        result: Result<(), String>,
+        at_ns: i64,
     },
-    /// A port's pcap stream ended (with the stream error, if any) and its stderr is read.
+    /// The recorder's file of a port cannot be read any more; the recorder goes on.
+    ReadFailed {
+        run_id: u64,
+        port: usize,
+        why: String,
+    },
+    /// Guard and recorder of a port are gone, seen at `at_ns` since the Unix epoch; its file is read to
+    /// the `end`, and so is its stderr.
     PortEnded {
         run_id: u64,
         port: usize,
-        why: Option<String>,
+        at_ns: i64,
+        end: FileEnd,
     },
-    /// The capture file cannot be written.
+    /// The capture file or a pcap cannot be written.
     WriteFailed { run_id: u64, msg: String },
 }
 
@@ -96,12 +116,24 @@ impl Msg {
     fn at_once(&self) -> bool {
         matches!(
             self,
-            Msg::Header { .. }
+            Msg::Started { .. }
+                | Msg::ReadFailed { .. }
                 | Msg::PortEnded { .. }
                 | Msg::WriteFailed { .. }
                 | Msg::Heard { .. }
         )
     }
+}
+
+/// Waits for `step` before the agent serves; true when a [`Msg::Shutdown`] from `rx` has ended the wait.
+fn told_to_end(rx: &Receiver<Msg>, step: Duration) -> bool {
+    match rx.recv_timeout(step) {
+        Ok(Msg::Shutdown) => return true,
+        // Nobody else sends before the agent serves.
+        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+    }
+    false
 }
 
 /// To the thread that writes a client's answers.
@@ -132,6 +164,8 @@ impl Out {
 struct Config {
     /// Its configuration file.
     file: FileConfig,
+    /// The sha256 of that file as it was read.
+    file_sha256: String,
     /// Made-up readings of the port clocks ([`phc::FAKE_ENV`]).
     fake_phc: Option<OsString>,
     /// Our own binary, the guard.
@@ -145,10 +179,12 @@ struct Config {
 }
 
 impl Config {
-    fn new(file: FileConfig) -> Result<Self, String> {
+    fn new(read: Loaded) -> Result<Self, String> {
+        let Loaded { file, sha256 } = read;
         Ok(Self {
             cards: Cards::read(&file.sysfs, &file.ports),
             file,
+            file_sha256: sha256,
             fake_phc: std::env::var_os(phc::FAKE_ENV),
             guard: own_binary()?,
             silence: crate::remote::test_ms(reserve::SILENCE_ENV, proto::SILENCE),
@@ -170,21 +206,31 @@ fn own_binary() -> Result<PathBuf, String> {
 }
 
 /// Runs `agent` with the configuration file `config`, or with the one of the installed service:
-/// serves until a signal, or, with `check`, only validates the file and prints its ports.
-pub fn run(config: Option<&Path>, check: bool) -> ExitCode {
+/// serves until a signal, or, with `check`, only validates the file and prints its ports. Nothing
+/// is touched, no socket, folder or card, before the recorder can record on the ports
+/// ([`ready::wait`]). `instead` is for `check` alone, the command line refuses it without.
+pub fn run(config: Option<&Path>, check: bool, instead: &Instead) -> ExitCode {
     let path = config.unwrap_or(Path::new(config::DEFAULT_PATH));
     if check {
-        return ExitCode::from(config::check(path, &mut io::stdout(), &mut io::stderr()));
+        let (out, err) = (&mut io::stdout(), &mut io::stderr());
+        return ExitCode::from(config::check(path, instead, out, err));
     }
-    let file = match config::load(path) {
-        Ok(file) => file,
+    let read = match config::load(path) {
+        Ok(read) => read,
         Err(e) => {
             elog!("agent: {e}");
             return ExitCode::from(crate::EXIT_USAGE);
         }
     };
-    match server::run(file) {
-        Ok(()) => ExitCode::SUCCESS,
+    let (tx, rx) = mpsc::channel();
+    let served =
+        server::watch_signals(&tx).and_then(|()| match ready::wait(path, &read.file, &rx) {
+            Ready::Yes => server::run(read, tx, rx).map(|()| ExitCode::SUCCESS),
+            Ready::No => Ok(ExitCode::from(crate::EXIT_USAGE)),
+            Ready::Ended => Ok(ExitCode::SUCCESS),
+        });
+    match served {
+        Ok(status) => status,
         Err(e) => {
             elog!("agent: {e}");
             ExitCode::FAILURE
@@ -259,6 +305,8 @@ struct Agent {
     /// The open connections.
     links: HashMap<u64, Link>,
     captures: Captures,
+    /// What captures that have ended left to do.
+    owed: Vec<Owed>,
     reservations: Reservations,
     /// The file names of all captures so far: a client may still ask for one whose file is gone.
     /// They need not outlive the agent, as every connection ends with it.
@@ -278,6 +326,7 @@ impl Agent {
             rx,
             links: HashMap::new(),
             captures: Captures::default(),
+            owed: Vec::new(),
             given: HashSet::new(),
             run_id: 0,
             pending: VecDeque::new(),
@@ -299,10 +348,14 @@ impl Agent {
         let come = self.pending.drain(..).chain(self.rx.try_iter());
         let (news, waiting): (Vec<Msg>, _) = come.partition(Msg::at_once);
         self.pending = waiting.into();
+        let signal = self.pending.iter().any(|m| matches!(m, Msg::Shutdown));
+        if signal {
+            self.captures.all_asked_to_end();
+        }
         for msg in news {
             self.handle(msg);
         }
-        self.pending.iter().any(|m| matches!(m, Msg::Shutdown))
+        signal
     }
 
     /// Runs commands until a signal; then finishes the running captures. Without a message it
@@ -337,6 +390,7 @@ impl Agent {
             self.pending.push_back(msg);
         }
         self.stop_all();
+        self.leave_owed();
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -361,7 +415,10 @@ impl Agent {
                 self.links.remove(&conn);
             }
             Msg::Heard { conn, at } => self.reservations.heard(conn, at, at),
-            news @ (Msg::Header { .. } | Msg::PortEnded { .. } | Msg::WriteFailed { .. }) => {
+            news @ (Msg::Started { .. }
+            | Msg::ReadFailed { .. }
+            | Msg::PortEnded { .. }
+            | Msg::WriteFailed { .. }) => {
                 self.captures.news(news);
             }
             // `serve` ends at a signal.
@@ -376,6 +433,7 @@ impl Agent {
             Err(ev) => return Out::Event(ev),
         };
         let name = cmd.name();
+        self.make_up();
         let result = match cmd {
             // Only a `hello` that its reader did not take for one (see `server::is_hello`).
             Command::Hello => Ok(hello()),
@@ -387,11 +445,22 @@ impl Agent {
                 Ok((file, size)) => return Out::Data { file, size },
                 Err(e) => Err(e),
             },
-            Command::Start(s) => self.start(&s),
+            Command::Start(s) => match self.start(&s) {
+                Ok(started) => Ok(started),
+                Err(e) => {
+                    e.log();
+                    return Out::Event(Event::Error {
+                        cmd: name.into(),
+                        msg: e.why,
+                        refused: e.refused,
+                    });
+                }
+            },
             Command::Status => Ok(Event::Status {
                 captures: self.captures.running(),
                 last: self.captures.last(),
                 reservations: self.reservations.list(Instant::now()),
+                owed: self.owed.iter().map(Owed::told).collect(),
             }),
             Command::Stop { file, reservation } => self.stop(&file, reservation.as_deref()),
             Command::Fetch { file } => match self.fetch(&file) {
@@ -399,7 +468,10 @@ impl Agent {
                 Err(e) => Err(e),
             },
             Command::Files => store::list_files(&self.cfg.captures())
-                .map(|files| Event::Files { files })
+                .map(|mut files| {
+                    files.retain(|f| self.captures.withheld(&f.name).is_none());
+                    Event::Files { files }
+                })
                 .map_err(|e| format!("{}: {e}", self.cfg.captures().display())),
             Command::Delete { file } => self.delete(&file),
             Command::Reserve(r) => self.reserve(conn, r),
@@ -421,16 +493,19 @@ impl Agent {
         }
     }
 
-    /// Refuses `name` when a running capture writes it.
-    fn not_running(&self, name: &str) -> Result<(), String> {
-        match self.captures.writing(name) {
-            Some(_) => Err(format!("{name} is the running capture's file")),
-            None => Ok(()),
+    /// Refuses `name` when a running capture writes it, or when it is of a capture that was cut and
+    /// could not be set aside.
+    fn may_be_taken(&self, name: &str) -> Result<(), String> {
+        if self.captures.writing(name).is_some() {
+            return Err(format!("{name} is the running capture's file"));
         }
+        self.captures
+            .withheld(name)
+            .map_or(Ok(()), |why| Err(why.to_owned()))
     }
 
     fn fetch(&self, name: &str) -> Result<Out, String> {
-        self.not_running(name)?;
+        self.may_be_taken(name)?;
         let file = store::open_capture(&self.cfg.captures(), name, false)?;
         let size = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
         Ok(Out::Data { file, size })
@@ -438,7 +513,7 @@ impl Agent {
 
     fn delete(&self, name: &str) -> Result<Event, String> {
         let path = store::capture_path(&self.cfg.captures(), name)?;
-        self.not_running(name)?;
+        self.may_be_taken(name)?;
         // Held until the file is gone; refused while a connection still sends it.
         let _lock = store::open_capture(&self.cfg.captures(), name, true)?;
         fs::remove_file(&path).map_err(|e| store::file_error(name, &e))?;

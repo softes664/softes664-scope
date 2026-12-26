@@ -47,7 +47,8 @@ fn the_packaged_example_parses() {
             socket: DEFAULT_SOCKET.into(),
             data_dir: DEFAULT_DATA_DIR.into(),
             table_roots: Vec::new(),
-            tcpdump: "/usr/bin/tcpdump".into(),
+            recorder: "/usr/local/bin/softes664-capture-agent".into(),
+            recorder_config: "/etc/softes664-scope/capture-recorder.conf".into(),
             sysfs: "/sys".into(),
             ports: vec![port("cap0", Network::A), port("cap1", Network::B)],
         })
@@ -62,7 +63,13 @@ fn the_keys_the_example_comments_out_are_the_defaults() {
         .filter_map(|l| l.strip_prefix("#").filter(|l| l.contains(" = ")))
         .flat_map(|l| [l, "\n"])
         .collect();
-    for key in ["socket", "data_dir", "table_roots", "tcpdump"] {
+    for key in [
+        "socket",
+        "data_dir",
+        "table_roots",
+        "recorder",
+        "recorder_config",
+    ] {
         assert!(shown.contains(&format!("{key} = ")), "{key}: {shown}");
     }
     assert_eq!(parse(&format!("{shown}{EXAMPLE}")), parse(EXAMPLE));
@@ -83,7 +90,7 @@ fn checked(text: &str) -> (u8, String, String) {
     let path = dir.path().join("agent.toml");
     fs::write(&path, text).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = check(&path, &mut out, &mut err);
+    let code = check(&path, &Instead::default(), &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -98,7 +105,8 @@ fn a_full_file_parses() {
 socket = "/tmp/a/agent.sock"
 data_dir = "/data/scope"
 table_roots = ["/srv/tables/*/tables", "/srv/more"]
-tcpdump = "/opt/tcpdump"
+recorder = "/opt/recorder"
+recorder_config = "/opt/recorder.conf"
 sysfs = "/tmp/sys"
 {PORTS}"#
     );
@@ -108,7 +116,8 @@ sysfs = "/tmp/sys"
             socket: "/tmp/a/agent.sock".into(),
             data_dir: "/data/scope".into(),
             table_roots: vec!["/srv/tables/*/tables".into(), "/srv/more".into()],
-            tcpdump: "/opt/tcpdump".into(),
+            recorder: "/opt/recorder".into(),
+            recorder_config: "/opt/recorder.conf".into(),
             sysfs: "/tmp/sys".into(),
             ports: ports(),
         })
@@ -123,7 +132,8 @@ fn a_file_with_ports_only_gets_the_defaults() {
             socket: "/run/softes664-scope/agent.sock".into(),
             data_dir: "/var/lib/softes664-scope".into(),
             table_roots: Vec::new(),
-            tcpdump: "/usr/bin/tcpdump".into(),
+            recorder: "/usr/local/bin/softes664-capture-agent".into(),
+            recorder_config: "/etc/softes664-scope/capture-recorder.conf".into(),
             sysfs: "/sys".into(),
             ports: ports(),
         })
@@ -207,7 +217,7 @@ fn a_board_and_a_speed_of_a_port_are_refused() {
 
 #[test]
 fn paths_that_are_not_absolute_name_their_key() {
-    for key in ["socket", "data_dir", "tcpdump", "sysfs"] {
+    for key in ["socket", "data_dir", "recorder", "recorder_config", "sysfs"] {
         for value in ["", "some/path", "~/path"] {
             refused(
                 &format!("{key} = \"{value}\"\n{PORTS}"),
@@ -259,6 +269,9 @@ fn unknown_keys_and_syntax_errors_name_the_line() {
         &["line 1", "sokcet"],
     );
     refused(&format!("{PORTS}mac = 1\n"), &["mac"]);
+    // a key of a former version, so that a file with it is not taken for one of this
+    let former = "tcpdump = \"/usr/bin/tcpdump\"\n";
+    refused(&format!("{former}{PORTS}"), &["line 1", "`tcpdump`"]);
     refused(&format!("sysfs \"/sys\"\n{PORTS}"), &["line 1"]);
 }
 
@@ -274,7 +287,7 @@ fn load_names_the_file() {
         "{err}"
     );
     fs::write(&path, PORTS).unwrap();
-    assert_eq!(load(&path).unwrap().ports, ports());
+    assert_eq!(load(&path).unwrap().file.ports, ports());
 }
 
 #[test]
@@ -302,7 +315,8 @@ fn check_refuses_a_bad_file_with_the_reason() {
 fn check_refuses_a_missing_file() {
     let dir = tempfile::tempdir().unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = check(&dir.path().join("absent.toml"), &mut out, &mut err);
+    let absent = dir.path().join("absent.toml");
+    let code = check(&absent, &Instead::default(), &mut out, &mut err);
     assert_eq!((code, out.len()), (2, 0));
     let err = String::from_utf8(err).unwrap();
     assert!(err.contains("absent.toml"), "{err}");

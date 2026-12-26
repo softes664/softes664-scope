@@ -16,7 +16,9 @@
 #    which makes it a failure;
 # 8. the one tag filter is `tags: ["v*"]`: a release tag starts the workflow, a tag with another
 #    beginning does not;
-# 9. a folder made with `mkdir NAME` is not one of the repository, where the checkout has put it.
+# 9. a folder made with `mkdir NAME` is not one of the repository, where the checkout has put it;
+# 10. the job `archive` calls tools/check-archive.sh, with `--run` where its leg has `run: true` and
+#    without it elsewhere.
 # Then each rule is shown to fail, with its own message, on a broken copy of the workflow.
 #
 # The checks read the workflow as text, by indentation: block-style YAML with keys on their own
@@ -136,17 +138,34 @@ check_new_folders() {
     done
 }
 
+# check_archive_call FILE: rule 10; prints one line when it is broken.
+check_archive_call() {
+    local steps call='tools/check-archive.sh "$PLATFORM" dist/*.tar.gz'
+    # The lines of the job without their indentation and without comment lines.
+    steps=$(sed -n '/^  archive:/,/^  publish:/s/^ *//p' "$1" | grep -v '^#')
+    if [[ $steps != *tools/check-archive.sh* ]]; then
+        echo "$1: the job archive does not call tools/check-archive.sh"
+    elif [[ $steps != *'RUN: ${{ matrix.run }}'* || $steps != *'if [ "$RUN" = true ]; then
+tools/check-archive.sh --run "$PLATFORM" dist/*.tar.gz
+else
+'"$call"'
+fi'* ]]; then
+        echo "$1: the job archive does not call tools/check-archive.sh with --run for a leg with run: true, and without it elsewhere"
+    fi
+}
+
 # check FILE: prints one line per broken rule; prints nothing when the file keeps every rule.
 check() {
     check_rules "$1"
     check_tag_filter "$1"
     check_new_folders "$1"
+    check_archive_call "$1"
 }
 
-# 1-6, 8 and 9 on the real workflow
+# 1-6 and 8-10 on the real workflow
 problems=$(check "$workflow")
 if [ -z "$problems" ]; then
-    pass "release workflow: pins, permissions, guards, publish job, secrets, writers, tag filter, new folders"
+    pass "release workflow: pins, permissions, guards, publish job, secrets, writers, tag filter, new folders, archive check"
 else
     echo "$problems" >&2
     fail "release workflow breaks a rule (above)"
@@ -225,6 +244,10 @@ refused tag-filter-none "the tag filter is not" \
     "$(edited tag-filter-none 's/tags: \["v\*"\]/tags: ["v*", "!v0.*"]/')"
 refused folder-of-the-repository "mkdir assets: the repository has it already" \
     "$(edited folder-of-the-repository 's/mkdir release-files/mkdir assets/')"
+refused no-archive-check "the job archive does not call tools/check-archive.sh" \
+    "$(edited no-archive-check 's/^( +)tools\/check-archive\.sh .*$/$1true/mg')"
+refused archive-check-without-run "does not call tools/check-archive.sh with --run" \
+    "$(edited archive-check-without-run 's/(check-archive\.sh) --run/$1/')"
 
 if [ "$failed" -ne 0 ]; then
     echo "test-workflow: FAILED" >&2

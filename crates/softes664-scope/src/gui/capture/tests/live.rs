@@ -338,6 +338,7 @@ pub(super) fn reply(cmd: &str) -> Vec<u8> {
             captures: vec![cap0_running(10, 7, &[])],
             last: Vec::new(),
             reservations: vec![dialogs_reservation(true)],
+            owed: Vec::new(),
         },
         "reserve" | "resume" => Event::Reserved { id: "r-1".into() },
         "release" => Event::Released { id: "r-1".into() },

@@ -41,6 +41,8 @@ sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+# The agent asks the capture recorder's own code which cards it can record with.
+softes664-capture-agent.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { workspace = true, optional = true }

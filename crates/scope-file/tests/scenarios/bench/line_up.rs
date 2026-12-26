@@ -103,7 +103,10 @@ pub(super) fn ns(t: f64) -> String {
 }
 
 /// The network whose frames `ch` carries, byte for byte and in order, and its planned frames.
-fn by_content<'a>(ch: &Channel, frames: &'a [Planned]) -> Result<(Net, Vec<&'a Planned>), String> {
+pub(super) fn by_content<'a>(
+    ch: &Channel,
+    frames: &'a [Planned],
+) -> Result<(Net, Vec<&'a Planned>), String> {
     let mut why = Vec::new();
     for net in [Net::A, Net::B] {
         let sent = sent_on(frames, net);

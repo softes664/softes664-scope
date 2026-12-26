@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Build configuration of scope-analyze: the parts of its build that are not files of the crate
+# or of scope-decode, the library it is built with.
+# Written by tools/analyze-check.sh --write; tools/analyze-check.sh compares it.
+
+[crate]
+name = "scope-analyze"
+version = "0.1.0"
+
+[library]
+name = "scope-decode"
+version = "0.1.0"
+
+[rust-toolchain.toml]
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-unknown-linux-musl"]
+
+[workspace.package, inherited]
+workspace.package.edition = "2024"
+workspace.package.rust-version = "1.100.1"
+
+[.cargo/config]
+none
+
+[cargo tree -e normal,build --target x86_64-unknown-linux-musl]
+scope-analyze v0.1.0 (./crates/scope-analyze)
+scope-decode v0.1.0 (./crates/scope-decode)
+
+[build script]
+none

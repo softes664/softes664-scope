@@ -11,12 +11,13 @@
 #   * a dispatch does the same as a `release-candidate` push, on the ref it is given.
 #
 # Jobs: `archive`, one matrix leg per archive (macOS arm64 and x86_64 with the viewer, Linux
-# x86_64 with the viewer, Linux x86_64 musl without it, the capture agent), each building with
-# tools/archive.sh, unpacking its archive and running the binary where the runner can (`--version`,
-# `info` on a sample capture); then `publish`, which runs only on a tag push, needs `archive` (every
-# leg) and takes each archive by the tag's version, so a tag that does not name the crate version
-# releases nothing. Its release body is docs/release-notes/<version>.md. One release run per ref
-# at a time.
+# x86_64 with the viewer, Linux x86_64 musl without it, for the capture machine: the capture agent,
+# the recorder and their files), each building with tools/archive.sh and checking its archive with
+# tools/check-archive.sh, which also runs the programs where the runner can; then `publish`, which
+# runs only on a tag push, needs `archive` (every leg) and takes each archive by the tag's version,
+# so a tag that does not name the crate version releases nothing. Its release body is
+# docs/release-notes/<version>.md. One release run per ref at a time. The tags of the capture
+# recorder, `capture-agent-v*`, do not match the tag filter `v*`: they release nothing here.
 #
 # Hygiene: every action is pinned by full commit SHA with its tag in a comment; top-level
 # `permissions: contents: read`, and `contents: write` for `publish` alone; no secrets are read
@@ -57,7 +58,7 @@ jobs:
             os: macos-15
             run: true
             zig: false
-          # Cross-built on the arm64 runner; the binary is not run here.
+          # Cross-built on the arm64 runner; the programs are not run here.
           - platform: macos-x86_64
             target: x86_64-apple-darwin
             os: macos-15
@@ -68,6 +69,7 @@ jobs:
             os: ubuntu-24.04
             run: true
             zig: false
+          # For the capture machine: static, with the recorder and the files of the service.
           - platform: linux-x86_64-musl
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
@@ -102,20 +104,10 @@ jobs:
       - name: check the archive
         run: |
           set -euo pipefail
-          mkdir unpacked
-          tar -xzf dist/*.tar.gz -C unpacked
-          bin=$(echo unpacked/*/softes664-scope)
-          file -b "$bin" | tee file.txt
-          case $PLATFORM in
-          macos-x86_64) grep -q 'x86_64' file.txt ;;
-          linux-x86_64-musl)
-            grep -q 'static' file.txt
-            if grep -q 'dynamically linked' file.txt; then exit 1; fi
-            ;;
-          esac
           if [ "$RUN" = true ]; then
-            "$bin" --version
-            "$bin" info tests/data/sabre_tx100.scope.pcapng
+            tools/check-archive.sh --run "$PLATFORM" dist/*.tar.gz
+          else
+            tools/check-archive.sh "$PLATFORM" dist/*.tar.gz
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# A workspace of its own: its lock file and its release profile are the analyzer's alone. The library
+# is a member of the root workspace and takes its edition, rust-version and lints from there.
+[workspace]
+
+[package]
+name = "scope-analyze"
+description = "The capture analyzer of softes664-scope"
+# The analyzer's own version: a released version is frozen, a change needs a new one.
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/softes664/softes664-scope"
+authors = ["Konstantin Tarandevich"]
+rust-version = "1.100.1"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "scope-analyze"
+path = "src/main.rs"
+
+[dependencies]
+scope-decode = { path = "../scope-decode" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
+
+# Release builds check every arithmetic overflow, in the library's code too.
+[profile.release]
+overflow-checks = true
+
+# The lints of the root workspace, repeated: tools/analyze-check.sh fails when they differ.
+# The root Cargo.toml gives their reasons.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+items_after_statements = "allow"
+cognitive_complexity = "warn"
+undocumented_unsafe_blocks = "warn"

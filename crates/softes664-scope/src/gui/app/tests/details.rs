@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The details panel of a frame with a wrong field: its red labels, the outline of its selected
-//! bytes in the dump, and the scroll of each column to the red field when a frame is newly shown.
+//! bytes in the dump, and the scroll of each column to the red field when a frame is newly shown;
+//! the height of the panel and the room it leaves above it.
 
 use scope_core::model::{Net, Warning, WarningKind, idx32};
 
@@ -420,4 +421,155 @@ fn the_wrong_field_is_a_filled_red_label_and_a_clean_frame_has_none() {
         assert_ne!(w.ground_of(tree_row(&w, name)), Some(ground), "{name}");
         assert_ne!(w.text_colour(name), Some(text), "{name}");
     }
+}
+
+/// The least window.
+const LEAST: Vec2 = Vec2::new(640.0, 360.0);
+/// Least height of the panel, px.
+const LEAST_PANEL: f32 = 120.0;
+
+/// The bench capture in a window of `size`, a frame's details shown.
+fn panel_in(size: Vec2) -> Window {
+    let mut w = Window::open(|_| Start::default());
+    w.screen = size;
+    let f = vl_frames(w.run(), 17)[0];
+    show_frame(&mut w, with_warning(None, f), f);
+    w
+}
+
+/// Drags the upper edge of the panel to the height `y` of the window.
+fn drag_edge(w: &mut Window, y: f32) {
+    let from = w.widget("Resize panel").center();
+    w.drag(from, Pos2::new(from.x, y));
+    settle(w);
+}
+
+/// Height of the panel in the last pass, px.
+fn panel_height(w: &Window) -> f32 {
+    w.screen.y - w.widget("Resize panel").center().y
+}
+
+/// Where the last pass painted `text`, whole and inside the window.
+fn whole(w: &Window, text: &str) -> Option<Rect> {
+    let window = Rect::from_min_size(Pos2::ZERO, w.screen);
+    w.shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => {
+            let r = Rect::from_min_size(t.pos, t.galley.size());
+            let seen = window.intersect(c.clip_rect).expand(0.1);
+            seen.contains_rect(r).then_some(r)
+        }
+        _ => None,
+    })
+}
+
+/// Checks that `texts` are painted whole, one under the other, and the panel under them, the bar of
+/// the overview whole too.
+fn check_above_panel(w: &Window, texts: &[&str], case: &str) {
+    let mut above = 0.0;
+    for text in texts {
+        let r = whole(w, text).unwrap_or_else(|| panic!("{case}: {text:?} is not in sight"));
+        assert!(r.top() >= above, "{case}: {text:?} at {r}, under {above}");
+        above = r.bottom();
+    }
+    let panel = w.screen.y - panel_height(w);
+    assert!(above <= panel, "{case}: {above} above the panel, {panel}");
+    let bar = w.shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Rect(r) if r.fill == pal::MINIMAP_BG => Some((r.rect, c.clip_rect)),
+        _ => None,
+    });
+    let (bar, clip) = bar.expect("the bar of the overview");
+    assert!(clip.contains_rect(bar), "{case}: the bar {bar} in {clip}");
+    let title = whole(w, "Frame details").expect("the title of the panel");
+    assert!(title.top() >= panel, "{case}: {title} in the panel");
+}
+
+/// Checks that the time axis, a channel row, the overview and the legend are in sight above the
+/// panel.
+fn check_room(w: &Window, case: &str) {
+    // a label of the axis, the row's two lines
+    let texts = [
+        "20 ms",
+        "Network A",
+        "sabre · all VLs",
+        "Overview",
+        "Legend",
+    ];
+    check_above_panel(w, &texts, case);
+    let rows = w.geom().rows_rect.height();
+    assert!(rows >= tl::CHANNEL_ROW_H - 0.1, "{case}: rows of {rows} px");
+}
+
+/// Dragged to the top of the window the panel leaves the legend, the overview, the time axis and
+/// one channel row in sight, also under the summary and the search bar; dragged down it keeps its
+/// least height.
+#[test]
+fn the_panel_dragged_up_leaves_room_for_the_timeline() {
+    for size in [SCREEN, Vec2::new(1280.0, 800.0)] {
+        for bars in [false, true] {
+            let mut w = panel_in(size);
+            w.app.summary_open = bars;
+            w.app.search.open = bars;
+            settle(&mut w);
+            let case = format!("{size}, bars {bars}");
+            assert_eq!(panel_height(&w), 240.0, "{case}: at first");
+            drag_edge(&mut w, 0.0);
+            check_room(&w, &case);
+            assert!(panel_height(&w) > 240.0, "{case}: higher than at first");
+            drag_edge(&mut w, size.y - 1.0);
+            assert_eq!(panel_height(&w), LEAST_PANEL, "{case}: dragged down");
+            check_room(&w, &case);
+        }
+    }
+}
+
+/// In the least window the panel has its least height, dragged or not, and the timeline gives
+/// way: the overview and the legend stay in sight.
+#[test]
+fn the_panel_in_the_least_window_leaves_the_overview_and_the_legend() {
+    let mut w = panel_in(LEAST);
+    for case in ["at first", "dragged up"] {
+        assert_eq!(panel_height(&w), LEAST_PANEL, "{case}");
+        check_above_panel(&w, &["Overview", "Legend"], case);
+        drag_edge(&mut w, 0.0);
+    }
+}
+
+/// With the summary open in the least window the panel gets lower than its least height, dragged or
+/// not: the overview and the legend above it and its title row with × stay whole.
+#[test]
+fn the_panel_under_the_summary_in_the_least_window_keeps_its_title_row() {
+    let mut w = panel_in(LEAST);
+    w.app.summary_open = true;
+    settle(&mut w);
+    let window = Rect::from_min_size(Pos2::ZERO, LEAST);
+    for case in ["at first", "dragged up"] {
+        let height = panel_height(&w);
+        assert!(height < LEAST_PANEL, "{case}: {height} px");
+        check_above_panel(&w, &["Overview", "Legend"], case);
+        let close = w.widget("Close frame details");
+        assert!(window.contains_rect(close), "{case}: × at {close}");
+        assert!(close.top() >= LEAST.y - height, "{case}: × at {close}");
+        drag_edge(&mut w, 0.0);
+    }
+    w.app.summary_open = false;
+    settle(&mut w);
+    assert_eq!(panel_height(&w), LEAST_PANEL, "the summary closed");
+}
+
+/// The room is kept when the window is made smaller after the drag, and in a window made larger
+/// again the panel can be dragged up again.
+#[test]
+fn the_panel_keeps_the_room_when_the_window_changes() {
+    let mut w = panel_in(SCREEN);
+    drag_edge(&mut w, 0.0);
+    let most = panel_height(&w);
+    w.screen = Vec2::new(1280.0, 500.0);
+    settle(&mut w);
+    check_room(&w, "made smaller");
+    w.screen = SCREEN;
+    settle(&mut w);
+    check_room(&w, "made larger");
+    drag_edge(&mut w, 0.0);
+    check_room(&w, "dragged again");
+    assert_eq!(panel_height(&w), most, "as high as before");
 }

@@ -13,6 +13,8 @@
 # the field tree, the column titled Fields (e.g. "Destination port"); without a selected frame,
 # or with a name that is no field of it, the drawing fails.
 # SCOPE_RENDER_SUMMARY=1 shows the summary block, as its button does (default: hidden).
+# SCOPE_RENDER_DETAILS=1 drags the upper edge of the details panel to the top of the window; without
+# a frame that --at or --find selected the drawing fails.
 # SCOPE_RENDER_LEGEND=1 shows the list of the legend, with a pointer on its line.
 # SCOPE_RENDER_SIZE is the window, WIDTHxHEIGHT in points (default 1440x900; 640x360 is its least
 # size).

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Rect, Stroke, Ui, pos2, vec2};
 
 use super::form::{self, Action, Form, List, Unfolded};
+use super::machine::Tone;
 use super::steady::Steady;
 use super::widgets::{self as w, Side, strong};
 use super::worker::{connector, part_len};
@@ -43,7 +44,8 @@ const MARGIN: f32 = 12.0;
 const FROM_TOP: f32 = 0.1;
 /// Above the end button.
 const ABOVE_END: f32 = 16.0;
-/// The rows that each line on a refused start or stop may take under the button.
+/// The rows that each line on a refused start or stop may take under the button; several causes share
+/// them.
 const REFUSAL_ROWS: usize = 4;
 
 /// The capture dialog: a window over the main view. Its state, its session and its capture are kept
@@ -289,14 +291,15 @@ impl Dialog {
     fn content(&mut self, ui: &mut Ui, height: f32) -> Option<Action> {
         let end = form::end_button(&self.m);
         let width = WIDTH - 2.0 * SIDE;
-        let refusal: Vec<_> = self
-            .m
-            .refusal
-            .iter()
+        let refusal = self.m.under_button();
+        let causes = refusal.iter().filter(|l| l.tone == Tone::Note).count();
+        let rows = REFUSAL_ROWS / causes.max(1);
+        let refusal: Vec<_> = refusal
+            .into_iter()
             .map(|l| {
                 let look = form::look(l.tone);
-                let galley = w::layout(ui, &l.text, look, width, REFUSAL_ROWS);
-                (l.clone(), look, galley)
+                let galley = w::layout(ui, &l.text, look, width, rows);
+                (l, look, galley)
             })
             .collect();
         let refusal_height: f32 = refusal.iter().map(|(_, _, g)| g.size().y + 8.0).sum();

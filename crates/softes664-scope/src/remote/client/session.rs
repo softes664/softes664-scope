@@ -17,28 +17,31 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::io::{bare, bare_pcaps, read_events, rename_new, unexpected};
+use super::io::{bare, bare_beside, bare_stored, read_events, rename_new, unexpected};
 use super::{ABORT_CHECK, part_path};
 use crate::remote::address::{Address, SshTarget};
-#[cfg(any(feature = "gui", test))]
-use crate::remote::proto::FileInfo;
 use crate::remote::proto::{
-    self, Event, Finished, Outcome, PROTO, PortInfo, Reservation, Reserve, Running, Start, Stopped,
-    TableInfo,
+    self, Event, FileInfo, Finished, Owed, PROTO, PortInfo, RefusedPort, Reservation, Reserve,
+    Running, Start, Stopped, TableInfo,
 };
 use crate::remote::tunnel::{Ssh, Tunnel};
 
 /// Chunks and events buffered between the reader thread and the session (4 MiB of payload).
 const QUEUE: usize = 64;
 
+/// How long a client waits for the answer to a command, at most. The agent runs one command at a
+/// time, so a command may wait behind the starts and stops of others: this is more than one failed
+/// start, one stop and one owed capture made up for of each of 4 End Systems take on a stalled disk
+/// (`FAILED_START_S`, `STOP_S` and `SETTLE_S` in the agent's `capture/ends.rs`, which checks the sum
+/// when it is compiled).
+pub const ANSWER: Duration = Duration::from_secs(360);
+
 /// How long the client waits.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
     /// From the connection to the agent to its `hello`, which the agent gives at once.
     pub hello: Duration,
-    /// For the answer to a command. The agent runs one command at a time, and a start or a stop
-    /// takes up to about 24 s: with several End Systems a command may wait behind several of
-    /// them.
+    /// For the answer to a command, [`ANSWER`] outside of tests.
     pub answer: Duration,
     /// In a payload, the longest wait for its next part; for a command line, the longest write
     /// without progress.
@@ -53,7 +56,7 @@ impl Default for Timeouts {
     fn default() -> Self {
         Self {
             hello: Duration::from_secs(20),
-            answer: Duration::from_secs(300),
+            answer: ANSWER,
             payload: Duration::from_secs(30),
             alive: Duration::from_secs(15),
         }
@@ -94,8 +97,12 @@ pub enum Error {
     Timeout(String),
     /// The file to fetch is no longer on the agent.
     Gone(String),
-    /// The agent answered `error`.
-    Agent { cmd: String, msg: String },
+    /// The agent answered `error`; `refused`: the port because of which it refused a start.
+    Agent {
+        cmd: String,
+        msg: String,
+        refused: Option<RefusedPort>,
+    },
     /// The agent speaks another protocol, or sent something unexpected.
     Protocol(String),
     /// The configuration table cannot be used for a capture.
@@ -129,8 +136,8 @@ impl fmt::Display for Error {
                 f,
                 "{file}: the file is no longer on the agent (another client fetched it)"
             ),
-            Error::Agent { cmd, msg } if cmd.is_empty() => write!(f, "agent: {msg}"),
-            Error::Agent { cmd, msg } => write!(f, "agent refused `{cmd}`: {msg}"),
+            Error::Agent { cmd, msg, .. } if cmd.is_empty() => write!(f, "agent: {msg}"),
+            Error::Agent { cmd, msg, .. } => write!(f, "agent refused `{cmd}`: {msg}"),
             Error::Protocol(m) => write!(f, "protocol: {m}"),
             Error::Io(m) | Error::Table(m) => f.write_str(m),
             Error::Checksum { expected, got } => {
@@ -161,6 +168,8 @@ pub struct Status {
     pub last: Vec<Finished>,
     /// The reservations, oldest first.
     pub reservations: Vec<Reservation>,
+    /// The End Systems whose cards an ended capture has not put back yet.
+    pub owed: Vec<Owed>,
 }
 
 /// From the reader thread.
@@ -291,7 +300,9 @@ impl Session {
             Some(Item::Event(Event::Hello { version, proto })) => Err(Error::Protocol(format!(
                 "agent {version} speaks proto {proto}, this client proto {PROTO}"
             ))),
-            Some(Item::Event(Event::Error { cmd, msg })) => Err(Error::Agent { cmd, msg }),
+            Some(Item::Event(Event::Error { cmd, msg, refused })) => {
+                Err(Error::Agent { cmd, msg, refused })
+            }
             Some(_) => Err(Error::Protocol("no `hello` from the agent".into())),
         }
     }
@@ -328,20 +339,20 @@ impl Session {
                 captures,
                 last,
                 reservations,
+                owed,
             } => {
                 let running = captures.iter().map(|c| &c.file);
                 for file in running.chain(last.iter().map(|l| &l.file)) {
                     bare("status", file)?;
                 }
                 for l in &last {
-                    if let Outcome::Done(totals) = &l.outcome {
-                        bare_pcaps("status", totals)?;
-                    }
+                    bare_beside("status", l.outcome.totals(), l.outcome.recorded())?;
                 }
                 Ok(Status {
                     captures,
                     last,
                     reservations,
+                    owed,
                 })
             }
             ev => Err(unexpected("status", &ev)),
@@ -374,18 +385,17 @@ impl Session {
         }
     }
 
-    /// The capture files on the host, without tcpdump's own pcaps; every name is a bare capture
-    /// file name (the capture dialog; absent without `gui`).
+    /// The capture files on the host and the files beside them, each by its bare name
+    /// ([`proto::valid_stored_name`]). A client looks there for the files of its own capture when the
+    /// agent no longer knows how that ended.
     ///
     /// # Errors
     /// The agent's `error`, an unexpected answer or file name, or a broken session.
-    #[cfg(any(feature = "gui", test))]
     pub fn files(&mut self) -> Result<Vec<FileInfo>, Error> {
         match self.request(&proto::Command::Files, None)? {
-            Event::Files { mut files } => {
-                files.retain(|f| !proto::valid_pcap_name(&f.name));
+            Event::Files { files } => {
                 for f in &files {
-                    bare("files", &f.name)?;
+                    bare_stored("files", &f.name)?;
                 }
                 Ok(files)
             }
@@ -420,7 +430,7 @@ impl Session {
         match self.request(&stop, None)? {
             Event::Stopped(st) => {
                 bare("stop", &st.file)?;
-                bare_pcaps("stop", &st.totals).map(|()| st)
+                bare_beside("stop", Some(&st.totals), st.totals.recorded.as_deref()).map(|()| st)
             }
             ev => Err(unexpected("stop", &ev)),
         }
@@ -680,7 +690,9 @@ impl Session {
             None => self.next(deadline)?,
         };
         match answer {
-            Some(Item::Event(Event::Error { cmd, msg })) => Err(Error::Agent { cmd, msg }),
+            Some(Item::Event(Event::Error { cmd, msg, refused })) => {
+                Err(Error::Agent { cmd, msg, refused })
+            }
             Some(Item::Event(ev)) => Ok(ev),
             Some(_) => {
                 self.broken = true;

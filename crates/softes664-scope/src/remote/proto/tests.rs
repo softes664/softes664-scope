@@ -18,13 +18,13 @@ fn utc_stamps() {
 fn start() -> Start {
     Start {
         ports: vec!["cap0".into(), "cap1".into()],
-        filter: "ether src 02:00:00:00:00:01".into(),
         table_b64: Some("AAEC".into()),
         speed_mbps: 100,
         note: Some("first \"run\"\nline two".into()),
         periods: Some(40),
         reservation: None,
         pcap: false,
+        recording: false,
     }
 }
 
@@ -39,13 +39,13 @@ fn all_commands() -> Vec<Command> {
         Command::Start(start()),
         Command::Start(Start {
             ports: vec!["cap0".into()],
-            filter: String::new(),
             table_b64: None,
             speed_mbps: 10,
             note: None,
             periods: None,
             reservation: Some("5f3a91c2-1".into()),
             pcap: true,
+            recording: true,
         }),
         Command::Stop {
             file: "20261211T101500Z-es-1.scope.pcapng".into(),
@@ -101,7 +101,7 @@ fn running() -> Running {
         elapsed_ms: 1200,
         frames: [("pa".to_string(), 10), ("pb".to_string(), 9)].into(),
         bytes: 5000,
-        errors: vec!["port pb: tcpdump ended".into()],
+        errors: vec!["port pb: the recorder stopped".into()],
     }
 }
 
@@ -112,6 +112,14 @@ fn done() -> Outcome {
         size: 5000,
         ..Totals::default()
     })
+}
+
+fn finished(end_system: &str, outcome: Outcome) -> Finished {
+    Finished {
+        file: "w.scope.pcapng".into(),
+        end_system: end_system.into(),
+        outcome,
+    }
 }
 
 fn port(link: bool) -> PortInfo {
@@ -162,26 +170,22 @@ fn all_events() -> Vec<Event> {
                     name: "x-A.pcap".into(),
                     size: 136,
                 }],
-                failed: [(
-                    "cap0".to_string(),
-                    "tcpdump ended with exit status: 1".into(),
-                )]
-                .into(),
+                failed: [("cap0".to_string(), "the recorder stopped: no link".into())].into(),
+                failed_at_stop: vec!["cap0".into()],
+                ..Totals::default()
             },
         }),
         Event::Status {
             captures: Vec::new(),
             last: Vec::new(),
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
         Event::Status {
             captures: vec![running()],
-            last: vec![Finished {
-                file: "w.scope.pcapng".into(),
-                end_system: "es-2".into(),
-                outcome: done(),
-            }],
+            last: vec![finished("es-2", done())],
             reservations: vec![reservation()],
+            owed: Vec::new(),
         },
         Event::Status {
             captures: Vec::new(),
@@ -190,10 +194,18 @@ fn all_events() -> Vec<Event> {
                 end_system: "es-2".into(),
                 outcome: Outcome::Failed {
                     error: "finishing w.scope.pcapng: disk".into(),
-                    kept: true,
+                    kept: Some(Totals {
+                        frames: [("cap0".to_string(), 7)].into(),
+                        drops: [("cap0".to_string(), None)].into(),
+                        size: 99,
+                        failed: [("cap0".to_string(), "no end".into())].into(),
+                        ..Totals::default()
+                    }),
+                    recorded: None,
                 },
             }],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
         Event::Reserved {
             id: "5f3a91c2-1".into(),
@@ -215,6 +227,8 @@ fn all_events() -> Vec<Event> {
             file: "x.scope.pcapng".into(),
         },
         Event::error("start", "port p9 unknown"),
+        refused_start(false),
+        refused_start(true),
     ]
 }
 
@@ -252,15 +266,24 @@ fn wire_form_matches_the_document() {
     let Command::Start(s) = cmd else {
         panic!("{cmd:?}")
     };
-    assert_eq!(s.filter, "");
+    assert!(!s.pcap && !s.recording, "absent means no");
     assert_eq!((s.table_b64.as_deref(), s.speed_mbps), (Some("AA=="), 10));
     let mut buf = Vec::new();
-    write_command(&mut buf, &Command::Start(s)).unwrap();
+    write_command(&mut buf, &Command::Start(s.clone())).unwrap();
+    let line = String::from_utf8(buf).unwrap();
     assert!(
-        String::from_utf8(buf)
-            .unwrap()
-            .contains(r#""table_b64":"AA==","speed_mbps":10"#)
+        line.contains(r#""table_b64":"AA==","speed_mbps":10"#),
+        "{line}"
     );
+    assert!(!line.contains("recording"), "{line}");
+    let mut buf = Vec::new();
+    let s = Start {
+        recording: true,
+        ..s
+    };
+    write_command(&mut buf, &Command::Start(s)).unwrap();
+    let line = String::from_utf8(buf).unwrap();
+    assert!(line.contains(r#""recording":true"#), "{line}");
     let table = Command::Table {
         path: "/t/x.bin".into(),
     };
@@ -307,8 +330,18 @@ fn wire_form_matches_the_document() {
 }
 
 #[test]
-fn the_protocol_is_version_3() {
-    assert_eq!(PROTO, 3);
+fn the_protocol_is_version_4() {
+    assert_eq!(PROTO, 4);
+}
+
+/// An older client that sends a filter is told so: its capture would hold more than it asked for.
+#[test]
+fn a_filter_in_a_start_is_refused() {
+    let line = r#"{"cmd":"start","ports":["cap0"],"speed_mbps":10,"filter":"arp"}"#;
+    match parse_command(line) {
+        Err(Event::Error { msg, .. }) => assert!(msg.contains("filter"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -317,14 +350,10 @@ fn status_on_the_wire() {
         parse_command(r#"{"cmd":"status"}"#).unwrap(),
         Command::Status
     );
-    let finished = |end_system: &str, outcome| Finished {
-        file: "w.scope.pcapng".into(),
-        end_system: end_system.into(),
-        outcome,
-    };
     let failed = Outcome::Failed {
         error: "disk".into(),
-        kept: false,
+        kept: None,
+        recorded: None,
     };
     let one = Running {
         file: "v.scope.pcapng".into(),
@@ -341,6 +370,7 @@ fn status_on_the_wire() {
                 captures: Vec::new(),
                 last: Vec::new(),
                 reservations: Vec::new(),
+                owed: Vec::new(),
             },
             r#"{"ev":"status","captures":[],"last":[],"reservations":[]}"#,
         ),
@@ -349,11 +379,12 @@ fn status_on_the_wire() {
                 captures: vec![running()],
                 last: vec![finished("es-2", done())],
                 reservations: Vec::new(),
+                owed: Vec::new(),
             },
             concat!(
                 r#"{"ev":"status","captures":[{"file":"x.scope.pcapng","end_system":"es-2","#,
                 r#""ports":["pa","pb"],"elapsed_ms":1200,"frames":{"pa":10,"pb":9},"#,
-                r#""bytes":5000,"errors":["port pb: tcpdump ended"]}],"#,
+                r#""bytes":5000,"errors":["port pb: the recorder stopped"]}],"#,
                 r#""last":[{"file":"w.scope.pcapng","end_system":"es-2","#,
                 r#""frames":{"pa":10,"pb":9},"drops":{"pa":0,"pb":null},"size":5000}],"#,
                 r#""reservations":[]}"#
@@ -364,24 +395,97 @@ fn status_on_the_wire() {
                 captures: vec![one, running()],
                 last: vec![finished("es-1", failed), finished("es-2", done())],
                 reservations: vec![reservation()],
+                owed: vec![Owed {
+                    end_system: "es-2".into(),
+                    why: "its cards".into(),
+                }],
             },
             concat!(
                 r#"{"ev":"status","captures":[{"file":"v.scope.pcapng","end_system":"es-1","#,
                 r#""ports":["cap0"],"elapsed_ms":5,"frames":{"cap0":1},"bytes":99,"errors":[]},"#,
                 r#"{"file":"x.scope.pcapng","end_system":"es-2","#,
                 r#""ports":["pa","pb"],"elapsed_ms":1200,"frames":{"pa":10,"pb":9},"#,
-                r#""bytes":5000,"errors":["port pb: tcpdump ended"]}],"#,
+                r#""bytes":5000,"errors":["port pb: the recorder stopped"]}],"#,
                 r#""last":[{"file":"w.scope.pcapng","end_system":"es-1","error":"disk"},"#,
                 r#"{"file":"w.scope.pcapng","end_system":"es-2","#,
                 r#""frames":{"pa":10,"pb":9},"drops":{"pa":0,"pb":null},"size":5000}],"#,
                 r#""reservations":[{"id":"5f3a91c2-1","end_systems":["sabre"],"#,
-                r#""who":"softes664","why":"board test es-tx","held_ms":61000}]}"#
+                r#""who":"softes664","why":"board test es-tx","held_ms":61000}],"#,
+                r#""owed":[{"end_system":"es-2","why":"its cards"}]}"#
             ),
         ),
     ] {
         let mut buf = Vec::new();
         write_event(&mut buf, &ev).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap().trim_end(), line);
+        assert_eq!(parse_event(line).unwrap(), ev, "{line}");
+    }
+}
+
+/// A stop that failed over a card says all the same what the file holds and which port failed.
+#[test]
+fn a_kept_file_on_the_wire() {
+    let kept = |failed: &str| {
+        [
+            r#"{"file":"w.scope.pcapng","end_system":"es-1","error":"a card","kept":{"#,
+            r#""frames":{"pa":7},"drops":{"pa":null},"size":99"#,
+            failed,
+            "}}",
+        ]
+        .concat()
+    };
+    let line = kept(r#","failed":{"pa":"no end"},"failed_at_stop":["pa"]"#);
+    let last: Finished = serde_json::from_str(&line).unwrap();
+    let Outcome::Failed {
+        error,
+        kept: Some(t),
+        recorded: None,
+    } = &last.outcome
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!(
+        (error.as_str(), t.size, t.drops["pa"]),
+        ("a card", 99, None)
+    );
+    assert_eq!(
+        (t.failed["pa"].as_str(), &t.failed_at_stop[..]),
+        ("no end", &["pa".to_owned()][..])
+    );
+    assert_eq!(serde_json::to_string(&last).unwrap(), line);
+    // nothing failed but the card
+    let last: Finished = serde_json::from_str(&kept("")).unwrap();
+    assert_eq!(serde_json::to_string(&last).unwrap(), kept(""));
+}
+
+/// The refusal of a `start` because of the port `cap0`.
+fn refused_start(gone: bool) -> Event {
+    let port = "cap0".into();
+    Event::Error {
+        cmd: "start".into(),
+        msg: "no".into(),
+        refused: Some(RefusedPort { port, gone }),
+    }
+}
+
+/// `port` and `gone` stand in the error itself, and an error without them names no port.
+#[test]
+fn a_refused_port_on_the_wire() {
+    for (ev, line) in [
+        (
+            Event::error("start", "no"),
+            r#"{"ev":"error","cmd":"start","msg":"no"}"#,
+        ),
+        (
+            refused_start(false),
+            r#"{"ev":"error","cmd":"start","msg":"no","port":"cap0"}"#,
+        ),
+        (
+            refused_start(true),
+            r#"{"ev":"error","cmd":"start","msg":"no","port":"cap0","gone":true}"#,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&ev).unwrap(), line);
         assert_eq!(parse_event(line).unwrap(), ev, "{line}");
     }
 }
@@ -407,7 +511,7 @@ fn start_takes_no_board_and_no_lb() {
         let line = format!(
             r#"{{"cmd":"start","ports":["p"],"table_b64":"","speed_mbps":10,"{key}":{value}}}"#
         );
-        let Err(Event::Error { cmd, msg }) = parse_command(&line) else {
+        let Err(Event::Error { cmd, msg, .. }) = parse_command(&line) else {
             panic!("{key} not refused")
         };
         assert!(
@@ -429,7 +533,7 @@ fn stop_names_its_capture() {
     write_command(&mut buf, &stop).unwrap();
     assert_eq!(String::from_utf8(buf).unwrap().trim_end(), line);
     match parse_command(r#"{"cmd":"stop"}"#) {
-        Err(Event::Error { cmd, msg }) => {
+        Err(Event::Error { cmd, msg, .. }) => {
             assert!(cmd == "stop" && msg.contains("`file`"), "{cmd}: {msg}");
         }
         other => panic!("{other:?}"),
@@ -460,7 +564,7 @@ fn start_needs_one_speed_and_takes_the_bytes_of_a_table() {
         (r#""table_b64":"AA==","speed_mbps":-1"#, "bad `start`"),
     ] {
         match start(bad) {
-            Err(Event::Error { cmd, msg }) => {
+            Err(Event::Error { cmd, msg, .. }) => {
                 assert_eq!(cmd, "start");
                 assert!(
                     msg.contains("bad `start`") && msg.contains(key),
@@ -551,7 +655,8 @@ fn unknown_command_gives_an_error_event() {
         parse_command(r#"{"cmd":"reboot"}"#),
         Err(Event::Error {
             cmd: "reboot".into(),
-            msg: "unknown command `reboot`".into()
+            msg: "unknown command `reboot`".into(),
+            refused: None,
         })
     );
 }
@@ -631,85 +736,6 @@ fn event_line_cut_by_eof_is_an_error() {
     );
 }
 
-#[test]
-fn end_system_names() {
-    for ok in ["board", "es-1", "_x", "-x", "a.b", "A9_.-", &"b".repeat(40)] {
-        assert!(valid_end_system(ok), "{ok}");
-    }
-    for bad in ["", ".x", "../x", "a/b", "a b", "é", "a\0", &"b".repeat(41)] {
-        assert!(!valid_end_system(bad), "{bad:?}");
-    }
-}
-
-#[test]
-fn file_names() {
-    for ok in [
-        "20261211T101500Z-es-1.scope.pcapng",
-        "20261211T101500Z-es-1-2.scope.pcapng",
-        "x.scope.pcapng",
-    ] {
-        assert!(valid_file_name(ok), "{ok}");
-    }
-    let long = format!("{}{CAPTURE_SUFFIX}", "a".repeat(256 - CAPTURE_SUFFIX.len()));
-    for bad in [
-        "",
-        "..",
-        ".",
-        ".scope.pcapng",
-        "../x.scope.pcapng",
-        "/etc/passwd",
-        "a/b.scope.pcapng",
-        "x.pcapng",
-        "x.scope.pcapng.tmp",
-        "x.pcap",
-        "a b.scope.pcapng",
-        "a\\b.scope.pcapng",
-        "a\0.scope.pcapng",
-        long.as_str(),
-    ] {
-        assert!(!valid_file_name(bad), "{bad:?}");
-    }
-}
-
-#[test]
-fn pcap_names() {
-    assert_eq!(pcap_suffix(Network::B), "-B.pcap");
-    for (file, net, name) in [
-        (
-            "20261211T101500Z-es-1.scope.pcapng",
-            Network::A,
-            "20261211T101500Z-es-1-A.pcap",
-        ),
-        (
-            "20261211T101500Z-es-1-2.scope.pcapng",
-            Network::B,
-            "20261211T101500Z-es-1-2-B.pcap",
-        ),
-    ] {
-        assert_eq!(pcap_name(file, net), name);
-        assert!(valid_pcap_name(name) && valid_stored_name(name), "{name}");
-        assert!(!valid_file_name(name), "{name}");
-    }
-    assert!(valid_stored_name("x.scope.pcapng"));
-    let long = format!("{}-A.pcap", "a".repeat(256 - "-A.pcap".len()));
-    for bad in [
-        "",
-        "-A.pcap",
-        ".x-A.pcap",
-        "../x-A.pcap",
-        "a/x-A.pcap",
-        "x.pcap",
-        "x-C.pcap",
-        "x-a.pcap",
-        "x-A.pcap.failed",
-        "x-A.pcapng",
-        "a b-A.pcap",
-        long.as_str(),
-    ] {
-        assert!(!valid_stored_name(bad), "{bad:?}");
-    }
-}
-
 /// `pcap` of a `start`, and `pcap` and `failed` of its result, are there only when they say
 /// something.
 #[test]
@@ -740,7 +766,7 @@ fn pcap_and_failed_ports_on_the_wire() {
 fn a_start_with_stamps_is_refused() {
     for value in [r#""adapter""#, r#""host""#, "null", "1"] {
         let line = format!(r#"{{"cmd":"start","ports":["p"],"speed_mbps":10,"stamps":{value}}}"#);
-        let Err(Event::Error { cmd, msg }) = parse_command(&line) else {
+        let Err(Event::Error { cmd, msg, .. }) = parse_command(&line) else {
             panic!("{value} is taken")
         };
         assert_eq!(cmd, "start");

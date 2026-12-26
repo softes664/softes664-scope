@@ -7,8 +7,7 @@
 //! [`decode`] gives the file header, every whole record and whether the file ends inside one more.
 //! Only a file that has no pcap header, or whose link type is not Ethernet, is a [`PcapError`]; the
 //! format version, the FCS bits of the link type field, the original length and a stamp fraction of
-//! a second or more are not judged. [`decode_header`] and [`decode_record_header`] are the two
-//! steps a reader of a byte stream uses.
+//! a second or more are not judged.
 
 use std::fmt;
 
@@ -132,7 +131,7 @@ pub struct Capture<'a> {
 /// # Errors
 /// `Short` when `b` holds fewer than 24 bytes, `Magic` when it begins with no pcap magic. The
 /// link type is not judged here.
-pub fn decode_header(b: &[u8]) -> Result<PcapHeader, PcapError> {
+fn decode_header(b: &[u8]) -> Result<PcapHeader, PcapError> {
     let head = b.get(..HEADER_LEN).ok_or(PcapError::Short)?;
     let first = le32(head, 0).ok_or(PcapError::Short)?;
     let (big_endian, nanos) = magic(first).ok_or(PcapError::Magic(first.swap_bytes()))?;
@@ -147,8 +146,7 @@ pub fn decode_header(b: &[u8]) -> Result<PcapHeader, PcapError> {
 
 /// The record header at the start of `b`, in the byte order of `header`; `None` when `b` holds
 /// fewer than 16 bytes.
-#[must_use]
-pub fn decode_record_header(header: &PcapHeader, b: &[u8]) -> Option<RecordHeader> {
+fn decode_record_header(header: &PcapHeader, b: &[u8]) -> Option<RecordHeader> {
     let read32 = |at| word(header.big_endian, b, at);
     Some(RecordHeader {
         sec: read32(0)?,

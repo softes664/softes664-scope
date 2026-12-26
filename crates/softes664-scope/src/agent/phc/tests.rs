@@ -369,10 +369,24 @@ fn sysfs(entries: &[&str]) -> tempfile::TempDir {
 
 #[test]
 fn the_device_of_a_port_comes_from_sysfs() {
-    for (entry, path) in [("ptp3", "/dev/ptp3"), ("ptp12", "/dev/ptp12")] {
+    for entry in ["ptp3", "ptp12"] {
         let sys = sysfs(&[entry]);
-        assert_eq!(device_path(sys.path(), "pa"), Ok(PathBuf::from(path)));
+        let path = sys.path().join("dev").join(entry);
+        assert_eq!(device_path(sys.path(), "pa"), Ok(path));
     }
+    // Only cards made of files have their devices elsewhere.
+    assert_eq!(devices_dir(Path::new("/sys")), Path::new("/dev"));
+}
+
+#[test]
+fn a_clock_is_checked_by_opening_it() {
+    let sys = sysfs(&["ptp3"]);
+    let device = sys.path().join("dev/ptp3");
+    let why = check(sys.path(), "pa").unwrap_err();
+    assert!(why.starts_with(&format!("{}: ", device.display())), "{why}");
+    fs::create_dir(sys.path().join("dev")).unwrap();
+    fs::write(&device, "").unwrap();
+    assert_eq!(check(sys.path(), "pa"), Ok(()));
 }
 
 #[test]

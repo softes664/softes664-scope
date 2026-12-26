@@ -20,7 +20,7 @@ pub fn end_systems(ports: &[PortInfo]) -> Vec<&str> {
 /// The ports of the End System `name`, channel A before B.
 #[must_use]
 pub fn ports_of<'a>(ports: &'a [PortInfo], name: &str) -> Vec<&'a PortInfo> {
-    [Network::A, Network::B]
+    Network::ALL
         .into_iter()
         .flat_map(|net| {
             ports

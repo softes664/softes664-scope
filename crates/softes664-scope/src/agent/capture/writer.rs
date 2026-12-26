@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The writer thread of a capture: the frames of every port into its `.scope.pcapng`, the bytes of
-//! each port as tcpdump wrote them into its pcap, then the stats block.
+//! The writer thread of a capture: the frames of every port into its `.scope.pcapng` and, when asked
+//! for, into the pcap of the port, then the stats block.
 
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::Duration;
 
 use scope_file::blocks::{ClockOffsets, Stats};
+use scope_file::pcap;
 use scope_file::pcapng::Writer;
 
 use crate::agent::Msg;
@@ -18,9 +19,9 @@ use crate::agent::Msg;
 /// How often an idle writer thread checks whether its file was given up.
 pub(super) const WRITER_POLL: Duration = Duration::from_millis(200);
 
-/// Frames queued for the writer thread (all ports). A full queue blocks the port readers, so a
-/// slow disk backs up into tcpdump's pipe and tcpdump drops in the kernel (counted in its drops)
-/// instead of the agent's memory growing: at most this many frames of up to the snap length.
+/// Frames queued for the writer thread (all ports). A full queue blocks the port readers, so with a
+/// slow disk they fall behind in the recorders' files, which do not wait for them, instead of the
+/// agent's memory growing.
 pub(super) const FRAME_QUEUE: usize = 1024;
 
 /// The queue from the port readers to the writer thread, bounded ([`FRAME_QUEUE`]).
@@ -34,12 +35,7 @@ pub(super) enum ToWriter {
         iface: u32,
         stamp_ns: i64,
         data: Vec<u8>,
-        /// The record as tcpdump wrote it, for its pcap; empty without one.
-        raw: Vec<u8>,
     },
-    /// Bytes of a port's stream outside its records, for its pcap: the header, or a last record
-    /// that was cut.
-    Raw { iface: u32, bytes: Vec<u8> },
     /// Write the stats block, sync every file and end; replies what was written, or the first
     /// write error (then no stats block is written).
     Finish {
@@ -54,7 +50,7 @@ pub(super) enum ToWriter {
 pub(super) struct Output {
     /// The capture file.
     pub file: Writer<File>,
-    /// tcpdump's own pcap of each port (name and file), by interface; none without them.
+    /// The pcap of each port (name and file), by interface; none without them.
     pub pcaps: Vec<(String, File)>,
 }
 
@@ -70,12 +66,36 @@ pub(super) struct Written {
 }
 
 impl Output {
-    /// Appends `bytes` to the pcap of `iface` (nothing without one); a failure names the file.
-    fn raw(&mut self, iface: u32, bytes: &[u8]) -> Result<(), (String, io::Error)> {
-        match self.pcaps.get_mut(iface as usize) {
-            Some((name, f)) => f.write_all(bytes).map_err(|e| (name.clone(), e)),
-            None => Ok(()),
+    /// Writes the header of every pcap.
+    pub fn start_pcaps(&mut self) -> Result<(), (String, io::Error)> {
+        let head = pcap::file_header();
+        for (name, f) in &mut self.pcaps {
+            f.write_all(&head).map_err(|e| (name.clone(), e))?;
         }
+        Ok(())
+    }
+
+    /// Writes a frame of `iface` into the capture file `file` and the pcap of the port, and counts it
+    /// in `counts` once it is in the first; a failure names the file.
+    fn frame(
+        &mut self,
+        file: &str,
+        counts: &[AtomicU64],
+        iface: u32,
+        stamp_ns: i64,
+        data: &[u8],
+    ) -> Result<(), (String, io::Error)> {
+        let written = self.file.write_frame(iface, stamp_ns, data);
+        written.map_err(|e| (file.to_owned(), e))?;
+        counts[iface as usize].fetch_add(1, Ordering::Relaxed);
+        let Some((name, f)) = self.pcaps.get_mut(iface as usize) else {
+            return Ok(());
+        };
+        let mut record = Vec::with_capacity(pcap::RECORD_HEADER_LEN + data.len());
+        pcap::push_record(stamp_ns, data, &mut record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            .and_then(|()| f.write_all(&record))
+            .map_err(|e| (name.clone(), e))
     }
 
     /// Writes the stats block and syncs every file.
@@ -144,16 +164,7 @@ pub(super) fn write_loop(
                 iface,
                 stamp_ns,
                 data,
-                raw,
-            } => out
-                .file
-                .write_frame(iface, stamp_ns, &data)
-                .map_err(|e| (file.to_owned(), e))
-                .and_then(|()| {
-                    counts[iface as usize].fetch_add(1, Ordering::Relaxed);
-                    out.raw(iface, &raw)
-                }),
-            ToWriter::Raw { iface, bytes } => out.raw(iface, &bytes),
+            } => out.frame(file, counts, iface, stamp_ns, &data),
             ToWriter::Finish {
                 drops,
                 clocks,

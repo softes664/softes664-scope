@@ -3,11 +3,11 @@
 # softes664-scope: capture and visualization tool of softes664
 [workspace]
 resolver = "3"
-members = ["crates/scope-core", "crates/scope-decode", "crates/scope-file", "crates/softes664-scope"]
+members = ["crates/scope-core", "crates/scope-decode", "crates/scope-file", "crates/softes664-capture-agent", "crates/softes664-scope"]
 default-members = ["crates/softes664-scope"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -19,6 +19,7 @@ rust-version = "1.100.1"
 scope-core = { path = "crates/scope-core" }
 scope-decode = { path = "crates/scope-decode" }
 scope-file = { path = "crates/scope-file" }
+softes664-capture-agent = { path = "crates/softes664-capture-agent" }
 clap = { version = "4.6", features = ["derive"] }
 eframe = "0.38"
 egui = "0.38"
@@ -62,3 +63,7 @@ items_after_statements = "allow"
 cognitive_complexity = "warn"
 # Every unsafe block states why it is sound in a `// SAFETY:` comment.
 undocumented_unsafe_blocks = "warn"
+
+# The capture recorder checks every arithmetic overflow in release builds too.
+[profile.release.package.softes664-capture-agent]
+overflow-checks = true

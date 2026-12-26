@@ -14,7 +14,7 @@ use super::words::{self, Connect};
 use super::{ChosenTable, Origin};
 use crate::remote::address::Address;
 use crate::remote::client::{self, CaptureTable, Request};
-use crate::remote::proto::{Network, PortInfo, Running, TableInfo};
+use crate::remote::proto::{Network, PortInfo, RefusedPort, Running, TableInfo, Totals};
 
 /// How often the links and who uses the End Systems are read again while the dialog shows them.
 const LINKS_EVERY: Duration = Duration::from_secs(1);
@@ -107,6 +107,11 @@ pub enum Report {
     },
     /// The agent refused the start, and why; nothing is reserved and the session is usable.
     Refused(Vec<Line>),
+    /// As [`Self::Refused`], because of the port `refused`; `why` is the agent's reason.
+    PortRefused {
+        refused: RefusedPort,
+        why: String,
+    },
     /// The agent refused the stop, and why; the capture runs on.
     StopRefused(Vec<Line>),
     /// How the capture stands.
@@ -115,8 +120,8 @@ pub enum Report {
     Ended,
     /// The own capture needs no coming back any more: there is none, or no file of it to fetch.
     Over,
-    /// The frames per port of the finished capture.
-    Stopped(BTreeMap<String, u64>),
+    /// What the file of the finished capture holds, and which ports failed.
+    Stopped(Totals),
     Fetching {
         size: u64,
         dest: PathBuf,
@@ -212,7 +217,6 @@ pub struct Machine {
     /// The chosen End System.
     pub end_system: Option<String>,
     pub table: Option<ChosenTable>,
-    pub filter: String,
     pub note: String,
     pub phase: Phase,
     /// Frames per port of the capture.
@@ -222,8 +226,13 @@ pub struct Machine {
     pub address_lines: Vec<Line>,
     /// Under the channels.
     pub channel_lines: Vec<Line>,
-    /// Under the button: why the last Start or Stop was refused.
+    /// Why the last Start or Stop was refused, for under the button ([`Self::under_button`]).
     pub refusal: Vec<Line>,
+    /// The ports because of which a Start was refused in this session, each with the agent's reason:
+    /// no Start while the choice holds one.
+    refused: Vec<(RefusedPort, String)>,
+    /// The channels of the finished capture that failed, until the copy of its file has ended.
+    failed: Vec<Line>,
     ports: Vec<PortInfo>,
     /// The End Systems that somebody else uses.
     taken: Vec<Taken>,
@@ -257,7 +266,6 @@ impl Machine {
             tables: Vec::new(),
             end_system: None,
             table: None,
-            filter: String::new(),
             note: String::new(),
             phase: Phase::Idle,
             frames: BTreeMap::new(),
@@ -265,6 +273,8 @@ impl Machine {
             address_lines: Vec::new(),
             channel_lines: Vec::new(),
             refusal: Vec::new(),
+            refused: Vec::new(),
+            failed: Vec::new(),
             ports: Vec::new(),
             taken: Vec::new(),
             here: String::new(),
@@ -366,14 +376,15 @@ impl Machine {
     }
 
     /// The lines under the address at `now`: why the typed text is none, or else the news of the
-    /// connection; then what becomes of the own capture without one; last the technical reasons.
+    /// connection; then what becomes of the own capture without one; last the technical reasons of
+    /// the last news.
     pub fn lines(&self, now: Steady) -> Vec<Line> {
         let wrong = self.address_error().map(|why| vec![Line::error(why)]);
         let mut lines = wrong.unwrap_or_else(|| self.address_lines.clone());
         if let Some((own, connect)) = self.away() {
             let text = words::away(own.known(), own.left(now), connect);
-            let at = lines.iter().position(|l| l.tone == Tone::Note);
-            lines.insert(at.unwrap_or(lines.len()), Line::strong(text));
+            let at = lines.iter().rposition(|l| l.tone != Tone::Note);
+            lines.insert(at.map_or(0, |at| at + 1), Line::strong(text));
         }
         lines
     }
@@ -394,6 +405,8 @@ impl Machine {
         self.tables.clear();
         self.channel_lines.clear();
         self.refusal.clear();
+        self.refused.clear();
+        self.failed.clear();
         self.forget_table_here();
         self.links_asked = false;
         self.links_at = None;
@@ -530,8 +543,39 @@ impl Machine {
     fn complete(&self) -> Option<&CaptureTable> {
         let table = self.table.as_ref()?.good()?;
         let ticked = self.channels().iter().any(|c| c.ticked);
-        let free = self.taken().is_none();
+        let free = self.taken().is_none() && !self.holds_refused();
         (self.phase == Phase::Ready && ticked && free).then_some(table)
+    }
+
+    /// The ticked channels on ports of [`Self::refused`], A before B.
+    fn refused_channels(&self) -> Vec<(Network, &(RefusedPort, String))> {
+        let ticked = self.channels().into_iter().filter(|c| c.ticked);
+        let refused = |port: &str| self.refused.iter().find(|(r, _)| r.port == port);
+        ticked
+            .filter_map(|c| Some((c.network, refused(&c.port)?)))
+            .collect()
+    }
+
+    /// The choice holds a port because of which a Start was refused.
+    pub fn holds_refused(&self) -> bool {
+        !self.refused_channels().is_empty()
+    }
+
+    /// The lines under the button: why no Start is possible with the ports of the choice and what
+    /// to do, or else why the last Start or Stop was refused.
+    pub fn under_button(&self) -> Vec<Line> {
+        let refused = self.refused_channels();
+        let Some((first, _)) = refused.first().filter(|_| self.phase == Phase::Ready) else {
+            return self.refusal.clone();
+        };
+        let causes = refused.iter();
+        let mut lines: Vec<Line> = causes
+            .flat_map(|(network, (port, why))| words::port_refused(*network, port, why))
+            .collect();
+        let ticked = self.channels().iter().filter(|c| c.ticked).count();
+        let others = ticked > refused.len();
+        lines.push(words::after_refusal(others.then_some(*first)));
+        lines
     }
 
     /// Start is possible now.
@@ -545,7 +589,6 @@ impl Machine {
         let ticked = self.channels().into_iter().filter(|c| c.ticked);
         Request {
             ports: ticked.map(|c| c.port).collect(),
-            filter: self.filter.trim().to_owned(),
             note: Some(note.to_owned()).filter(|n| !n.is_empty()),
             ..Request::default()
         }
@@ -645,6 +688,11 @@ impl Machine {
                 self.refusal = why;
                 self.phase = Phase::Ready;
             }
+            Report::PortRefused { refused, why } => {
+                self.refused.retain(|(r, _)| r.port != refused.port);
+                self.refused.push((refused, why));
+                self.phase = Phase::Ready;
+            }
             Report::StopRefused(why) => {
                 self.refusal = why;
                 if let Phase::Stopping { elapsed } = self.phase {
@@ -653,14 +701,18 @@ impl Machine {
             }
             Report::Status(r) => self.on_status(r),
             Report::Over => self.forget(),
-            Report::Stopped(frames) => self.frames = frames,
+            Report::Stopped(totals) => self.on_totals(totals),
             Report::Fetching { size, dest } => self.phase = Phase::Fetching { size, dest },
             Report::Fetched { path, card } => {
                 self.opened = Some(path);
                 self.forget();
+                let mut lines = std::mem::take(&mut self.failed);
+                lines.extend(card);
                 self.end_session();
-                let saved = (!card.is_empty()).then(|| Line::good(words::SAVED));
-                self.address_lines = saved.into_iter().chain(card).collect();
+                if !lines.is_empty() {
+                    lines.push(Line::good(words::SAVED));
+                }
+                self.address_lines = lines;
             }
             Report::NotCopied(why) => {
                 if let Some(r) = self.own_here() {
@@ -695,8 +747,38 @@ impl Machine {
         {
             r.stopping = true;
         }
+        let failed = std::mem::take(&mut self.failed);
         self.end_session();
+        self.address_lines.extend(failed);
         self.address_lines.extend(why);
+    }
+
+    /// The own capture has ended with `totals`. The channels that failed are told when the copy of
+    /// its file has ended; their names are known only while the session is up.
+    fn on_totals(&mut self, totals: Totals) {
+        self.frames = totals.frames;
+        let channel = |port: &str| {
+            let port = self.ports.iter().find(|p| p.name == port)?;
+            Some(port.network)
+        };
+        let failed = totals.failed.iter();
+        let mut failed: Vec<_> = failed
+            .map(|(port, why)| (channel(port), port, why))
+            .collect();
+        failed.sort_by_key(|(channel, ..)| match channel {
+            Some(Network::A) => 0,
+            Some(Network::B) => 1,
+            None => 2,
+        });
+        let told = failed.into_iter();
+        let told = told.flat_map(|(channel, port, why)| {
+            if totals.failed_at_stop.contains(port) {
+                words::losses_unknown(channel, port, why)
+            } else {
+                words::stopped_early(channel, port, why)
+            }
+        });
+        self.failed = told.collect();
     }
 
     fn on_connected(&mut self, found: Found) {
@@ -730,7 +812,7 @@ impl Machine {
                 line,
                 size,
                 dest,
-                frames,
+                totals,
             } => {
                 if let Some(r) = self.own.get(&self.here) {
                     self.end_system = Some(r.own.end_system.clone());
@@ -738,7 +820,7 @@ impl Machine {
                     self.table = r.table.clone();
                 }
                 self.address_lines = vec![line];
-                self.frames = frames.unwrap_or_default();
+                self.on_totals(totals.unwrap_or_default());
                 self.phase = Phase::Fetching { size, dest };
             }
         }

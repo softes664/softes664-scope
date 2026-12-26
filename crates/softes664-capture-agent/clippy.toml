@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Clippy reads this file in place of the root one for this crate. The first two limits are the
+# root's (tools/recorder-check.sh fails when they differ); the rest are the recorder's own rules.
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+
+# Test code may unwrap, expect, index and panic; the crate's code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+
+# No hash-ordered collection, wall clock, network connection or child process.
+disallowed-types = [
+    "std::collections::HashMap",
+    "std::collections::HashSet",
+    "std::collections::hash_map::RandomState",
+    "std::time::SystemTime",
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+    "std::os::unix::net::UnixStream",
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixDatagram",
+    "std::process::Command",
+]
+
+# No environment, working folder or abrupt exit. `std::env::args` panics on an argument that is
+# not UTF-8; the binary reads `args_os`.
+disallowed-methods = [
+    "std::env::var",
+    "std::env::var_os",
+    "std::env::vars",
+    "std::env::vars_os",
+    "std::env::current_dir",
+    "std::env::home_dir",
+    "std::env::temp_dir",
+    "std::env::args",
+    "std::process::exit",
+    "std::process::abort",
+    "std::time::SystemTime::now",
+]

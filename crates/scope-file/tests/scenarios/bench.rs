@@ -4,7 +4,8 @@
 //! The bench check: scope's warnings on a bench capture of a scenario against its warnings on the
 //! scenario's synthetic capture, each warning named by the planned frame or slot it names. The
 //! oracle traces the synthetic run, so equal warnings carry that trace over to the bench run. A
-//! frame planned with a wrong FCS is in neither capture: the sender's log must show it was sent.
+//! frame planned with a wrong FCS is in neither capture: the sender's log must show it was sent, and
+//! the port that got it must have counted a drop, the one difference to the synthetic run.
 //!
 //! The ignored test [`bench_captures_match_the_synthetic_runs`] reads the folders
 //! `SCOPE_BENCH_CAPTURES` names, as `tools/scenario-bench.sh` writes them:
@@ -15,16 +16,23 @@
 use std::ffi::OsStr;
 use std::fs;
 
+use scope_core::model::RawChannel;
+
 use super::*;
 use line_up::line_up_bench;
 use sender_log::bad_fcs_frames_sent;
 use trace::{Target, describe, line_up, sent_on, target};
 
+mod drops;
 mod line_up;
 mod sender_log;
 
 /// The variable naming the folders of bench captures.
 const VAR: &str = "SCOPE_BENCH_CAPTURES";
+
+/// The first bytes of the destination MAC of every frame a scenario sends: the constant field of the
+/// catalogue's table.
+const VL_DESTINATION: [u8; 4] = [3, 0, 0, 0];
 
 /// A planned frame as the bench check names it: network, VL, SN and planned time.
 type FrameId = (Net, u16, u8, i64);
@@ -102,20 +110,26 @@ fn differences(bench: Vec<(Identity, String)>, synth: Vec<(Identity, String)>) -
     out
 }
 
-/// Compares bench run `bench` of scenario `e` with the run of its synthetic capture.
+/// Compares bench run `bench` of scenario `e` with the run of its synthetic capture. The drops that
+/// its damaged frames give are expected ([`drops::take_planned`]).
 ///
 /// # Errors
-/// Names the scenario and the line-up's failure, or each warning found on one side only.
+/// Names the scenario and the line-up's failure, or each warning found on one side only and each
+/// port without an expected drop.
 fn compare(e: &Entry, bench: &Run) -> Result<(), String> {
     let at = format!("{} v{}", e.id, e.version);
     let f = e.scenario.frames().map_err(|err| format!("{at}: {err}"))?;
     let lined = line_up_bench(bench, &f.planned).map_err(|err| format!("{at}: {err}"))?;
     let dir = tempfile::tempdir().unwrap();
     let synth = open_capture(dir.path(), e, &f);
-    let diff = differences(
-        identities(bench, &lined),
+    let mut found = identities(bench, &lined);
+    let none =
+        drops::take_planned(bench, &f.planned, &mut found).map_err(|err| format!("{at}: {err}"))?;
+    let mut diff = differences(
+        found,
         identities(&synth, &line_up(&synth, &f.planned).planned),
     );
+    diff.extend(none);
     if diff.is_empty() {
         return Ok(());
     }
@@ -194,8 +208,27 @@ fn check_played(e: &Entry, capture: &Path) -> Result<(), String> {
         ));
     }
     bad_fcs_frames_sent(e, capture)?;
-    let run = scope_file::open(capture).map_err(|err| format!("{}: {err}", capture.display()))?;
-    compare(e, &run)
+    let mut source =
+        scope_file::open::read(capture).map_err(|err| format!("{}: {err}", capture.display()))?;
+    source.channels.iter_mut().for_each(leave_out_others);
+    compare(e, &source.into_run())
+}
+
+/// Takes the frames out of `channel` whose destination does not begin with [`VL_DESTINATION`]: the
+/// agent records whatever reaches the port, and no schedule holds them.
+fn leave_out_others(channel: &mut RawChannel) {
+    let mut kept = RawChannel {
+        mac: channel.mac,
+        clock: channel.clock,
+        ..RawChannel::new(&channel.iface, channel.net)
+    };
+    for (&stamp, range) in channel.stamps.iter().zip(&channel.ranges) {
+        let frame = &channel.data[range.clone()];
+        if frame.starts_with(&VL_DESTINATION) {
+            kept.push(stamp, frame);
+        }
+    }
+    *channel = kept;
 }
 
 /// The bench check's report over a catalogue.

@@ -1,17 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::mpsc;
 
-use super::writer::FRAME_QUEUE;
+use super::ends::{FINISH_LIMIT, SETTLE_S, STOP_S};
+use super::files::{ASIDE_LIMIT, move_aside};
+use super::writer::{FRAME_QUEUE, Written};
 use super::*;
-use crate::agent::config::FileConfig;
+use crate::agent::config::{FileConfig, Loaded};
 use crate::agent::guard::PID_LINE;
+use crate::agent::port_lock;
 use crate::agent::start::Run;
-use crate::agent::tcpdump::test_bins;
+use crate::agent::test_bins::{self, Kid};
 use crate::agent::{Agent, Config};
 use crate::remote::proto::Outcome;
+use crate::test_data::recorder_keys;
 
 fn log_of(lines: &[&str]) -> ErrLog {
     let mut log = ErrLog::default();
@@ -21,75 +28,91 @@ fn log_of(lines: &[&str]) -> ErrLog {
     log
 }
 
+/// The values of `key` in the unit file that the package gives.
+fn of_the_unit(key: &str) -> Vec<&'static str> {
+    include_str!("../../../../../packaging/softes664-scope-agent.service")
+        .lines()
+        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .collect()
+}
+
+/// systemd kills an agent whose end takes longer, and cards are then not put back: 4 End Systems are
+/// stopped one after another, and 30 s are the least for what has no limit of its own, putting their
+/// cards back.
 #[test]
-fn only_time_stamp_warnings_count() {
-    let benign = log_of(&[
-        "tcpdump: WARNING: cap0: no IPv4 address assigned",
-        "tcpdump: WARNING: snaplen raised from 0 to 262144",
-        "tcpdump: listening on cap0, link-type EN10MB (Ethernet), snapshot length 262144 bytes",
-    ]);
-    assert_eq!(benign.warning, None);
-    assert!(benign.listening);
-    for line in [
-        "tcpdump: WARNING: When trying to set timestamp type 'adapter_unsynced' on cap0: That \
-         type of time stamp is not supported by that device",
-        "Warning: tstamp type cannot be set",
-        "tcpdump: warning: time stamp precision nano not supported",
-    ] {
-        assert_eq!(log_of(&[line]).warning.as_deref(), Some(line), "{line}");
+fn the_unit_gives_the_agent_the_time_to_stop_4_end_systems() {
+    let [stop] = of_the_unit("TimeoutStopSec")[..] else {
+        panic!("one TimeoutStopSec")
+    };
+    assert!(
+        stop.parse::<u64>().unwrap() >= 4 * (STOP_S + SETTLE_S) + 30,
+        "{stop} s"
+    );
+}
+
+/// The recorder's figures were measured with these two rights alone. It reads `/dev/ptpN` and writes
+/// below `/sys`, which the two settings of systemd would take from it.
+#[test]
+fn the_unit_gives_two_rights_and_hides_neither_devices_nor_sysfs() {
+    assert_eq!(
+        of_the_unit("AmbientCapabilities"),
+        ["CAP_NET_RAW CAP_NET_ADMIN"]
+    );
+    for hiding in ["PrivateDevices", "ProtectKernelTunables", "DevicePolicy"] {
+        assert!(of_the_unit(hiding).is_empty(), "{hiding}");
     }
 }
 
 #[test]
 fn the_guard_pid_line_is_kept_apart() {
-    let log = log_of(&[&format!("{PID_LINE}4242"), "tcpdump: listening on p"]);
-    assert_eq!(log.tcpdump_pid, Some(4242));
-    assert_eq!(log.tail(), "tcpdump: listening on p");
-    assert_eq!(log_of(&[&format!("{PID_LINE}x")]).tcpdump_pid, None);
+    let log = log_of(&[&format!("{PID_LINE}4242"), "one", "two"]);
+    assert_eq!(log.recorder_pid, Some(4242));
+    assert_eq!(log.tail(), ["one", "two"]);
+    assert_eq!(log_of(&[&format!("{PID_LINE}x")]).recorder_pid, None);
 }
 
-/// A guard that has to be killed takes tcpdump with it (an idle tcpdump would otherwise run
-/// on: it never writes, so it never gets SIGPIPE).
+/// A guard that has to be killed takes its recorder with it, which would otherwise run on.
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "libc FFI (kill), each block with its SAFETY comment"
-)]
-fn killing_a_stuck_guard_kills_tcpdump() {
-    let fake = test_bins::fake();
-    let mut cmd = tcpdump::guard_command(&test_bins::guard(), &fake, "p", "");
-    cmd.env("SCOPE_FAKE", "p=idle").process_group(0);
-    let mut guard = cmd.spawn().unwrap();
+fn killing_a_stuck_guard_kills_the_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = test_bins::fake_recorder();
+    recorder_keys(dir.path(), &program);
+    let run = recorder::Run {
+        guard: &test_bins::guard(),
+        program: &program,
+        config: &dir.path().join("recorder.conf"),
+        port: "p",
+        output: &dir.path().join("rec"),
+    };
+    let mut cmd = run.command(port_lock::take(dir.path(), "p").unwrap());
+    cmd.env("SCOPE_FAKE", "p=idle");
+    let mut kid = Kid::spawn(cmd);
     let log = Arc::new(Mutex::new(ErrLog::default()));
     {
-        let err = guard.stderr.take().unwrap();
+        let err = kid.child.stderr.take().unwrap();
         let log = Arc::clone(&log);
         thread::spawn(move || read_stderr(err, "p", &log));
     }
-    let t0 = Instant::now();
-    let pid = loop {
-        if let Some(pid) = lock(&log).tcpdump_pid {
-            break pid;
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let t0 = Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(POLL);
         }
-        if t0.elapsed() > Duration::from_secs(10) {
-            test_bins::kill_group(guard.id());
-            let _ = guard.wait();
-            panic!("no pid line: {}", lock(&log).text());
-        }
-        thread::sleep(POLL);
     };
-    let status = reap(&mut guard, "p", &log, Duration::ZERO);
-    assert!(status.is_some());
-    let t0 = Instant::now();
-    // SAFETY: kill(2) with signal 0 only checks whether `pid` exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        if t0.elapsed() > Duration::from_secs(5) {
-            // SAFETY: the fake this test started, still running.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            panic!("tcpdump {pid} still runs after its guard was killed");
-        }
-        thread::sleep(POLL);
-    }
+    wait("no pid line", &mut || lock(&log).recorder_pid.is_some());
+    let mut port = Live {
+        log,
+        lock: Arc::new(Watch::open(dir.path(), "p").unwrap()),
+        ..port_of(std::process::Command::new("true").spawn().unwrap())
+    };
+    std::mem::swap(&mut port.guard, &mut kid.child);
+    assert!(!port.exited() && port.may_run());
+    port.kill();
+    wait("the recorder still runs", &mut || !port.may_run());
+    wait("the guard still runs", &mut || port.exited());
+    std::mem::swap(&mut port.guard, &mut kid.child);
+    port.guard.wait().unwrap();
 }
 
 /// dup2(2) of `from` onto `to`, close-on-exec like every descriptor Rust opens (else children
@@ -136,7 +159,6 @@ fn frame() -> ToWriter {
         iface: 0,
         stamp_ns: 1,
         data: vec![0; 60],
-        raw: vec![1; 76],
     }
 }
 
@@ -187,6 +209,7 @@ fn writing_set(dir: &Path, out: Output, locks: Vec<File>) -> (Capture, Receiver<
         writer: Some(writer),
         abandon,
         locks,
+        recorded: None,
         aside: move_aside,
         counts,
         clocks: None,
@@ -231,7 +254,7 @@ fn a_failed_frame_write_fails_the_stop_and_sets_the_file_aside() {
     let path = dir.path().join("f.scope.pcapng");
     let (cap, before) = failed_capture(dir.path());
     let (_tx, rx) = mpsc::channel();
-    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err();
+    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err().why;
     assert!(
         err.contains("a frame write failed") && err.contains("f.scope.pcapng.failed"),
         "{err}"
@@ -295,7 +318,7 @@ fn a_failed_file_stays_locked_until_it_is_set_aside() {
     assert!(cap.writer.is_none(), "writer thread joined");
     let err = store::open_capture(dir.path(), file, false).unwrap_err();
     assert!(err.contains("in use"), "{err}");
-    cap.set_aside();
+    cap.set_aside(Instant::now() + ASIDE_LIMIT);
     drop(cap);
     let failed = dir.path().join("f.scope.pcapng.failed");
     assert!(failed.exists());
@@ -320,7 +343,7 @@ fn fifo(path: &Path) -> File {
 /// Fills the buffer of the FIFO `path`, so that its next write waits; gives the descriptor that
 /// filled it.
 fn fill_up(path: &Path) -> File {
-    use std::io::Write as _;
+    use io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let mut fill = File::options()
@@ -349,7 +372,7 @@ fn finish_stalled(
     let mut buf = vec![0; 1 << 16];
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(500) {
-        let _ = std::io::Read::read(&mut fill, &mut buf);
+        let _ = io::Read::read(&mut fill, &mut buf);
         thread::sleep(POLL);
     }
     got.expect("finish waits for a stalled writer")
@@ -373,7 +396,7 @@ fn a_stalled_writer_does_not_hold_the_stop() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(cap.writer.is_none());
     assert!(cap.abandon.load(Ordering::SeqCst));
-    cap.set_aside();
+    cap.set_aside(Instant::now() + ASIDE_LIMIT);
     assert!(dir.path().join("f.scope.pcapng.failed").exists());
 }
 
@@ -421,7 +444,7 @@ fn a_failed_pcap_write_fails_the_stop_and_sets_every_file_aside() {
         other => panic!("{other:?}"),
     }
     let (_tx, rx) = mpsc::channel();
-    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err();
+    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err().why;
     assert!(
         err.contains("captures/f.scope.pcapng.failed and captures/f-A.pcap.failed"),
         "{err}"
@@ -445,7 +468,7 @@ fn a_stalled_pcap_write_does_not_hold_the_stop() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     let refused = store::open_capture(d, "f.scope.pcapng", false).unwrap_err();
     assert!(refused.contains("in use"), "{refused}");
-    cap.set_aside();
+    cap.set_aside(Instant::now() + ASIDE_LIMIT);
     assert_eq!(names_in(d), ["f-A.pcap.failed", "f.scope.pcapng.failed"]);
 }
 
@@ -472,7 +495,7 @@ fn a_stalled_set_aside_does_not_hold_the_stop() {
     cap.aside = stalled_aside;
     let (_tx, rx) = mpsc::channel();
     let t0 = Instant::now();
-    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err();
+    let err = cap.stop(&rx, &mut VecDeque::new()).unwrap_err().why;
     let took = t0.elapsed();
     assert!(took < ASIDE_LIMIT + Duration::from_secs(3), "{took:?}");
     assert!(
@@ -493,27 +516,49 @@ fn a_stalled_set_aside_does_not_hold_the_stop() {
     assert!(!dir.path().join(file).exists());
 }
 
-/// The port `p` with its stream open and its guard already reaped, so that no stop signals it.
-fn open_port() -> Live {
-    let mut guard = std::process::Command::new("true").spawn().unwrap();
-    let status = guard.wait().unwrap();
+/// The lock of a port that nobody holds.
+fn free_lock() -> Arc<Watch> {
+    let dir = tempfile::tempdir().unwrap();
+    drop(port_lock::take(dir.path(), "p").unwrap());
+    Arc::new(Watch::open(dir.path(), "p").unwrap())
+}
+
+/// The port `p` with the guard `guard`, whose recorder records.
+fn port_of(guard: std::process::Child) -> Live {
     Live {
         name: "p".into(),
         guard,
         log: Arc::new(Mutex::new(ErrLog::default())),
-        pump: None,
-        header_at: Some(Instant::now()),
-        ended: false,
-        status: Some(status),
+        reader: None,
+        lock: free_lock(),
+        network: Network::A,
+        recording: ".f-A.rec".into(),
+        started: true,
+        asked: false,
+        interrupted: false,
+        end: None,
+        status: None,
         failed: None,
     }
 }
 
-/// A port whose stream has not ended at the stop may still have frames for the queue: no
+/// The port `p`, whose file is not read to its end, with its guard already reaped, so that no stop
+/// signals it: it has exited with `code`.
+fn open_port(code: i32) -> Live {
+    let mut guard = std::process::Command::new("sh");
+    let mut guard = guard.args(["-c", &format!("exit {code}")]).spawn().unwrap();
+    let status: ExitStatus = guard.wait().unwrap();
+    Live {
+        status: Some(status),
+        ..port_of(guard)
+    }
+}
+
+/// A port whose file is not read to its end may still have frames for the queue: no
 /// `Finish` (they would come after it and be lost), the file is given up and the writer ends
 /// at its next frame without a stats block.
 #[test]
-fn a_stream_still_open_at_the_stop_gives_up_the_file() {
+fn a_file_not_read_to_its_end_at_the_stop_gives_up_the_capture_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.scope.pcapng");
     let f = File::create(&path).unwrap();
@@ -522,11 +567,14 @@ fn a_stream_still_open_at_the_stop_gives_up_the_file() {
     let mut w = Writer::new(f, &Meta::default(), &[Some(Net::A)], None).unwrap();
     w.add_interface("p").unwrap();
     let (mut cap, _msgs) = writing_capture(dir.path(), w, lock);
-    cap.ports.push(open_port());
+    cap.ports.push(open_port(0));
     let frames = cap.to_writer.clone().unwrap();
     send_frame(&cap);
     let err = cap.finish(Vec::new(), None, FINISH_LIMIT).unwrap_err();
-    assert!(err.to_string().contains("port p did not end"), "{err}");
+    assert!(
+        err.to_string().contains("port p was not read to its end"),
+        "{err}"
+    );
     // The reader's last frame: the writer drops it and ends, which unblocks the reader.
     let _ = frames.send(frame());
     assert!(cap.writer.is_none());
@@ -540,6 +588,89 @@ fn a_stream_still_open_at_the_stop_gives_up_the_file() {
     assert!(cap.stats.is_none(), "no stats block");
 }
 
+/// A recorder that had ended by itself when the stop came did not fail at the stop, also when its
+/// file is read to the end only then.
+#[test]
+fn a_recorder_gone_before_the_stop_did_not_fail_at_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent_with(dir.path(), Vec::new());
+    let mut run = agent.captures.take("f.scope.pcapng").unwrap();
+    run.capture.ports = vec![open_port(1)];
+    let (tx, rx) = mpsc::channel();
+    let end = FileEnd::Cut;
+    tx.send(Msg::PortEnded {
+        run_id: 7,
+        port: 0,
+        at_ns: 0,
+        end,
+    })
+    .unwrap();
+    let totals = run.capture.stop(&rx, &mut VecDeque::new()).unwrap().totals;
+    assert_eq!(totals.failed["p"], "the recorder stopped: it said nothing");
+    assert_eq!(totals.failed_at_stop, [""; 0]);
+}
+
+/// The configuration of an agent in `dir`, without a port.
+fn config_in(dir: &Path) -> Config {
+    let file = FileConfig {
+        socket: dir.join("s"),
+        data_dir: dir.into(),
+        table_roots: Vec::new(),
+        recorder: "/none".into(),
+        recorder_config: "/none".into(),
+        sysfs: dir.join("sys"),
+        ports: Vec::new(),
+    };
+    let sha256 = "ab".to_owned();
+    Config::new(Loaded { file, sha256 }).unwrap()
+}
+
+/// The guard of the second port cannot be started while the first port records: the start names the
+/// port, the first recorder is asked to end, and no file stays.
+#[test]
+fn a_guard_that_cannot_be_started_ends_the_port_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let captures = dir.path().join("captures");
+    fs::create_dir(&captures).unwrap();
+    let f = File::create(captures.join("f.scope.pcapng")).unwrap();
+    let lock = f.try_clone().unwrap();
+    let w = Writer::new(f, &Meta::default(), &[Some(Net::A)], None).unwrap();
+    let (mut cap, _msgs) = writing_capture(&captures, w, lock);
+    let first = std::process::Command::new("sleep").arg("30").spawn();
+    cap.ports.push(port_of(first.unwrap()));
+    fs::write(captures.join(".f-A.rec"), "x").unwrap();
+    let mut cfg = config_in(dir.path());
+    cfg.guard = dir.path().join("gone");
+    let plan = Plan {
+        ports: vec![Port {
+            name: "q".into(),
+            end_system: "es".into(),
+            network: Network::B,
+        }],
+        macs: vec![None],
+        end_system: "es".into(),
+        meta: Meta::default(),
+        table: None,
+        pcap: false,
+        recorded: None,
+        locks: vec![(
+            port_lock::take(dir.path(), "q").unwrap(),
+            Watch::open(dir.path(), "q").unwrap(),
+        )],
+    };
+    let (tx, rx) = mpsc::channel();
+    let failed = cap.spawn_ports(plan, &cfg, None, &tx).unwrap_err();
+    let named = "port q: cannot run the guard of its recorder: ";
+    assert!(failed.why.starts_with(named), "{}", failed.why);
+    // the first recorder's file is read to its end once it is gone
+    tx.send(port_ended()).unwrap();
+    assert!(cap.abort(&rx, &mut VecDeque::new()).is_none());
+    let status = cap.ports[0].guard.try_wait().unwrap().expect("it ended");
+    assert!(!status.success(), "it was asked to, before its 30 s");
+    assert_eq!(names_in(&captures), [""; 0]);
+    assert!(Watch::open(dir.path(), "q").unwrap().is_free());
+}
+
 /// An agent in `dir` whose capture, on the port `p`, has one frame; `waiting` has come for it, and
 /// nothing more comes.
 fn agent_with(dir: &Path, waiting: Vec<Msg>) -> Agent {
@@ -550,17 +681,9 @@ fn agent_with(dir: &Path, waiting: Vec<Msg>) -> Agent {
     let mut w = Writer::new(f, &Meta::default(), &[Some(Net::A)], None).unwrap();
     w.add_interface("p").unwrap();
     let (mut capture, _) = writing_capture(&captures, w, lock);
-    capture.ports.push(open_port());
+    capture.ports.push(open_port(0));
     send_frame(&capture);
-    let cfg = Config::new(FileConfig {
-        socket: dir.join("s"),
-        data_dir: dir.into(),
-        table_roots: Vec::new(),
-        tcpdump: "/none".into(),
-        sysfs: dir.join("sys"),
-        ports: Vec::new(),
-    })
-    .unwrap();
+    let cfg = config_in(dir);
     let cards = cfg.cards.set(&[], 100).unwrap();
     let (tx, rx) = mpsc::channel();
     for msg in waiting {
@@ -583,12 +706,18 @@ fn line(line: &str) -> Msg {
     }
 }
 
-/// The stream of the port `p` ended by itself.
+/// The recorder of the port `p` ended by itself, its file whole.
 fn port_ended() -> Msg {
+    ended(FileEnd::Whole { drops: Some(0) })
+}
+
+/// The recorder of the port `p` is gone, its file read to `end`.
+fn ended(end: FileEnd) -> Msg {
     Msg::PortEnded {
         run_id: 7,
         port: 0,
-        why: None,
+        at_ns: 0,
+        end,
     }
 }
 
@@ -633,7 +762,7 @@ fn news_of_the_capture_goes_before_the_commands_that_wait() {
     let waiting = vec![line("a"), port_ended(), line("b"), write_failed];
     let mut agent = agent_with(dir.path(), waiting);
     assert!(!agent.take_in());
-    let errors = &agent.captures.by_run(7).unwrap().errors;
+    let errors = &agent.captures.of("es").unwrap().errors;
     assert!(
         matches!(&errors[..], [port, disk] if port.contains("port p") && disk == "the disk is full"),
         "{errors:?}"
@@ -646,4 +775,58 @@ fn news_of_the_capture_goes_before_the_commands_that_wait() {
     );
     agent.pending.push_back(Msg::Shutdown);
     assert!(agent.take_in());
+}
+
+/// How a port failed, as the capture knows it: by whether it was asked to end, its status and what
+/// was read, never by a text.
+#[test]
+fn a_port_knows_when_it_failed() {
+    let whole = FileEnd::Whole { drops: Some(3) };
+    for (code, stopped, started, end, when, drops) in [
+        (0, true, true, whole, None, Some(3)),
+        (0, true, true, FileEnd::Cut, Some(When::AtStop), None),
+        (1, true, true, FileEnd::Cut, Some(When::AtStop), None),
+        // the totals were there, and the recorder took them back
+        (1, true, true, whole, Some(When::AtStop), None),
+        (0, false, true, whole, Some(When::Early), None),
+        (1, false, true, FileEnd::Cut, Some(When::Early), None),
+        (2, false, true, FileEnd::Cut, Some(When::Early), None),
+        (1, false, false, FileEnd::Cut, Some(When::Early), None),
+        (2, false, false, FileEnd::Cut, Some(When::Refused), None),
+    ] {
+        let mut port = open_port(code);
+        (port.started, port.asked, port.end) = (started, stopped, Some(end));
+        port.judge();
+        let got = port.failed.as_ref().map(|f| f.when);
+        assert_eq!(
+            (got, port.drops()),
+            (when, drops),
+            "{code} {stopped} {started} {end:?}"
+        );
+    }
+}
+
+/// A reader that fails is an error of the capture at once; the port goes on, and ends without known
+/// drops, whatever its recorder says then.
+#[test]
+fn a_reader_that_fails_does_not_end_its_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = Msg::ReadFailed {
+        run_id: 7,
+        port: 0,
+        why: "a bad block".into(),
+    };
+    let mut agent = agent_with(dir.path(), vec![failed]);
+    agent.take_in();
+    let Run { capture, .. } = agent.captures.take("f.scope.pcapng").unwrap();
+    let [error] = &capture.errors[..] else {
+        panic!("{:?}", capture.errors);
+    };
+    assert!(error.contains("port p") && error.contains("a bad block"));
+    assert!(!capture.ports[0].ended());
+    let (tx, rx) = mpsc::channel();
+    tx.send(ended(FileEnd::Unread)).unwrap();
+    let totals = capture.stop(&rx, &mut VecDeque::new()).unwrap().totals;
+    assert_eq!(totals.drops["p"], None);
+    assert!(totals.failed["p"].contains("a bad block"), "{totals:?}");
 }

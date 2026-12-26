@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! `reserve` and `status` against a server with the fake tcpdump (`tools/test-agent.sh` builds it).
+//! `reserve` and `status` against a server with the stand-in recorder (`tools/test-agent.sh` builds it).
 //! COMMAND is a shell line that gets the binary in `SCOPE` and the agent's address in `HOST`.
 
 use base64::Engine as _;
@@ -354,7 +354,7 @@ fn two_reserves_back_to_back_both_run() {
         .current_dir(env.path(""));
     let job = Job::spawn(cmd);
     until_reserved(&env, 1);
-    // The guard of `pa` waits 5 s before it kills its tcpdump.
+    // The guard of `pa` waits 5 s before it kills its recorder.
     let file = started["file"].as_str().unwrap();
     other.send(&format!(r#"{{"cmd":"stop","file":"{file}"}}"#));
     thread::sleep(Duration::from_millis(500));
@@ -372,7 +372,7 @@ fn two_reserves_back_to_back_both_run() {
 }
 
 /// The series of a board test: two captures in a row inside one `reserve`, without a table and with
-/// tcpdump's pcap; another client's `capture` between them is refused and names the holder.
+/// the pcap; another client's `capture` between them is refused and names the holder.
 #[test]
 fn captures_in_a_row_inside_reserve_with_nobody_in_between() {
     let env = CaptureEnv::new();

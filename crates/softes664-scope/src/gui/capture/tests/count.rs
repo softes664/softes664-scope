@@ -122,6 +122,25 @@ fn a_lost_connection_is_said_before_the_line_and_its_reason_after_it() {
     assert_eq!(at(&m, t0 + 10 * S), [LOST, &stops("0:50")]);
 }
 
+/// Behind a card that was not put back, whose own cause comes first, the line still stands between
+/// the file that was not copied and why it was not.
+#[test]
+fn the_line_stands_with_the_file_and_not_with_the_card() {
+    let t0 = Steady::now();
+    let mut m = started(t0);
+    let card = vec![Line::error("A card."), Line::note("Its cause.")];
+    let e = Error::Io("broken pipe".into());
+    m.on(Report::Failed(words::not_copied(&e, card, true)));
+    let lines = [
+        "A card.",
+        "Its cause.",
+        "The file was not copied.",
+        &stops("0:50"),
+        "broken pipe.",
+    ];
+    assert_eq!(at(&m, t0 + 10 * S), lines);
+}
+
 /// The time counts from the last answered command, not from when the loss was seen.
 #[test]
 fn a_loss_seen_late_leaves_less_time() {

@@ -18,12 +18,12 @@ mod session;
 mod table;
 
 pub use follow::Followed;
-pub use io::{free_set, pcap_dest, taken};
+pub use io::{beside_dest, free_set, rename_new, taken};
 pub use ports::{end_systems, ports_of};
 #[cfg(feature = "gui")]
 pub use session::Closer;
 pub(super) use session::with_said;
-pub use session::{Error, Fetched, Session, Status, Timeouts, Unreached};
+pub use session::{ANSWER, Error, Fetched, Session, Status, Timeouts, Unreached};
 #[cfg(feature = "gui")]
 pub use table::BadTable;
 pub use table::{CaptureTable, Request, TableSource};

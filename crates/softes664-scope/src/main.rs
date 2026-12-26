@@ -17,7 +17,7 @@ use scope_core::query::parse_time;
 /// `eprintln!` that ignores a failed write: stderr may be a closed pipe or terminal, and a running
 /// capture must still be finished (the agent) or stopped and fetched (`capture`). The line goes out
 /// in one `write` (`writeln!` on unbuffered stderr makes one per piece), so a short line on a pipe
-/// is never split by another writer of the same pipe (tcpdump under the guard).
+/// is never split by another writer of the same pipe (the recorder under the guard).
 macro_rules! elog {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -109,9 +109,11 @@ enum Command {
         /// Only check the configuration file and print its ports; a bad file exits 2.
         #[arg(long)]
         check: bool,
+        #[command(flatten)]
+        instead: agent::Instead,
     },
     /// Run one capture program so that it ends with the agent (internal, started by `agent`).
-    #[command(name = agent::tcpdump::GUARD_SUBCOMMAND, hide = true)]
+    #[command(name = agent::guard::SUBCOMMAND, hide = true)]
     AgentGuard {
         /// The program and its arguments, after `--`.
         #[arg(last = true, required = true, value_name = "ARGV")]
@@ -132,7 +134,11 @@ fn main() -> ExitCode {
         Some(Command::Capture(args)) => cli::capture::run(&args),
         Some(Command::Reserve(args)) => cli::reserve::run(&args),
         Some(Command::Status(args)) => cli::status::run(&args),
-        Some(Command::Agent { config, check }) => agent::run(config.as_deref(), check),
+        Some(Command::Agent {
+            config,
+            check,
+            instead,
+        }) => agent::run(config.as_deref(), check, &instead),
         Some(Command::AgentGuard { argv }) => agent::guard::run(&argv),
     }
 }

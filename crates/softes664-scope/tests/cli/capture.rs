@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! `capture --host` against a server with the fake tcpdump, on its socket and through the fake
+//! `capture --host` against a server with the stand-in recorder, on its socket and through the fake
 //! ssh (both fakes are built by `tools/test-agent.sh`), and against a scripted agent.
 
 use std::collections::HashMap;
@@ -19,11 +19,11 @@ mod no_table;
 mod owned;
 mod pcap;
 mod put_back;
+mod recording;
 mod reserved;
 mod silent;
-mod stamps;
 
-/// The frames of the fake tcpdump's recording, sent at once.
+/// The frames of the stand-in recorder's recording, sent at once.
 const FAST: &str = "cap0=nopace";
 
 /// `capture` of the End System `es-1` through the agent at `host` into `out.scope.pcapng`.
@@ -207,7 +207,7 @@ fn a_signal_sent_twice_at_once_does_not_abort_the_fetch() {
 }
 
 /// A script that sent SIGINT and, the capture not yet ended, SIGTERM: the same stop, not an abort.
-/// The tcpdump that ignores SIGINT makes the stop last 5 s.
+/// The recorder that ignores the signals makes the stop last 5 s.
 #[test]
 fn a_sigterm_after_the_clients_own_sigint_is_the_same_stop() {
     let env = CaptureEnv::new();
@@ -231,15 +231,15 @@ fn a_sigterm_after_the_clients_own_sigint_is_the_same_stop() {
     env.assert_no_leftovers();
 }
 
-/// `started` comes once every card runs at the speed of the table and the tcpdump of every port
-/// has started: here one that writes its header 1.5 s after it was started.
+/// `started` comes once every card runs at the speed of the table and the recorder of every port
+/// records: here one whose set-up takes 1.5 s.
 #[test]
-fn started_comes_when_every_card_and_tcpdump_is_ready() {
+fn started_comes_when_every_card_and_recorder_is_ready() {
     let env = CaptureEnv::with_two_end_systems();
     for port in ["pa", "pb"] {
         fs::write(env.path("sys/class/net").join(port).join("card"), AUTO).unwrap();
     }
-    let _server = env.serve("pa=idle;pb=idle,header_delay:1500");
+    let _server = env.serve("pa=idle;pb=idle,setup_ms:1500");
     let mut cmd = env.command();
     cmd.args(["capture", "--host", &env.unix(), "--end-system", "es-2"])
         .arg("--table")
@@ -257,11 +257,11 @@ fn started_comes_when_every_card_and_tcpdump_is_ready() {
     for port in ["pa", "pb"] {
         let card = fs::read_to_string(env.path("sys/class/net").join(port).join("card"));
         assert_eq!(card.unwrap().trim(), fixed(100), "{port}");
-        let tcpdump = format!("/tcpdump -i {port} ");
+        let recorder = format!("/recorder --interface {port} ");
         let running = env
             .leftovers()
             .into_iter()
-            .filter(|p| p.contains(&tcpdump) && !p.contains("agent-guard"));
+            .filter(|p| p.contains(&recorder) && !p.contains("agent-guard"));
         assert_eq!(running.count(), 1, "{port}: {:?}", env.leftovers());
     }
     job.ctrl_c();
@@ -377,16 +377,37 @@ fn a_port_failure_is_printed_once() {
     assert!(r.stdout.contains(": 10 frames"), "{}", r.stdout);
 }
 
+/// What the end says of a port that failed before is printed when it says more: here where the frames
+/// are that the file misses.
 #[test]
-fn the_filter_reaches_tcpdump() {
+fn a_recorders_file_that_stays_on_the_agent_is_named() {
     let env = CaptureEnv::new();
-    let mut server = env.serve("cap0=idle");
-    let filter = "ether src 02:00:00:00:00:20";
-    let mut cmd = capture(&env, &env.unix());
-    cmd.args(["--seconds", "0", "--filter", filter]);
-    let r = Job::spawn(cmd).end();
+    let _server = env.serve("cap0=nopace,bad_block:100");
+    let cmd = capture(&env, &env.unix());
+    let mut job = Job::spawn(cmd);
+    let first = "agent: port cap0: the recorder's file cannot be read";
+    job.until(first);
+    job.ctrl_c();
+    let r = job.end();
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    server.until(&format!("fake_tcpdump filter: {filter:?}"));
+    let failure = |l: &&str| l.starts_with(first);
+    let failures: Vec<&str> = r.stderr.lines().filter(failure).collect();
+    assert_eq!(failures.len(), 2, "{}", r.stderr);
+    assert!(failures[1].contains("-A.pcapng"), "{}", r.stderr);
+}
+
+/// A capture that was over before its failure was asked for names every port that failed, not only
+/// those that failed at the stop.
+#[test]
+fn a_port_that_failed_unseen_is_named_at_the_end() {
+    let ended = "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"file\":\"x.scope.pcapng\",\
+                 \"end_system\":\"es-1\",\"frames\":{\"cap0\":3},\"drops\":{\"cap0\":null},\
+                 \"size\":3,\"failed\":{\"cap0\":\"the recorder stopped: gone\"}}],\
+                 \"reservations\":[]}\n";
+    let gone = "{\"ev\":\"error\",\"cmd\":\"fetch\",\"msg\":\"x.scope.pcapng: no such file\"}\n";
+    let (_, _, r) = scripted(&[("status", ended), ("fetch", gone)]);
+    let said = "agent: port cap0: the recorder stopped: gone";
+    assert!(r.stderr.lines().any(|l| l == said), "{}", r.stderr);
 }
 
 /// The channels (network and port) and the End System in the file of a capture with `args` and
@@ -487,6 +508,16 @@ fn usage_error(env: &CaptureEnv, args: &[&str]) -> String {
     r.stderr
 }
 
+/// The cards stamp the frames, and there is no choice.
+#[test]
+fn stamps_is_an_unknown_option() {
+    let env = CaptureEnv::new();
+    let unix = env.unix();
+    let args = ["--host", &unix, "--speed", "100", "--stamps", "host"];
+    let err = usage_error(&env, &args);
+    assert!(err.contains("unexpected argument '--stamps'"), "{err}");
+}
+
 #[test]
 fn capture_needs_an_address_and_exactly_one_table() {
     let env = CaptureEnv::new();
@@ -545,7 +576,7 @@ struct Scripted {
 const CLOSE: &str = "close";
 /// Before an answer that waits for [`Scripted::go_on`].
 const LATER: &str = "later";
-const HELLO: &str = "{\"ev\":\"hello\",\"version\":\"0.1.0\",\"proto\":3}\n";
+const HELLO: &str = "{\"ev\":\"hello\",\"version\":\"0.1.0\",\"proto\":4}\n";
 const PORTS: &str = "{\"ev\":\"ports\",\"ports\":[{\"name\":\"cap0\",\
     \"end_system\":\"es-1\",\"network\":\"A\",\
     \"link\":false}]}\n";

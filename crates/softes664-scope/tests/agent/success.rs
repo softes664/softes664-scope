@@ -41,18 +41,6 @@ fn list_shows_the_links() {
     assert!(!by("gone").link, "a port that the host lacks");
 }
 
-/// The dialog asks every second, also while a capture runs: a tcpdump that hangs must not hold the
-/// agent up.
-#[test]
-fn list_runs_no_tcpdump() {
-    let env = Env::new("cap0=list_hang;pa=list_hang");
-    let (_server, mut a) = env.client();
-    let t0 = Instant::now();
-    assert!(matches!(a.cmd(r#"{"cmd":"list"}"#), Event::Ports { .. }));
-    let took = t0.elapsed();
-    assert!(took < Duration::from_secs(3), "{took:?}");
-}
-
 #[test]
 fn tables_lists_the_tables_under_a_root() {
     let env = Env::new("");

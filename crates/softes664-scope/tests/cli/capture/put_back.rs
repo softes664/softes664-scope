@@ -9,7 +9,7 @@ use super::*;
 /// `capture` of `es-1` with `args`, its card negotiating before and failing to be set once the
 /// capture has started; stopped by Ctrl-C, or with `by_other` by another client, which releases its
 /// reservation.
-fn capture_failing_put_back(env: &CaptureEnv, args: &[&str], by_other: bool) -> Ended {
+pub(super) fn capture_failing_put_back(env: &CaptureEnv, args: &[&str], by_other: bool) -> Ended {
     fs::write(env.cap0("card"), AUTO).unwrap();
     let mut cmd = capture(env, &env.unix());
     cmd.args(args);
@@ -43,6 +43,7 @@ fn a_card_that_cannot_be_put_back_still_fetches_the_kept_file() {
             "{args:?}: {}",
             r.stderr
         );
+        assert!(r.stderr.contains(": 2240 frames, "), "{}", r.stderr);
         assert!(r.stdout.contains("wrote "), "{args:?}: {}", r.stdout);
         for file in files {
             assert!(env.path(file).exists(), "{args:?} {file}: {}", r.stderr);
@@ -61,5 +62,34 @@ fn a_card_that_cannot_be_put_back_still_fetches_the_kept_file() {
         );
         drop(server);
         env.assert_no_leftovers();
+    }
+}
+
+/// The port failed at the stop too: both are said, the port first; `--pcap` names it in the verdict.
+#[test]
+fn a_port_that_failed_is_said_beside_a_card_that_was_not_put_back() {
+    let port = "port cap0: the recorder stopped: ";
+    let card = "port cap0: its former setting is not back";
+    let last = "not every card was put back (see above)";
+    for (args, verdict) in [
+        (&[][..], format!("softes664-scope capture: {last}")),
+        (
+            &["--pcap"],
+            "softes664-scope capture: port cap0 failed: the recorder stopped: ".to_owned(),
+        ),
+    ] {
+        let env = CaptureEnv::new();
+        let _server = env.serve(&format!("{FAST},no_carrier"));
+        let r = capture_failing_put_back(&env, args, false);
+        assert_eq!(r.code, Some(1), "{args:?}: {}", r.stderr);
+        let at = |what: &str| {
+            let at = r.stderr.lines().position(|l| l.contains(what));
+            at.unwrap_or_else(|| panic!("{args:?}, {what}: {}", r.stderr))
+        };
+        assert!(at(port) < at(card) && at(card) < at(last), "{}", r.stderr);
+        assert_eq!(at(&verdict), at(last), "{args:?}: {}", r.stderr);
+        let fetched = scope_file::read(&env.path("out.scope.pcapng")).unwrap();
+        assert_eq!(fetched.channels[0].stamps.len(), 2240, "{args:?}");
+        assert!(env.host_files().is_empty(), "{args:?}");
     }
 }

@@ -315,16 +315,19 @@ fn a_hello_cut_short_is_a_lost_connection() {
 
 #[test]
 fn another_protocol_is_refused() {
-    let env = Env::new();
-    peer(&env, |mut s| {
-        let hello = Event::Hello {
-            version: "9.0.0".into(),
-            proto: PROTO + 1,
-        };
-        proto::write_event(&mut s, &hello).unwrap();
-    });
-    let err = open(&unix(&env)).err().expect("refused");
-    assert!(err.to_string().contains("proto"), "{err}");
+    for other in [PROTO + 1, 3] {
+        let env = Env::new();
+        peer(&env, move |mut s| {
+            let hello = Event::Hello {
+                version: "9.0.0".into(),
+                proto: other,
+            };
+            proto::write_event(&mut s, &hello).unwrap();
+        });
+        let err = open(&unix(&env)).err().expect("refused").to_string();
+        let want = format!("agent 9.0.0 speaks proto {other}, this client proto {PROTO}");
+        assert!(err.contains(&want), "{err}");
+    }
 }
 
 #[test]
@@ -366,10 +369,12 @@ fn file_names_in_status_must_be_bare() {
             end_system: "es-1".into(),
             outcome: Outcome::Failed {
                 error: "x".into(),
-                kept: false,
+                kept: None,
+                recorded: None,
             },
         }],
         reservations: Vec::new(),
+        owed: Vec::new(),
     }]);
     let err = s.status(None).unwrap_err();
     assert!(

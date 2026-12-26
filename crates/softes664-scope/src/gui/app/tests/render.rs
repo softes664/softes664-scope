@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
 use super::*;
 use crate::gui::app::legend::line_id;
@@ -28,6 +29,8 @@ const PASSES: usize = 60;
 /// select in the details, as the field tree (titled Fields) names it, e.g. `Destination port`;
 /// it panics without a selected frame or with a name that is no field of it;
 /// `SCOPE_RENDER_SUMMARY`, if set to 1, shows the summary block, as its button does;
+/// `SCOPE_RENDER_DETAILS`, if set to 1, drags the upper edge of the details panel to the top of the
+/// window; it panics without a selected frame;
 /// `SCOPE_RENDER_LEGEND`, if set to 1, shows the list of the legend, with a pointer on its line;
 /// `SCOPE_RENDER_SIZE` the window, as for [`render_dialog_png`].
 #[test]
@@ -54,6 +57,13 @@ fn render_view_png() {
     if let Ok(name) = std::env::var("SCOPE_RENDER_FIELD") {
         select_field(h.state_mut(), &name);
         h.run_steps(PASSES);
+    }
+    if std::env::var("SCOPE_RENDER_DETAILS").is_ok_and(|v| v == "1") {
+        assert!(
+            h.state().details_open,
+            "the details of a frame (view --find or --at)"
+        );
+        drag_details_up(&mut h);
     }
     if std::env::var("SCOPE_RENDER_LEGEND").is_ok_and(|v| v == "1") {
         let line = h.ctx.read_response(line_id());
@@ -134,6 +144,17 @@ fn save(h: &mut Harness<'_, App>) {
     let img = h.render().unwrap_or_else(|e| panic!("render: {e}"));
     img.save(&out)
         .unwrap_or_else(|e| panic!("{}: {e}", Path::new(&out).display()));
+}
+
+/// Drags the upper edge of the details panel to the top of the window.
+fn drag_details_up(h: &mut Harness<'_, App>) {
+    let edge = h.get_by_label("Resize panel").rect().center();
+    let top = Pos2::new(edge.x, 0.0);
+    h.hover_at(edge);
+    h.drag_at(edge);
+    h.hover_at(top);
+    h.drop_at(top);
+    h.run_steps(PASSES);
 }
 
 /// Selects the field `name` of the selected frame in the details, as a click on its row does.

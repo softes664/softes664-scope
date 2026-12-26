@@ -2,9 +2,42 @@
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 # SPDX-License-Identifier: Apache-2.0
 # softes664-scope: capture and visualization tool of softes664
-# Build the static Linux (x86_64, musl) binary of softes664-scope for the bench
-# host, without the GUI, and print its path.
+# Build a static Linux (x86_64, musl) program and print its path.
+#
+# Usage: tools/build-agent.sh [PACKAGE]
+#   softes664-scope          the capture agent and the command line, without the GUI (the default)
+#   softes664-capture-agent  the capture recorder
+#   scope-analyze            the capture analyzer, a workspace of its own, built in target/analyzer
+#   card_check, gen_scenario  the examples of scope-file that tools/card-check.sh needs
+#   fake_recorder            the stand-in recorder of the disk-full check
+# Exit status: 0 built, 1 a tool is missing or the build failed, 2 usage.
 set -euo pipefail
+
+usage() {
+    echo "usage: tools/build-agent.sh" \
+        "[softes664-scope|softes664-capture-agent|scope-analyze|card_check|gen_scenario|fake_recorder]" >&2
+    exit 2
+}
+
+[ $# -le 1 ] || usage
+package=${1-softes664-scope}
+target_dir=
+case $package in
+softes664-scope) options=(-p "$package" --no-default-features) built=$package ;;
+softes664-capture-agent) options=(-p "$package") built=$package ;;
+scope-analyze)
+    target_dir=target/analyzer
+    options=(--manifest-path crates/scope-analyze/Cargo.toml --target-dir "$target_dir")
+    built=$package
+    ;;
+card_check | gen_scenario)
+    options=(-p scope-file --example "$package") built=examples/$package
+    ;;
+fake_recorder)
+    options=(-p softes664-scope --no-default-features --example "$package") built=examples/$package
+    ;;
+*) usage ;;
+esac
 
 target=x86_64-unknown-linux-musl
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +56,11 @@ if [ "$missing" -ne 0 ]; then
 fi
 
 cd "$root"
-cargo zigbuild --release --locked --target "$target" -p softes664-scope --no-default-features >&2
-target_dir=$(cargo metadata --format-version 1 --no-deps |
-    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-echo "$target_dir/$target/release/softes664-scope"
+cargo zigbuild --release --locked --target "$target" "${options[@]}" >&2
+if [ -n "$target_dir" ]; then
+    target_dir=$root/$target_dir
+else
+    target_dir=$(cargo metadata --format-version 1 --no-deps |
+        sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+fi
+echo "$target_dir/$target/release/$built"

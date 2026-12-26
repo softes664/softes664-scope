@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::remote::address::Address;
-use crate::remote::proto::{FileInfo, Finished, Outcome, Stopped, TableInfo, Totals};
+use crate::remote::proto::{FileInfo, Finished, Outcome, Recorded, Stopped, TableInfo, Totals};
 
 fn client(env: &Env) -> Session {
     let addr = Address::parse(&format!("unix://{}", env.socket().display())).unwrap();
@@ -64,19 +64,12 @@ fn file_names_from_the_agent_must_be_bare() {
                 ..Totals::default()
             },
         }),
-        Event::Files {
-            files: vec![FileInfo {
-                name: "/tmp/x.scope.pcapng".into(),
-                size: 1,
-            }],
-        },
         Event::Started {
             file: ".x.scope.pcapng".into(),
         },
     ]);
     for err in [
         s.stop("x.scope.pcapng", None).unwrap_err(),
-        s.files().unwrap_err(),
         s.start(start(), None).unwrap_err(),
     ] {
         assert!(
@@ -86,10 +79,9 @@ fn file_names_from_the_agent_must_be_bare() {
     }
 }
 
-/// A pcap name from the agent becomes a local path as well; `files` leaves the pcaps out, as the
-/// dialog fetches capture files only.
+/// A pcap name from the agent becomes a local path as well.
 #[test]
-fn pcap_names_from_the_agent_must_be_bare_and_files_leaves_them_out() {
+fn pcap_names_from_the_agent_must_be_bare() {
     let totals = |name: &str| Totals {
         pcap: vec![FileInfo {
             name: name.into(),
@@ -111,14 +103,7 @@ fn pcap_names_from_the_agent_must_be_bare_and_files_leaves_them_out() {
             captures: Vec::new(),
             last: vec![last],
             reservations: Vec::new(),
-        },
-        Event::Files {
-            files: ["x-A.pcap", "x.scope.pcapng", "x-B.pcap"]
-                .map(|name| FileInfo {
-                    name: name.into(),
-                    size: 1,
-                })
-                .into(),
+            owed: Vec::new(),
         },
     ]);
     for err in [
@@ -127,8 +112,79 @@ fn pcap_names_from_the_agent_must_be_bare_and_files_leaves_them_out() {
     ] {
         assert!(err.to_string().contains("not a bare pcap name"), "{err}");
     }
+}
+
+/// So does the name of a recording, also in a capture that failed without its file.
+#[test]
+fn recording_names_from_the_agent_must_be_bare() {
+    let recorded = |name: &str| {
+        let name = name.into();
+        Some(Box::new(Recorded {
+            recording: vec![FileInfo { name, size: 1 }],
+            ..Recorded::default()
+        }))
+    };
+    let last = Finished {
+        file: "x.scope.pcapng".into(),
+        end_system: "es-1".into(),
+        outcome: Outcome::Failed {
+            error: "disk".into(),
+            kept: None,
+            recorded: recorded("../x-A.pcapng"),
+        },
+    };
+    let mut s = answered(vec![
+        Event::Stopped(Stopped {
+            file: "x.scope.pcapng".into(),
+            totals: Totals {
+                recorded: recorded("x-C.pcapng.failed"),
+                ..Totals::default()
+            },
+        }),
+        Event::Status {
+            captures: Vec::new(),
+            last: vec![last],
+            reservations: Vec::new(),
+            owed: Vec::new(),
+        },
+    ]);
+    for err in [
+        s.stop("x.scope.pcapng", None).unwrap_err(),
+        s.status(None).unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains("not a bare recording name"), "{err}");
+    }
+}
+
+/// `files` gives captures, pcaps and recordings alike, and refuses any other name.
+#[test]
+fn files_gives_every_file_of_a_capture() {
+    let files = |names: &[&str]| Event::Files {
+        files: names
+            .iter()
+            .map(|&name| FileInfo {
+                name: name.into(),
+                size: 1,
+            })
+            .collect(),
+    };
+    let all = [
+        "x-A.pcap",
+        "x-A.pcapng",
+        "x-B.pcapng.failed",
+        "x.scope.pcapng",
+    ];
+    let bad = ["x.scope.pcapng.failed", "x-C.pcapng", "../x-A.pcapng"];
+    let mut answers = vec![files(&all)];
+    answers.extend(bad.map(|name| files(&["x.scope.pcapng", name])));
+    let mut s = answered(answers);
     let names: Vec<String> = s.files().unwrap().into_iter().map(|f| f.name).collect();
-    assert_eq!(names, ["x.scope.pcapng"]);
+    assert_eq!(names, all);
+    for name in bad {
+        let err = s.files().unwrap_err().to_string();
+        assert!(err.contains(&format!("{name:?}, not a bare name")), "{err}");
+    }
 }
 
 #[test]
@@ -153,7 +209,7 @@ fn the_limits_of_a_session() {
         (t.hello, t.answer, t.payload, t.alive),
         (
             Duration::from_secs(20),
-            Duration::from_secs(300),
+            Duration::from_secs(360),
             Duration::from_secs(30),
             Duration::from_secs(15)
         )

@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[package]
+name = "softes664-capture-agent"
+description = "Records the frames of one network interface into one pcapng file for the capture analyzer"
+# The recorder's own version: a released version is frozen, a change needs a new one.
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "softes664-capture-agent"
+path = "src/main.rs"
+
+# allowed.txt lists every crate named here with its reason; tools/recorder-check.sh compares them.
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

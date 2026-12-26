@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
-use super::{Agent, Msg};
+use super::{Agent, Msg, owed};
 use crate::remote::proto::{self, Command, Event, MAX_RESERVE_TEXT, Reserve};
 
 /// Environment variable with a shorter [`proto::SILENCE`] in ms (tests only).
@@ -263,9 +263,10 @@ fn text(field: &str, value: &str) -> Result<(), String> {
 }
 
 impl Agent {
-    /// Runs a `reserve` of connection `conn`. An End System that is being captured is refused.
+    /// Runs a `reserve` of connection `conn`. An End System that is being captured is refused, and
+    /// one whose cards are still to be put back.
     pub(super) fn reserve(&mut self, conn: u64, r: Reserve) -> Result<Event, String> {
-        let (ports, captures) = (&self.cfg.file.ports, &self.captures);
+        let (ports, captures, owed) = (&self.cfg.file.ports, &self.captures, &self.owed);
         let free = |es: &str| {
             if !ports.iter().any(|p| p.end_system == es) {
                 return Err(format!(
@@ -274,7 +275,7 @@ impl Agent {
             }
             match captures.of(es) {
                 Some(c) => Err(super::start::being_captured(es, &c.file)),
-                None => Ok(()),
+                None => owed::not_owed(owed, es),
             }
         };
         let id = self.reservations.take(conn, r, Instant::now(), free)?;
@@ -365,7 +366,6 @@ impl Agent {
     fn ended(&mut self, held: &Held, how: &str) {
         elog!("agent: reservation {} of {} {how}", held.id, held.who);
         for file in self.captures.started_in(&held.id) {
-            elog!("agent: finishing {file}");
             if let Some(run) = self.captures.take(&file)
                 && let Err(e) = self.finish(run)
             {

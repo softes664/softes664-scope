@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 # SPDX-License-Identifier: Apache-2.0
 # softes664-scope: capture and visualization tool of softes664
-# Draws the capture dialog over an empty viewer (card-left: over the opened capture) to a PNG, with
+# Draws the capture dialog over an empty viewer (card-left, stopped-early, failed-at-stop and
+# port-and-card: over the opened capture) to a PNG, with
 # the GPU and no window.
 #
 # Usage: tools/render-dialog.sh OUT.png STATE [WIDTHxHEIGHT]
@@ -10,7 +11,9 @@
 #
 # STATE: not-connected bad-address connecting connected one-channel es-list more-options no-link
 #   in-use in-use-long captured (somebody else's End System) running taken-up stopping stop-refused
-#   fetching card-left error-connect error-table error-start start-refused other-version
+#   fetching card-left stopped-early failed-at-stop port-and-card (both of them) error-connect
+#   error-table error-start error-recorder error-recorder-only (the one ticked channel) error-gone
+#   start-refused other-version
 #   goes-on (after Disconnect) goes-on-over (a minute later) connection-lost connect-again (it failed)
 #   start-lost stop-lost (no answer) ended-away file-gone may-be-recorded long-names tables-open
 #   tables-typed tables-none tables-exact table-here table-machine table-long-here

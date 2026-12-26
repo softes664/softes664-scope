@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The ports of a check of network cards (tools/card-check.sh). Copy to bench/card-check.toml (not
+# tracked) and set your own names; `card-check.sh pack` puts it among the programs. The names are
+# those of the interfaces on the machine with the cards. Every value stands in double quotes, on one
+# line.
+
+# The cables of each state, "SENDING>RECORDING", one or two, that of network A first. A sending port
+# needs hardware launch times (the I210 has them); every port needs the driver igb. A state that
+# is not used is left out.
+state_1 = "tx0>cap0 tx1>cap1"
+state_2 = "tx0>cap0 tx1>cap2"
+state_3 = "tx0>tx1"
+
+# What the last line of a finished command tells the person at the cables.
+after_rate = "Next: ./card-check.sh 1"
+after_1 = "Now move the cable of tx1 from cap1 to cap2. Then: ./card-check.sh 2"
+after_2 = "Now join tx0 and tx1 with one cable. Then: ./card-check.sh 3"
+after_3 = "Done: ./card-check.sh conf FILE writes the configuration file."
+
+# The state in which the run of 30 minutes and the single cases are made; it needs two cables and a
+# device that cuts the link of the second one. Without such a device leave out this line, free_port
+# and the four commands below: the state then makes only the runs that the line of a card needs. The
+# system clock follows the clock of its first sending port; links are lost on the second cable only.
+single_cases = "1"
+# A port on a card of its own that nobody uses: its speed is changed while others record.
+free_port = "cap3"
+
+# Two single cases need the second cable to lose its link while no port of this machine changes: a
+# device in that cable, or at its other end, which these commands work. With single_cases and
+# without all four the state is refused at its start, and so is `card-check.sh agent`. before_cut:
+# once before a recording, what makes the device ready; cut_link and close_link: cut the link and
+# give it back; after_cut: once after the recording. Each is one line, commands of the shell one
+# after the other until one fails, 30 s at most, without double quotes; `true` where there is
+# nothing to do. close_link and after_cut also run after an error, a signal and in `restore`,
+# perhaps twice, and must do no harm then. The link that goes has to be that of the second cable
+# alone, or the first one's has to come back too.
+# They run as root: give whole paths, also of what lies in a home folder, and remember that whoever
+# may change such a program can act as root.
+before_cut = "cable-switch prepare"
+cut_link = "cable-switch open 1; cable-switch open 2"
+close_link = "cable-switch close 1; cable-switch close 2"
+after_cut = "cable-switch close 1; cable-switch close 2; cable-switch release"
+
+# The ports whose clocks `rate` measures: at least one of every card model that records.
+rate_ports = "cap0 cap1 cap2 tx1 cap3"
+
+# Ports that must never be touched, whatever else is written here.
+never = "eth0"

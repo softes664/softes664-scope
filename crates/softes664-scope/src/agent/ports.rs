@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Capture ports of the host: what is cabled to what, and the interface state under sysfs.
+//! Capture ports of the host: what is cabled to what, and the interface state and the card under
+//! sysfs.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use softes664_capture_agent::system::{PCI_ID_DIGITS, PciIds};
 use toml::Spanned;
 
 pub use crate::remote::proto::Network;
@@ -67,6 +70,56 @@ pub fn present(sysfs: &Path, name: &str) -> bool {
 #[must_use]
 pub fn link(sysfs: &Path, name: &str) -> bool {
     fs::read_to_string(dir(sysfs, name).join("operstate")).is_ok_and(|s| s.trim() == "up")
+}
+
+/// The PCI card of an interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciCard {
+    pub ids: PciIds,
+    /// The name of its driver; `None` without one.
+    pub driver: Option<String>,
+}
+
+/// The PCI card of interface `name` under the sysfs root `sysfs`; `None` when the interface has no
+/// device or one of another bus.
+///
+/// # Errors
+/// A message naming the file that cannot be read or holds no id.
+pub fn pci_card(sysfs: &Path, name: &str) -> Result<Option<PciCard>, String> {
+    let device = dir(sysfs, name).join("device");
+    if link_target(&device.join("subsystem"))?.as_deref() != Some("pci") {
+        return Ok(None);
+    }
+    let id = |file: &str| {
+        let path = device.join(file);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        pci_id(&text).ok_or_else(|| format!("{}: {text:?} is no PCI id", path.display()))
+    };
+    Ok(Some(PciCard {
+        ids: PciIds {
+            vendor: id("vendor")?,
+            device: id("device")?,
+        },
+        driver: link_target(&device.join("driver"))?,
+    }))
+}
+
+/// The last part of what the link at `path` points to; `None` without the link.
+fn link_target(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_link(path) {
+        Ok(to) => Ok(to.file_name().map(|n| n.to_string_lossy().into_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The PCI id that `text` is, as sysfs shows it: `0x8086`.
+fn pci_id(text: &str) -> Option<u16> {
+    let digits = text.trim_end().strip_prefix("0x")?;
+    let is_id = digits.len() == PCI_ID_DIGITS && digits.bytes().all(|d| d.is_ascii_hexdigit());
+    is_id
+        .then(|| u16::from_str_radix(digits, 16).ok())
+        .flatten()
 }
 
 /// The MAC of interface `name` under the sysfs root `sysfs` (`address`, `aa:bb:cc:dd:ee:ff`);

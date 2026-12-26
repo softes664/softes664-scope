@@ -62,11 +62,13 @@ fn finished(file: &str, end_system: &str, outcome: Outcome) -> proto::Finished {
 fn a_capture_is_found_among_those_of_other_end_systems() {
     let mine = Outcome::Failed {
         error: "disk".into(),
-        kept: false,
+        kept: None,
+        recorded: None,
     };
     let other = Outcome::Failed {
         error: "other".into(),
-        kept: false,
+        kept: None,
+        recorded: None,
     };
     let mut s = answered(vec![
         Event::Status {
@@ -76,6 +78,7 @@ fn a_capture_is_found_among_those_of_other_end_systems() {
             ],
             last: vec![finished("b.scope.pcapng", "es-0", other.clone())],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
         Event::Status {
             captures: vec![running_on("a.scope.pcapng", "es-0", "pa")],
@@ -84,6 +87,7 @@ fn a_capture_is_found_among_those_of_other_end_systems() {
                 finished(NAME, "es-1", mine.clone()),
             ],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
         // Another End System's capture ended since: mine is still known.
         Event::Status {
@@ -93,12 +97,14 @@ fn a_capture_is_found_among_those_of_other_end_systems() {
                 finished(NAME, "es-1", mine.clone()),
             ],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
         // Another capture of my End System ended since.
         Event::Status {
             captures: Vec::new(),
             last: vec![finished("c.scope.pcapng", "es-1", other)],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
     ]);
     assert_eq!(
@@ -160,7 +166,8 @@ fn a_late_stop_tells_how_the_capture_ended_and_stops_no_other() {
 fn a_failed_stop_gives_the_failure_of_the_capture() {
     let outcome = Outcome::Failed {
         error: "finishing x.scope.pcapng: disk".into(),
-        kept: false,
+        kept: None,
+        recorded: None,
     };
     let mut s = answered(vec![
         Event::error("stop", "finishing x.scope.pcapng: disk"),
@@ -172,6 +179,7 @@ fn a_failed_stop_gives_the_failure_of_the_capture() {
                 outcome: outcome.clone(),
             }],
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
     ]);
     assert_eq!(s.finish(NAME, "r-1").unwrap(), Some(outcome));
@@ -185,6 +193,7 @@ fn a_stop_refused_while_the_capture_runs_is_an_error() {
             captures: vec![running_on(NAME, "es-1", "cap0")],
             last: Vec::new(),
             reservations: Vec::new(),
+            owed: Vec::new(),
         },
     ]);
     let err = s.finish(NAME, "r-1").unwrap_err();
@@ -192,7 +201,8 @@ fn a_stop_refused_while_the_capture_runs_is_an_error() {
         err,
         Error::Agent {
             cmd: "stop".into(),
-            msg: "not now".into()
+            msg: "not now".into(),
+            refused: None,
         }
     );
 }

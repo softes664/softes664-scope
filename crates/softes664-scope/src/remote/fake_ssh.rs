@@ -17,7 +17,7 @@ use super::{
     address::Address,
     client::{Error, Session, Timeouts},
 };
-use crate::agent::tcpdump::test_bins;
+use crate::agent::test_bins;
 
 /// The process `pid` exists.
 #[expect(

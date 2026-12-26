@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The session thread: what its tests share. They run it against a test server with the fake
-//! tcpdump (`server.rs`, and `owned.rs` for whose a capture is) and against a peer that gives fixed
+//! recorder (`server.rs`, and `owned.rs` for whose a capture is) and against a peer that gives fixed
 //! answers (`scripted.rs`, `lost.rs` for lost connections, `copies.rs` for copies that fail and
 //! `heard.rs` for the moments the countdown is based on).
 
@@ -16,7 +16,7 @@ use crate::gui::capture::words;
 use crate::gui::capture::worker::connector;
 use crate::remote::client::{Session, Timeouts};
 use crate::remote::proto::{PROTO, Reservation, Totals};
-use crate::test_data::{AUTO, fixed};
+use crate::test_data::{AUTO, fixed, recordable_card};
 
 mod copies;
 mod heard;
@@ -44,11 +44,17 @@ fn card_left() -> Vec<Line> {
 
 /// A server in `dir` with the port `cap0` (up) and the fake in `fake` mode.
 pub(super) fn serve(dir: &Path, fake: &str) -> test_bins::Kid {
+    sysfs(dir);
+    test_bins::serve(dir, PORT, fake)
+}
+
+/// The data folder of a server in `dir` and its sysfs with the port `cap0`.
+fn sysfs(dir: &Path) {
     fs::create_dir_all(dir.join("home")).unwrap();
     fs::create_dir_all(dir.join("sys/class/net/cap0")).unwrap();
     fs::write(dir.join("sys/class/net/cap0/operstate"), "up\n").unwrap();
     fs::write(dir.join("sys/class/net/cap0/card"), fixed(100)).unwrap();
-    test_bins::serve(dir, PORT, fake)
+    recordable_card(&dir.join("sys/class/net/cap0"));
 }
 
 /// The card of `cap0` in `dir` negotiates its speed, so that a capture sets it and puts it back.
@@ -342,6 +348,7 @@ fn status_of(
         captures,
         last: last.map(ended).into_iter().collect(),
         reservations,
+        owed: Vec::new(),
     };
     ("status", line(&answer))
 }
@@ -400,16 +407,20 @@ fn started() -> Script {
     vec![held("reserve"), started]
 }
 
-fn done(size: u64) -> Outcome {
-    Outcome::Done(Totals {
+fn holding(size: u64) -> Totals {
+    Totals {
         frames: [("cap0".to_owned(), 7)].into(),
         drops: BTreeMap::new(),
         size,
         ..Totals::default()
-    })
+    }
 }
 
-/// How the capture [`FILE`] ended when its file was finished (`kept`) or not.
+fn done(size: u64) -> Outcome {
+    Outcome::Done(holding(size))
+}
+
+/// How the capture [`FILE`] ended when its file, of 4 bytes, was finished (`kept`) or not.
 fn failed(kept: bool) -> Outcome {
     let why = "port cap0: its former setting is not back: Input/output error (os error 5)";
     let error = if kept {
@@ -417,16 +428,20 @@ fn failed(kept: bool) -> Outcome {
     } else {
         format!("finishing {FILE}: no space left on device")
     };
-    Outcome::Failed { error, kept }
+    let kept = kept.then(|| holding(4));
+    Outcome::Failed {
+        error,
+        kept,
+        recorded: None,
+    }
 }
 
 /// The answer to `stop` of [`FILE`], which has `size` bytes.
 pub(super) fn stopped(size: u64) -> (&'static str, Vec<u8>) {
-    let Outcome::Done(totals) = done(size) else {
-        unreachable!()
+    let stopped = proto::Stopped {
+        file: FILE.into(),
+        totals: holding(size),
     };
-    let file = FILE.into();
-    let stopped = proto::Stopped { file, totals };
     ("stop", line(&Event::Stopped(stopped)))
 }
 

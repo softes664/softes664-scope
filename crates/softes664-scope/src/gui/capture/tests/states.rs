@@ -10,7 +10,7 @@ use crate::gui::capture::words;
 use crate::remote::proto::{self, CardFault, CardLeft};
 
 /// The states, by the name the script takes.
-pub const STATES: [&str; 42] = [
+pub const STATES: [&str; 48] = [
     "not-connected",
     "bad-address",
     "connecting",
@@ -28,9 +28,15 @@ pub const STATES: [&str; 42] = [
     "stop-refused",
     "fetching",
     "card-left",
+    "stopped-early",
+    "failed-at-stop",
+    "port-and-card",
     "error-connect",
     "error-table",
     "error-start",
+    "error-recorder",
+    "error-recorder-only",
+    "error-gone",
     "start-refused",
     "other-version",
     "goes-on",
@@ -229,6 +235,33 @@ fn capturing(m: &mut Machine, name: &str, temp: &Path) {
             let path = data("sabre_tx100.scope.pcapng");
             m.on(Report::Fetched { path, card });
         }
+        "stopped-early" => {
+            started(m);
+            m.stop().expect("it runs");
+            let cause = "the clock of the card moved by 1843207 ns against the host in \
+                         250113846 ns";
+            m.on(Report::Stopped(totals(70_912, &[("eth1", cause)])));
+            let path = data("sabre_tx100.scope.pcapng");
+            let card = Vec::new();
+            m.on(Report::Fetched { path, card });
+        }
+        "failed-at-stop" | "port-and-card" => {
+            started(m);
+            m.stop().expect("it runs");
+            let cause = "the recorder stopped: the carrier is absent at the end read";
+            m.on(Report::Stopped(totals_at_stop(
+                70_912,
+                &[("eth1", cause)],
+                &["eth1"],
+            )));
+            let card = if name == "port-and-card" {
+                words::card_left(FILE, &no_card_back())
+            } else {
+                Vec::new()
+            };
+            let path = data("sabre_tx100.scope.pcapng");
+            m.on(Report::Fetched { path, card });
+        }
         _ => panic!("{name:?} is none of the states {STATES:?}"),
     }
 }
@@ -263,9 +296,25 @@ fn refused(m: &mut Machine, name: &str) {
             by: None,
         }])),
         "error-start" => {
-            let why = "port eth1 has no hardware time stamps (tcpdump -J lists no \
-                       adapter_unsynced)";
+            let why = "port eth1: the recorder did not begin to record within 10 s";
             refuse(m, error(&words::sentence(why)));
+        }
+        "error-recorder" | "error-recorder-only" => {
+            if name == "error-recorder-only" {
+                m.toggle(Network::B);
+            }
+            m.start().expect("ready to start");
+            m.on(recorder_refused("eth1", CLOCK_DENIED));
+        }
+        "error-gone" => {
+            m.start().expect("ready to start");
+            m.on(port_gone("eth1"));
+            let mut ports = ports();
+            for p in ports.iter_mut().filter(|p| p.name == "eth1") {
+                p.link = false;
+            }
+            let taken = Vec::new();
+            m.on(Report::Links { ports, taken });
         }
         "start-refused" => {
             // somebody was faster
@@ -360,7 +409,10 @@ fn away(m: &mut Machine, name: &str, temp: &Path) {
                 line: ended,
                 size: 45_600_000,
                 dest,
-                frames: Some(frames.into()),
+                totals: Some(Totals {
+                    frames: frames.into(),
+                    ..Totals::default()
+                }),
             });
         }
         "file-gone" => back(Found::Nothing(vec![ended, Line::error(words::FILE_GONE)])),
@@ -402,7 +454,8 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
                 taken: Vec::new(),
             });
         }
-        "running" | "taken-up" | "stopping" | "stop-refused" | "fetching" | "card-left" => {
+        "running" | "taken-up" | "stopping" | "stop-refused" | "fetching" | "card-left"
+        | "stopped-early" | "failed-at-stop" | "port-and-card" => {
             capturing(m, name, temp);
         }
         "error-connect" => {
@@ -416,8 +469,17 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
             let why = words::bad_table(why);
             choose_table(m, &at("es-2.table.bin"), Err(why));
         }
-        "in-use" | "in-use-long" | "captured" | "error-start" | "start-refused"
-        | "other-version" => refused(m, name),
+        "in-use"
+        | "in-use-long"
+        | "captured"
+        | "error-start"
+        | "error-recorder"
+        | "error-recorder-only"
+        | "error-gone"
+        | "start-refused"
+        | "other-version" => {
+            refused(m, name);
+        }
         "goes-on" | "goes-on-over" | "connection-lost" | "connect-again" | "start-lost"
         | "stop-lost" => {
             let now = counting(m, name);

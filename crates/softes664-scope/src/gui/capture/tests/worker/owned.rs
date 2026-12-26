@@ -80,19 +80,38 @@ fn a_capture_that_ended_without_a_stop_is_fetched() {
 
 #[test]
 fn a_refused_start_leaves_nothing_reserved_and_keeps_the_session() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _server = serve(tmp.path(), "");
-    let (w, mut m) = connect(tmp.path());
-    m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
-    fs::remove_dir_all(tmp.path().join("sys/class/net/cap0")).unwrap();
-    w.send(m.start().unwrap());
-    until(&w, &mut m, |m| !m.refusal.is_empty());
-    assert_eq!(m.phase, Phase::Ready, "{:?}", m.refusal);
-    assert_eq!(on(tmp.path()).reservations, []);
-    assert_eq!(m.back().own, None);
-    look(&w, &mut m);
-    assert!(!m.refusal.is_empty(), "it stays readable");
-    assert!(m.can_start());
+    let gone = [
+        "The capture was not started: the network card of Channel A is missing.",
+        "Port cap0 is not present on the host.",
+        "Fix it on the capture machine, then connect again.",
+    ];
+    let refused = [
+        "The capture was not started: the recorder refused Channel A.",
+        "The link is down.",
+        gone[2],
+    ];
+    let stopped = ["Port cap0: the recorder stopped: no luck."];
+    for (fake, lines, can_start) in [
+        ("", &gone[..], false),
+        ("cap0=refuse:the link is down", &refused, false),
+        ("cap0=abort_first:no luck", &stopped, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let _server = serve(tmp.path(), fake);
+        let (w, mut m) = connect(tmp.path());
+        m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
+        if fake.is_empty() {
+            fs::remove_dir_all(tmp.path().join("sys/class/net/cap0")).unwrap();
+        }
+        w.send(m.start().unwrap());
+        until(&w, &mut m, |m| m.phase != Phase::Starting);
+        assert_eq!(m.phase, Phase::Ready, "{fake}");
+        assert_eq!(on(tmp.path()).reservations, []);
+        assert_eq!(m.back().own, None);
+        look(&w, &mut m);
+        assert_eq!(texts_of(&m.under_button()), lines, "it stays readable");
+        assert_eq!(m.can_start(), can_start, "{fake}");
+    }
 }
 
 #[test]
@@ -125,6 +144,31 @@ fn a_disconnect_leaves_the_capture_for_the_next_connect() {
     assert!(scope_file::open(&dest).is_ok());
 }
 
+/// The agent was killed in the capture and started again: the cut file is not copied as if it were the
+/// capture, and the reason is told.
+#[test]
+fn a_capture_cut_by_the_end_of_its_agent_is_not_copied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = serve(tmp.path(), "");
+    let (w, mut m) = connect(tmp.path());
+    start(&w, &mut m);
+    let file = file_on(tmp.path());
+    until(&w, &mut m, |m| m.frames["cap0"] > 0);
+    disconnect(&w, &mut m);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    // it waits for the recorder of the first
+    let _next = serve(tmp.path(), "");
+    let _w = again(tmp.path(), &mut m);
+    assert_eq!(m.phase, Phase::Ready, "{}", said(&m));
+    assert_eq!(m.take_opened(), None);
+    let lines = texts(&m);
+    assert_eq!(lines[..2], [words::ENDED_AWAY, "The capture failed."]);
+    assert!(lines[2].contains(&format!("{file}.failed")), "{lines:?}");
+    assert!(!tmp.path().join("mac").join(&file).exists());
+}
+
 /// The connection was lost with the Stop, which never reached the agent: the next Connect stops the
 /// capture that still runs.
 #[test]
@@ -149,6 +193,97 @@ fn a_connect_stops_the_capture_whose_stop_was_lost() {
     assert!(scope_file::open(&dest).is_ok());
     let left = on(tmp.path());
     assert_eq!((left.captures, left.reservations), (vec![], vec![]));
+}
+
+/// The recording of the only channel ends while the capture runs: the file is copied, and the
+/// channel named, after a Stop and after a Connect to the ended capture alike.
+#[test]
+fn a_channel_that_stopped_early_is_named_after_the_copy() {
+    for away in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let _server = serve(tmp.path(), "cap0=exit_after:5");
+        let (mut w, mut m) = connect(tmp.path());
+        start(&w, &mut m);
+        let file = file_on(tmp.path());
+        until(&w, &mut m, |m| !m.channel_lines.is_empty());
+        if away {
+            disconnect(&w, &mut m);
+            end_the_minute(tmp.path());
+            w = again(tmp.path(), &mut m);
+        } else {
+            w.send(m.stop().unwrap());
+        }
+        until_ended(&w, &mut m);
+        let dest = tmp.path().join("mac").join(&file);
+        assert_eq!(m.take_opened(), Some(dest), "{}", said(&m));
+        let lines = texts(&m);
+        assert_eq!(lines.len(), 3, "away: {away}, {lines:?}");
+        assert!(
+            lines[0].starts_with("Channel A stopped recording early"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], words::SAVED);
+    }
+}
+
+/// The recording of the only channel goes on until the stop and fails there: the same words after a
+/// Stop and after a Connect to the ended capture.
+#[test]
+fn a_channel_that_failed_at_the_stop_is_named_after_the_copy() {
+    for away in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let _server = serve(tmp.path(), "cap0=idle,no_carrier");
+        let (mut w, mut m) = connect(tmp.path());
+        start(&w, &mut m);
+        if away {
+            disconnect(&w, &mut m);
+            end_the_minute(tmp.path());
+            w = again(tmp.path(), &mut m);
+        } else {
+            w.send(m.stop().unwrap());
+        }
+        until_ended(&w, &mut m);
+        assert!(m.take_opened().is_some(), "{}", said(&m));
+        let lines = [
+            "Channel A: lost frames are not known.",
+            "The carrier is absent at the end read.",
+            words::SAVED,
+        ];
+        assert_eq!(texts(&m), lines, "away: {away}");
+    }
+}
+
+/// The port failed and its card was not put back: the port, then the card, each with its cause, and
+/// the good news once, after a Stop and after a Connect to the ended capture.
+#[test]
+fn a_failed_channel_and_a_card_that_was_not_put_back_are_both_named() {
+    for away in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let _server = serve(tmp.path(), "cap0=nopace,no_carrier");
+        negotiating(tmp.path());
+        let (mut w, mut m) = connect(tmp.path());
+        start(&w, &mut m);
+        until(&w, &mut m, |m| m.frames["cap0"] == 2240);
+        break_the_card(tmp.path());
+        if away {
+            disconnect(&w, &mut m);
+            end_the_minute(tmp.path());
+            w = again(tmp.path(), &mut m);
+        } else {
+            w.send(m.stop().unwrap());
+        }
+        until_ended(&w, &mut m);
+        assert!(m.take_opened().is_some(), "{}", said(&m));
+        let lines = [
+            "Channel A: lost frames are not known.",
+            "The carrier is absent at the end read.",
+            CARD_LEFT[0],
+            CARD_LEFT[1],
+            words::SAVED,
+        ];
+        assert_eq!(texts(&m), lines, "away: {away}");
+        assert_eq!(m.frames["cap0"], 2240, "away: {away}");
+    }
 }
 
 /// The dialog says how it ended, and a card that was not put back is named as after a Stop.
@@ -176,12 +311,11 @@ fn a_connect_after_the_minute_fetches_the_file() {
             texts(&m),
             ["The capture ended while this program was not connected."]
         );
-        let known = m.frames.get("cap0").copied();
-        assert_eq!(known, card.is_none().then_some(2240));
+        assert_eq!(m.frames["cap0"], 2240);
         until_ended(&w, &mut m);
         let dest = tmp.path().join("mac").join(&file);
         assert_eq!(m.take_opened(), Some(dest.clone()));
-        let named = card.map_or_else(Vec::new, |[card, why]| vec![words::SAVED, card, why]);
+        let named = card.map_or_else(Vec::new, |[card, why]| vec![card, why, words::SAVED]);
         assert_eq!(texts(&m), named);
         assert_eq!(
             scope_file::open(&dest).unwrap().channels[0].frames.len(),

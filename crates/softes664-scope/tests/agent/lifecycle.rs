@@ -105,7 +105,7 @@ fn the_name_of_a_deleted_capture_is_not_given_again() {
 
 #[test]
 fn a_start_whose_client_has_gone_still_starts() {
-    let env = Env::new("cap0=idle,header_delay:300");
+    let env = Env::new("cap0=idle,setup_ms:300");
     let server = env.serve();
     let mut first = server.connect();
     status(&mut first);
@@ -153,10 +153,7 @@ fn a_failed_port_is_in_the_status_and_the_other_goes_on() {
     let [msg] = run.errors.as_slice() else {
         panic!("not one error: {run:?}");
     };
-    assert!(
-        msg.contains("port pb:") && msg.contains("interface disappeared"),
-        "{msg}"
-    );
+    assert!(msg.contains("port pb: the recorder stopped: "), "{msg}");
     let st = stopped(&mut c, &file);
     assert_eq!(
         (
@@ -189,30 +186,46 @@ fn a_signal_finishes_the_running_capture() {
         let stats = cap.stats.expect("a stats block");
         assert!(stats.frames[0] >= run.frames["cap0"], "{stats:?}");
         assert_eq!(stats.frames, [cap.channels[0].ranges.len() as u64]);
-        assert_eq!(stats.drops, [4], "tcpdump ended by itself");
+        assert_eq!(stats.drops, [4], "the recorder ended in order");
     }
 }
 
-/// The signal comes while the agent waits for the header of tcpdump: the start is carried out, then
-/// the capture is finished.
+/// The start is given up like a refused one, whether its recorder is still in its set-up or records
+/// and the start waits for another port: an answer, no file, the cards put back.
 #[test]
-fn a_signal_during_a_start_finishes_the_capture() {
-    let env = Env::new("cap0=idle,header_delay:300");
-    env.set_sys("cap0", "card", AUTO);
-    let mut server = env.serve();
-    let mut c = server.connect();
-    c.send(&start_line(&["cap0"]));
-    until("the file of the start", || env.files().pop());
-    assert_eq!(server.terminate().code(), Some(0));
-    let file = started_file(c.ev());
-    assert!(env.capture(&file).stats.is_some());
-    assert_eq!(env.files(), [file]);
-    assert_eq!(env.card("cap0"), AUTO);
-    assert!(!env.socket().exists());
+fn a_signal_during_a_start_gives_it_up() {
+    for (fake, begun) in [
+        ("pa=no_file;pb=no_file", false),
+        ("pa=early_signal:10000;pb=setup_ms:10000", false),
+        ("pa=speed:1;pb=setup_ms:10000", true),
+    ] {
+        let env = Env::new(fake);
+        env.set_sys("pa", "card", AUTO);
+        env.set_sys("pb", "card", AUTO);
+        let mut server = env.serve();
+        let mut c = server.connect();
+        c.send(&start_line(&["pa", "pb"]));
+        until("the recorders", || {
+            let log = server.log_now();
+            let pids = log.iter().filter(|l| l.contains("recorder pid")).count();
+            let records = log.iter().any(|l| l.contains("port pa: records"));
+            (pids == 2 && records == begun).then_some(())
+        });
+        assert_eq!(env.card("pa"), fixed(100));
+        let t0 = Instant::now();
+        assert_eq!(server.terminate().code(), Some(0), "{fake}");
+        // none had to be killed
+        assert!(t0.elapsed() < KILL, "{:?}", t0.elapsed());
+        let msg = error_msg(c.ev(), "start");
+        assert!(msg.contains("the agent is ending"), "{fake}: {msg}");
+        assert!(env.files().is_empty(), "{fake}: {:?}", env.files());
+        assert_eq!((env.card("pa"), env.card("pb")), (AUTO.into(), AUTO.into()));
+        assert!(!env.socket().exists());
+    }
 }
 
 /// A terminal that closes signals every process of the agent's group, so its guards and their
-/// tcpdumps too.
+/// recorders too.
 #[test]
 fn a_sighup_to_the_whole_group_finishes_the_running_capture() {
     let env = Env::new("cap0=speed:1,drops:4");
@@ -228,7 +241,7 @@ fn a_sighup_to_the_whole_group_finishes_the_running_capture() {
     let stats = cap.stats.expect("a stats block");
     assert!(stats.frames[0] >= run.frames["cap0"], "{stats:?}");
     assert_eq!(stats.frames, [cap.channels[0].ranges.len() as u64]);
-    assert_eq!(stats.drops, [4], "tcpdump ended by itself");
+    assert_eq!(stats.drops, [4], "the recorder ended in order");
     assert_eq!(env.card("cap0"), AUTO);
 }
 
@@ -274,7 +287,7 @@ fn a_second_start_of_the_end_system_is_refused_from_any_client() {
         );
     }
     assert_eq!(running(&mut b).file, file);
-    assert_eq!(env.files(), [file]);
+    assert_eq!(env.shown_files(), [file]);
 }
 
 #[test]

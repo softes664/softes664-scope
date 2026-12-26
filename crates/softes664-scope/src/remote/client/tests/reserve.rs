@@ -181,6 +181,7 @@ fn status_gives_the_reservations() {
         captures: Vec::new(),
         last: Vec::new(),
         reservations: vec![held.clone()],
+        owed: Vec::new(),
     }]);
     assert_eq!(s.status(None).unwrap().reservations, [held]);
 }

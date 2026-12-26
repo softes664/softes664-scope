@@ -203,6 +203,17 @@ impl Changed {
         self.restore()
     }
 
+    /// Leaves the cards as they are: a recorder may still run on one, and the agent ends.
+    pub fn leave(mut self) {
+        self.former.clear();
+        self.switched_on.clear();
+    }
+
+    /// The ports of the capture.
+    pub fn ports(&self) -> impl Iterator<Item = &str> {
+        self.former.iter().map(|f| f.name.as_str())
+    }
+
     fn restore(&mut self) -> Result<(), String> {
         let mut failed = Vec::new();
         for Former {

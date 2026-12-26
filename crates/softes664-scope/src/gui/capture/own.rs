@@ -5,7 +5,6 @@
 //! [`Remembered`], that capture after its connection has ended, and how long it goes on; [`Found`],
 //! what a Connect finds of it; [`Taken`], an End System that somebody else uses.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,7 +12,7 @@ use super::ChosenTable;
 use super::machine::Line;
 use super::steady::Steady;
 use crate::remote::client::Status;
-use crate::remote::proto::{Network, Running, SILENCE};
+use crate::remote::proto::{Network, Running, SILENCE, Totals};
 
 /// Why the dialog holds an End System. Whoever is refused reads it, and a later run of the viewer
 /// knows by it the capture that this one left behind.
@@ -147,8 +146,8 @@ pub enum Found {
         line: Line,
         size: u64,
         dest: PathBuf,
-        /// The frames per port, when the agent still knows them.
-        frames: Option<BTreeMap<String, u64>>,
+        /// What the file holds, when the agent still knows it.
+        totals: Option<Totals>,
     },
 }
 

@@ -12,9 +12,10 @@
 //! nothing is taken or released. The id goes with the `start` and the `stop`. When the reservation
 //! ends first, the agent ends the capture, and its file is fetched all the same.
 //!
-//! `--pcap` fetches tcpdump's own pcap of each port as well, and then ends with status 1 when a
-//! port failed or its drops are unknown. A stop that kept the file whole but could not put back a
-//! card fetches the files as usual and then ends with status 1.
+//! `--pcap` fetches the pcap of each port as well, `--recording` the recorder's own file, and either
+//! then ends with status 1 when a port failed or its drops are unknown. A stop that kept the file whole
+//! but could not put back a card fetches the files as usual and then ends with status 1; so does one
+//! that lost the file, with `--recording`, for the files it asked for.
 
 // They panic when the output is gone; `say!` does not.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -35,12 +36,14 @@ use crate::remote::address::Address;
 use crate::remote::client::{
     self, CaptureTable, Error, Followed, Request, STATUS_EVERY, Session, TableSource, Timeouts,
 };
-use crate::remote::proto::{Network, Outcome, PortInfo, Running, Start, Totals, fmt_drops};
+use crate::remote::proto::{Beside, FileInfo, Network, Outcome, PortInfo, Running, Start};
 use crate::signals;
 
+mod beside;
+mod ended;
 mod held;
-mod pcap;
 
+use ended::Ended;
 use held::Held;
 
 /// Arguments of `capture`.
@@ -69,9 +72,6 @@ pub struct Args {
     /// No configuration table: the link speed to capture at, in Mb/s.
     #[arg(long, value_name = "MBPS", group = "tbl", value_parser = speed())]
     pub speed: Option<u32>,
-    /// Capture filter (BPF): only the frames it lets pass are recorded.
-    #[arg(long, value_name = "BPF")]
-    pub filter: Option<String>,
     /// Expected periods of the run (at least 1), written to the file.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub periods: Option<u32>,
@@ -82,11 +82,17 @@ pub struct Args {
     /// Output file (default: `~/Documents/softes664-scope/captures/<name>`).
     #[arg(short = 'o', value_name = "OUT")]
     pub out: Option<PathBuf>,
-    /// Also fetch the raw pcap of each port, as `<stem>-A.pcap` and `<stem>-B.pcap`
+    /// Also fetch a pcap of each port, as `<stem>-A.pcap` and `<stem>-B.pcap`
     /// beside OUT (the stem: OUT without `.scope.pcapng`); then status 1 when a port failed or its
     /// drops are unknown, once every file is fetched.
     #[arg(long)]
     pub pcap: bool,
+    /// Also fetch the recorder's own file of each port, unchanged, as `<stem>-A.pcapng` and
+    /// `<stem>-B.pcapng` beside OUT, with `.failed` after it when its recorder did not end well; print
+    /// the sha256 of the agent's configuration file and when each step was done; then status 1 as with
+    /// `--pcap`.
+    #[arg(long)]
+    pub recording: bool,
 }
 
 /// Reads `A` or `B`.
@@ -153,8 +159,8 @@ fn capture(a: &Args) -> Result<(), String> {
         channels.join(", ")
     );
     let nets: Vec<Network> = chosen.iter().map(|p| p.network).collect();
-    let pcaps = if a.pcap { &nets[..] } else { &[] };
-    if let Some(taken) = a.out.as_ref().and_then(|out| client::taken(out, pcaps)) {
+    let beside = files_beside(a, &nets);
+    if let Some(taken) = a.out.as_ref().and_then(|out| client::taken(out, &beside)) {
         return Err(format!("{}: exists", taken.display()));
     }
     let ports = chosen.iter().map(|p| p.name.clone()).collect();
@@ -167,46 +173,45 @@ fn capture(a: &Args) -> Result<(), String> {
         elog!("started {file}; Ctrl-C stops");
     }
     let limit = a.seconds.map(Duration::from_secs);
-    let outcome = run_to_end(&mut s, &file, limit, &stop, &held.id)
+    let (outcome, said) = run_to_end(&mut s, &file, limit, &stop, &held.id)
         .map_err(|e| format!("{e}; {}", held.after_loss(&file)))?;
     // Before the fetch: the End System is free while a long file is copied.
     let released = held.release(&mut s, &abort);
-    let (totals, not_put_back) = match &outcome {
-        Some(Outcome::Done(totals)) => {
-            let frames: u64 = totals.frames.values().sum();
-            elog!(
-                "stopped {file}: {frames} frames, {} bytes, drops: {}",
-                totals.size,
-                fmt_drops(&totals.drops)
-            );
-            (Some(totals), false)
-        }
-        // The agent kept the file whole: losing it over a card would lose the capture.
-        Some(Outcome::Failed { error, kept: true }) => {
-            elog!("stopped: {error}");
-            (None, true)
-        }
-        // The message says what became of the file (set aside, not fetchable).
-        Some(Outcome::Failed { error, .. }) => return Err(format!("the capture failed: {error}")),
-        // It was stopped elsewhere, and another capture of the End System has ended since.
-        None => (None, false),
+    let ended = Ended {
+        file: &file,
+        outcome: outcome.as_ref(),
+        beside: &beside,
     };
+    if let Some(error) = ended.without_file()
+        && !a.recording
+    {
+        // The message says what became of the file (set aside, not fetchable).
+        return Err(format!("the capture failed: {error}"));
+    }
+    ended.say(&said);
+    for line in ended.record() {
+        // before the fetch, which may take long or fail
+        let _ = writeln!(io::stdout(), "{line}");
+    }
     released.map_err(|e| format!("{e}; {file} stays on the agent"))?;
     let dest = match &a.out {
         Some(o) => o.clone(),
         None => client::free_set(
             &client::out_dir(home.as_deref()).map_err(|e| format!("{e}; give -o"))?,
             &file,
-            pcaps,
+            &beside,
         ),
     };
-    let ended = Ended {
-        file: &file,
-        totals,
-        pcap: a.pcap.then_some(&nets[..]),
-        not_put_back,
-    };
     fetch_all(s, &ended, &dest, &abort)
+}
+
+/// The files asked for beside the capture file, for the ports on the networks `nets`.
+fn files_beside(a: &Args, nets: &[Network]) -> Vec<(Beside, Network)> {
+    [(a.pcap, Beside::Pcap), (a.recording, Beside::Recording)]
+        .into_iter()
+        .filter(|&(asked, _)| asked)
+        .flat_map(|(_, kind)| nets.iter().map(move |&net| (kind, net)))
+        .collect()
 }
 
 /// Sends `start` in the reservation `held`, unless `stop` is set; gives the capture's file name. A
@@ -238,47 +243,34 @@ fn start_in(
     })
 }
 
-/// How a capture ended, for its fetch.
-struct Ended<'a> {
-    file: &'a str,
-    /// What the file holds; `None` when the agent no longer knows.
-    totals: Option<&'a Totals>,
-    /// With `--pcap`: the networks of its ports.
-    pcap: Option<&'a [Network]>,
-    /// A card was not put back at the stop, which kept the file whole.
-    not_put_back: bool,
-}
-
-/// Fetches the capture's file to `dest` (and with `--pcap` its pcaps beside it), each verified,
-/// deletes the agent's copies unless `abort` is set, and prints what was written.
+/// Fetches the capture's file to `dest`, if it has one, and the files asked for beside it, each
+/// verified, deletes the agent's copies unless `abort` is set, and prints what was written.
 fn fetch_all(mut s: Session, e: &Ended, dest: &Path, abort: &AtomicBool) -> Result<(), String> {
     let file = e.file;
-    // Known before the fetch: a pcap the agent named wrongly fetches nothing.
-    let places = match e.pcap {
-        Some(nets) => pcap::places(file, e.totals, nets, dest)?,
-        None => Vec::new(),
-    };
-    elog!("fetching {file} (Ctrl-C aborts and keeps it on the agent)");
-    // Taken by somebody else meanwhile: the pcaps are fetched all the same.
+    // Known before the fetch: a file the agent named wrongly fetches nothing.
+    let places = beside::places(e, &stored(&mut s, e)?, dest)?;
+    let unfound = beside::unfound(e, &places);
+    // Taken by somebody else meanwhile: the others are fetched all the same.
     let mut gone = Vec::new();
-    let fetched = match s.fetch(file, dest, abort) {
-        Ok(fetched) => Some(fetched),
-        Err(Error::Gone(_)) => {
-            gone.push(file.to_owned());
-            None
+    let mut fetched = None;
+    if e.without_file().is_none() {
+        elog!("fetching {file} (Ctrl-C aborts and keeps it on the agent)");
+        match s.fetch(file, dest, abort) {
+            Ok(f) => fetched = Some(f),
+            Err(Error::Gone(_)) => gone.push(file.to_owned()),
+            Err(e) => return Err(format!("{e}; {file} stays on the agent")),
         }
-        Err(e) => return Err(format!("{e}; {file} stays on the agent")),
-    };
-    let (pcaps, pcaps_gone) = pcap::fetch(&mut s, places, abort)
-        .map_err(|e| format!("{e}; {file} and its pcaps stay on the agent"))?;
-    gone.extend(pcaps_gone);
+    }
+    let (others, others_gone) = beside::fetch(&mut s, places, abort)
+        .map_err(|e| format!("{e}; {file} and the files beside it stay on the agent"))?;
+    gone.extend(others_gone);
     if abort.load(Ordering::SeqCst) {
         elog!("softes664-scope capture: aborted after the fetch: {file} stays on the agent");
     } else {
         let main = fetched.is_some().then_some(file);
         for name in main
             .into_iter()
-            .chain(pcaps.iter().map(|g| g.name.as_str()))
+            .chain(others.iter().map(|g| g.name.as_str()))
         {
             if let Err(e) = s.discard(name) {
                 elog!("softes664-scope capture: warning: deleting {name} on the agent: {e}");
@@ -286,14 +278,14 @@ fn fetch_all(mut s: Session, e: &Ended, dest: &Path, abort: &AtomicBool) -> Resu
         }
     }
     drop(s);
-    let frames = e.totals.map_or(String::new(), |t| {
+    let frames = e.totals().map_or(String::new(), |t| {
         format!("{} frames, ", t.frames.values().sum::<u64>())
     });
     let mut out = io::stdout();
     let main = fetched.as_ref().map(|f| (f, frames.as_str()));
     for (f, frames) in main
         .into_iter()
-        .chain(pcaps.iter().map(|g| (&g.fetched, "")))
+        .chain(others.iter().map(|g| (&g.fetched, "")))
     {
         let path = f.path.display();
         let _ = writeln!(
@@ -302,21 +294,23 @@ fn fetch_all(mut s: Session, e: &Ended, dest: &Path, abort: &AtomicBool) -> Resu
             f.size, f.sha256
         );
     }
-    if e.pcap.is_some() && !e.not_put_back {
-        return pcap::verdict(e.totals, &gone);
-    }
-    let card = e
-        .not_put_back
-        .then(|| "not every card was put back (see above)".to_owned());
-    let gone = gone
-        .iter()
-        .map(|name| Error::Gone(name.clone()).to_string());
-    let why: Vec<String> = card.into_iter().chain(gone).collect();
+    let mut why = e.verdict();
+    why.extend(unfound);
+    why.extend(gone.into_iter().map(|name| Error::Gone(name).to_string()));
     if why.is_empty() {
         Ok(())
     } else {
         Err(why.join("; "))
     }
+}
+
+/// The files on the agent when they are needed: for the recordings of a capture whose end is not known.
+fn stored(s: &mut Session, e: &Ended) -> Result<Vec<FileInfo>, String> {
+    if e.outcome.is_some() || !e.asked(Beside::Recording) {
+        return Ok(Vec::new());
+    }
+    let files = s.files();
+    files.map_err(|err| format!("{err}; the files of {} stay on the agent", e.file))
 }
 
 /// The table asked for (reads and checks `--table`); `None` for `--newest-host-table`, chosen from
@@ -400,10 +394,10 @@ fn choose<'a>(
 fn request(a: &Args, ports: Vec<String>) -> Request {
     Request {
         ports,
-        filter: a.filter.clone().unwrap_or_default(),
         note: None,
         periods: a.periods,
         pcap: a.pcap,
+        recording: a.recording,
     }
 }
 
@@ -444,18 +438,18 @@ fn watch_signals(stop: &Arc<AtomicBool>, abort: &Arc<AtomicBool>) -> Result<(), 
 
 /// Follows the capture `file` until it was stopped elsewhere, or stops it (in the reservation
 /// `reservation`) once `limit` has passed or `stop` is set; prints progress and, once each, what
-/// fails meanwhile. Gives how it ended, as [`Session::finish`] does.
+/// fails meanwhile. Gives how it ended, as [`Session::finish`] does, and the failures it printed.
 fn run_to_end(
     s: &mut Session,
     file: &str,
     limit: Option<Duration>,
     stop: &AtomicBool,
     reservation: &str,
-) -> Result<Option<Outcome>, Error> {
+) -> Result<(Option<Outcome>, Vec<String>), Error> {
     let t0 = Instant::now();
     let is_over = || stop.load(Ordering::SeqCst) || limit.is_some_and(|l| t0.elapsed() >= l);
     let mut progress = Progress::new();
-    let mut failures = 0;
+    let mut said = Vec::new();
     loop {
         // Asked before the status, so that one more status follows the end of the wait: it has
         // what failed until then.
@@ -467,16 +461,16 @@ fn run_to_end(
                     "{file} was stopped elsewhere (its reservation has ended, or a client that has \
                      the reservation's id stopped it)"
                 );
-                return Ok(outcome);
+                return Ok((outcome, said));
             }
         };
-        for failure in running.errors.iter().skip(failures) {
+        for failure in running.errors.iter().skip(said.len()) {
             elog!("agent: {failure}");
+            said.push(failure.clone());
         }
-        failures = running.errors.len();
         if over {
             elog!("stopping");
-            return s.finish(file, reservation);
+            return Ok((s.finish(file, reservation)?, said));
         }
         if let Some(line) = progress.line(t0.elapsed(), &running) {
             elog!("{line}");
@@ -527,11 +521,11 @@ mod tests {
             host_table: Some("/t/x.bin".into()),
             newest_host_table: false,
             speed: None,
-            filter: None,
             periods: None,
             seconds: None,
             out: None,
             pcap: false,
+            recording: false,
         }
     }
 
@@ -542,16 +536,13 @@ mod tests {
         assert_eq!(table, TableSource::Host("/t/x.bin".into()));
         let s = request(&a, vec!["cap0".into(), "cap1".into()]);
         assert_eq!(s.ports, ["cap0", "cap1"]);
-        assert_eq!(s.filter, "");
         assert_eq!(s.periods, None);
         let a = Args {
             periods: Some(40),
-            filter: Some("ether src 02:00:00:00:00:20".into()),
             ..args()
         };
         let s = request(&a, Vec::new());
         assert_eq!(s.periods, Some(40));
-        assert_eq!(s.filter, "ether src 02:00:00:00:00:20");
     }
 
     #[test]

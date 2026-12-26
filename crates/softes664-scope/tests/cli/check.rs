@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use predicates::prelude::*;
 
-use super::{scope, tempdir};
+use super::{recordable_card, recorder_keys, scope, tempdir};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -19,7 +19,9 @@ fn check_prints_the_ports_or_the_reason() {
     let path = dir.join("agent.toml");
     let port = "[[port]]\nname = \"eth1\"\nend_system = \"es-1\"\nnetwork = \"A\"\n";
     let check = |text: String| {
-        fs::write(&path, text).unwrap();
+        // A sysfs without cards: what this machine has is not judged.
+        let sysfs = format!("sysfs = '{}'\n", dir.display());
+        fs::write(&path, sysfs + &text).unwrap();
         scope()
             .args(["agent", "--config"])
             .arg(&path)
@@ -83,4 +85,49 @@ fn an_agent_whose_file_is_refused_does_not_start() {
         .code(2)
         .stdout("")
         .stderr(predicate::str::contains("absent.toml"));
+}
+
+/// Before an installation the file is checked with the recorder and the configuration of it that are
+/// to be installed, wherever `agent.toml` says they will be. A start takes neither option.
+#[test]
+fn only_a_check_takes_another_recorder_and_its_configuration() {
+    let dir = tempdir("agent-check-staged");
+    let config = dir.join("agent.toml");
+    recordable_card(&dir.join("sys/class/net/eth1"));
+    let text = format!(
+        "sysfs = '{0}/sys'\nrecorder = '{0}/absent'\nrecorder_config = '{0}/absent.conf'\n\
+         [[port]]\nname = \"eth1\"\nend_system = \"es-1\"\nnetwork = \"A\"\n",
+        dir.display()
+    );
+    fs::write(&config, text).unwrap();
+    fs::write(dir.join("recorder"), "").unwrap();
+    let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(dir.join("recorder"), may_run).unwrap();
+    recorder_keys(&dir, &dir.join("recorder"));
+    let agent = |args: &[&str]| {
+        scope()
+            .current_dir(&dir)
+            .args(["agent", "--config", "agent.toml"])
+            .args(args)
+            .timeout(DEADLINE)
+            .assert()
+    };
+    let recorder = ["--recorder", "recorder"];
+    let conf = ["--recorder-config", "recorder.conf"];
+
+    agent(&["--check"])
+        .code(2)
+        .stderr(predicate::str::contains("absent\n").and(predicate::str::contains("absent.conf:")));
+    agent(&["--check", recorder[0], recorder[1]])
+        .code(2)
+        .stderr(predicate::str::contains("absent\n").not());
+    agent(&[&["--check"], &recorder[..], &conf[..]].concat())
+        .code(0)
+        .stdout("eth1  es-1  A\n");
+    for alone in [recorder, conf] {
+        agent(&alone)
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("--check"));
+    }
 }

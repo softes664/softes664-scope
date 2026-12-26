@@ -12,7 +12,7 @@ use std::sync::mpsc::SyncSender;
 
 use super::part_path;
 use super::session::{Error, Item};
-use crate::remote::proto::{self, Event, Network, Totals, valid_file_name, valid_pcap_name};
+use crate::remote::proto::{self, Beside, Event, Network, Recorded, Totals, valid_file_name};
 
 /// Largest payload chunk handed from the reader thread.
 const CHUNK: usize = 1 << 16;
@@ -20,11 +20,14 @@ const CHUNK: usize = 1 << 16;
 /// Renames `from` to `to` unless `to` exists (`AlreadyExists`), in one step where the file
 /// system can (`renamex_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on
 /// Linux). A file system without it (e.g. FAT) gets a check before a plain rename.
+///
+/// # Errors
+/// The error of the rename, `AlreadyExists` when `to` exists.
 #[expect(
     unsafe_code,
     reason = "libc FFI (renamex_np, syscall), each block with its SAFETY comment"
 )]
-pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| {
@@ -87,52 +90,76 @@ pub(super) fn bare(cmd: &str, name: &str) -> Result<(), Error> {
     }
 }
 
-/// The pcaps of `totals` must have bare pcap names: each becomes a local path.
-pub(super) fn bare_pcaps(cmd: &str, totals: &Totals) -> Result<(), Error> {
-    match totals.pcap.iter().find(|f| !valid_pcap_name(&f.name)) {
-        None => Ok(()),
-        Some(f) => Err(Error::Protocol(format!(
-            "`{cmd}` answered the pcap name {:?}, not a bare pcap name",
-            f.name
-        ))),
+/// A file name in `files` must be a bare one of a capture file or of a file beside one.
+pub(super) fn bare_stored(cmd: &str, name: &str) -> Result<(), Error> {
+    if proto::valid_stored_name(name) {
+        Ok(())
+    } else {
+        Err(Error::Protocol(format!(
+            "`{cmd}` answered the file name {name:?}, not a bare name of a file of a capture"
+        )))
     }
 }
 
+/// The files beside a capture file, the pcaps of `totals` and the recordings of `recorded`, must have
+/// the bare names of their kind: each becomes a local path.
+pub(super) fn bare_beside(
+    cmd: &str,
+    totals: Option<&Totals>,
+    recorded: Option<&Recorded>,
+) -> Result<(), Error> {
+    let pcaps = totals.map_or(&[][..], |t| &t.pcap);
+    let recordings = recorded.map_or(&[][..], |r| &r.recording);
+    for (kind, what, files) in [
+        (Beside::Pcap, "pcap", pcaps),
+        (Beside::Recording, "recording", recordings),
+    ] {
+        if let Some(f) = files.iter().find(|f| !kind.is_name(&f.name)) {
+            return Err(Error::Protocol(format!(
+                "`{cmd}` answered the {what} name {:?}, not a bare {what} name",
+                f.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `dir/<file>`, or `dir/<stem>-2.scope.pcapng` (`-3`, ...) when that exists: where a fetch of
-/// the host's `file` goes without overwriting an earlier local copy. With tcpdump's own pcaps of
-/// the networks `pcaps` the whole set must be free ([`taken`]).
+/// the host's `file` goes without overwriting an earlier local copy. With the files `beside` it the
+/// whole set must be free ([`taken`]).
 #[must_use]
-pub fn free_set(dir: &Path, file: &str, pcaps: &[Network]) -> PathBuf {
+pub fn free_set(dir: &Path, file: &str, beside: &[(Beside, Network)]) -> PathBuf {
     let stem = file.strip_suffix(proto::CAPTURE_SUFFIX).unwrap_or(file);
     let mut dest = dir.join(file);
     let mut n = 2;
-    while taken(&dest, pcaps).is_some() {
+    while taken(&dest, beside).is_some() {
         dest = dir.join(proto::numbered_name(stem, n));
         n += 1;
     }
     dest
 }
 
-/// The first file of the set of `dest` that exists: `dest`, then its pcap of each network of
-/// `pcaps` ([`pcap_dest`]), each also as its `.part`.
+/// The first file of the set of `dest` that exists: `dest`, then each of the files `beside` it
+/// under every name it may get ([`Beside::suffixes`]), each also as its `.part`.
 #[must_use]
-pub fn taken(dest: &Path, pcaps: &[Network]) -> Option<PathBuf> {
-    let set = std::iter::once(dest.to_path_buf()).chain(pcaps.iter().map(|&n| pcap_dest(dest, n)));
+pub fn taken(dest: &Path, beside: &[(Beside, Network)]) -> Option<PathBuf> {
+    let suffixes = beside.iter().flat_map(|&(kind, net)| kind.suffixes(net));
+    let set = std::iter::once(dest.to_path_buf()).chain(suffixes.map(|s| beside_dest(dest, &s)));
     set.flat_map(|p| [part_path(&p), p])
         .find(|p| p.symlink_metadata().is_ok())
 }
 
-/// Where tcpdump's own pcap of network `net` goes beside a capture fetched to `dest`:
-/// `<stem>-A.pcap`, the stem being the name of `dest` without `.scope.pcapng` (its whole name when
-/// it does not end so).
+/// Where the file whose name ends in `suffix` (one of [`Beside::suffixes`]) goes beside a capture
+/// fetched to `dest`: `<stem>-A.pcap`, the stem being the name of `dest` without `.scope.pcapng`
+/// (its whole name when it does not end so).
 #[must_use]
-pub fn pcap_dest(dest: &Path, net: Network) -> PathBuf {
+pub fn beside_dest(dest: &Path, suffix: &str) -> PathBuf {
     let name = dest.file_name().unwrap_or_default();
     let stem = name
         .to_str()
         .and_then(|n| n.strip_suffix(proto::CAPTURE_SUFFIX));
     let mut local = stem.map_or_else(|| name.to_owned(), OsString::from);
-    local.push(proto::pcap_suffix(net));
+    local.push(suffix);
     dest.with_file_name(local)
 }
 

@@ -3,7 +3,7 @@
 <!-- softes664-scope: capture and visualization tool of softes664 -->
 # Capture agent protocol
 
-Protocol version 3. The capture agent is a service on the capture host: `softes664-scope agent`
+Protocol version 4. The capture agent is a service on the capture host: `softes664-scope agent`
 listens on a unix socket and captures on the host's ports. Its clients, `softes664-scope capture`
 and the viewer's capture dialog, connect to that socket, on the same machine or through ssh. The
 types are in `crates/softes664-scope/src/remote/proto.rs`; this document follows them. How to install
@@ -72,15 +72,19 @@ The agent opens no network port: ssh gives the login and the encryption ("The cl
   is read slowly, or not at all, delays no other connection, and neither is `hello`, which the
   connection's own reader answers. A `start` and a `stop` are answered when they are done, and
   commands sent meanwhile, on any connection, are answered after them; the frames of the other
-  captures do not wait, each capture has its own threads. `start` takes up to about 5 s per port
-  for the hardware stamp check plus 3.5 s for the headers (a refused `start` up to about 10 s more
-  for stopping its tcpdumps), about 22 s in all when the disk stalls; `stop` about 10 s, up to
-  about 24 s when the disk stalls (8 s for the streams, 2 s for each guard, 2 s for the port
-  clocks, 8 s for the file, 2 s for setting it aside).
+  captures do not wait, each capture has its own threads. `start` mostly takes 1 to 4 s, in which the
+  recorders wait for the link to settle, and up to 10 s for the recorders to begin, and one that is refused up to about 33 s more for ending them;
+  `stop` takes as long as the recorders need to end, a second or two, and up to about 43 s when they do
+  not end or the disk stalls (15 s until a recorder is killed, 8 s for the rest of its file, 4 s for
+  the guards and 2 s more for each port, 2 s for the port clocks, 8 s for the file, 2 s for setting it
+  aside and naming or removing the recorders' files). What an ended capture still owed ("`stop`") is made
+  up for before the next command, whoever sends it, in 2 s more.
 - **Waiting for an answer:** so a command may wait behind the starts and stops of other End
-  Systems. The client waits 300 s for the answer to a command: with 4 End Systems and a stalled
-  disk, one `start` and one `stop` of each take about 184 s. It waits 20 s for `hello`, and inside
-  a `data` payload 30 s without progress. A client that gives up has lost its session; a holder of
+  Systems. The client waits 360 s for the answer to a command: with 4 End Systems and a stalled
+  disk, one refused `start`, one `stop` and one capture made up for of each take up to 352 s in all. That does not cover more End
+  Systems or more starts, nor calls into the kernel that hang, for which the agent has no limit (setting
+  a card, reading a clock, making the files of a capture with their first blocks). It waits 20 s for
+  `hello`, and inside a `data` payload 30 s without progress. A client that gives up has lost its session; a holder of
   a reservation learns that the reservation is lost only from a closed connection or from a
   `status` that no longer lists it, never from a late answer.
 
@@ -105,6 +109,9 @@ A connection that ends, for whatever reason, ends nothing but itself and its res
 - `cmd` is the command the error answers; `""` when the line has no usable `cmd` (not JSON, not
   an object, `cmd` missing or not a string, the line too long) and for a refused connection; the
   unknown name for an unknown command.
+- The `error` of a `start` names in `port` the port because of which it was refused, when a `start`
+  without that port may work: the recorder refused it (`"port":"cap0"`), or it is not on the machine
+  (`"port":"cap0","gone":true`; `gone` absent = `false`). No other refusal has `port`.
 - What goes wrong in a running capture (a port that fails, a failed write) answers no command. It
   is kept in `errors` of `status`, and the agent says it on stderr.
 
@@ -114,10 +121,13 @@ A connection that ends, for whatever reason, ends nothing but itself and its res
 
 ```json
 {"cmd":"hello"}
-{"ev":"hello","version":"0.1.0","proto":3}
+{"ev":"hello","version":"0.2.0","proto":4}
 ```
 
-`version` is the agent's crate version. The client refuses another `proto`. The connection's own
+`version` is the agent's crate version. The client refuses another `proto`: `agent 0.1.0 speaks proto 3,
+this client proto 4`; so an agent and its clients are renewed together. Protocol 3 is that of 0.1.0. Protocol
+4 has no `filter` in a `start`, has the recorders' own files (`recording`), and says which port failed only at
+the stop (`failed_at_stop`) and which one a refused `start` is about (`port`). The connection's own
 reader answers `hello`, so it comes at once also while a `start` or a `stop` runs; a `hello` line
 of more than 64 bytes (the client's has 15) waits its turn like any command. It counts as a sign of
 life of the connection's reservations ("Reservations").
@@ -166,20 +176,20 @@ component).
 ### `start`
 
 ```json
-{"cmd":"start","ports":["cap0","cap1"],"filter":"ether proto 0x0800","table_b64":"RVNDVAAF...","speed_mbps":100,"note":"first run"}
+{"cmd":"start","ports":["cap0","cap1"],"table_b64":"RVNDVAAF...","speed_mbps":100,"note":"first run"}
 {"ev":"started","file":"20261211T101500Z-es-1.scope.pcapng"}
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
 | `ports` | yes | capture ports of one End System, names in `agent.toml` |
-| `filter` | no | BPF filter given to tcpdump as one argument after `--`; absent or empty = none |
 | `table_b64` | no | the bytes of the configuration table, standard base64 with padding. They are stored in the file as they are. Absent (or `null`): a capture without a table; the file then has no `table` block |
 | `speed_mbps` | yes | the speed of the capture on all its ports, 10 or 100: the one in the table, when there is one |
 | `note` | no | free text written to the file |
 | `periods` | no | expected periods of the run, at least 1, written to the file (meta tag 12); absent = unknown |
 | `reservation` | no | the id of the reservation the client holds ("Reservations") |
-| `pcap` | no | `true`: tcpdump's own pcap of each port is kept beside the file ("tcpdump's own pcap"); absent or `false` = none |
+| `pcap` | no | `true`: the frames of each port are also written to a classic pcap beside the file ("The pcap of each port"); absent or `false` = none |
+| `recording` | no | `true`: the recorder's own file of each port is kept beside the file ("The recorders' own files"); absent or `false` = none |
 
 Refused with `error` when (the first two are looked at before the cards):
 
@@ -192,18 +202,20 @@ Refused with `error` when (the first two are looked at before the cards):
 - the ports are of more than one End System: `the ports belong to two End Systems: es-1 and es-2`;
 - `speed_mbps` is not 10 or 100, or a port's card does not support it in full duplex;
 - a port's card could not be read when the agent started (see "Speed of the ports");
-- a port is not present, or is without hardware stamps: `tcpdump -J -i <port>` does not list
-  `adapter_unsynced` (any error, an empty listing, "Time stamp type cannot be set" and no answer
-  within 5 s count so);
+- a port is not present: `port cap0 is not present on the host`, with that port in `port` and `gone`
+  ("Errors");
+- a recorder may still run on a port ("The recorder and its guard"), or the card of a port is not put
+  back yet because of one;
 - `periods` is 0;
 - a table is given and does not parse as a table of format version 5, or `table_b64` is not
   base64;
-- the line does not have this shape (e.g. no `speed_mbps`, or an unknown key): ``bad `start`: ...``;
+- the line does not have this shape (e.g. no `speed_mbps`, or an unknown key, as the `filter` of
+  protocol 3): ``bad `start`: ...``;
 - a port's card cannot be set or switched on, for want of the right to it (`CAP_NET_ADMIN`) or for
   another reason;
 - `captures/` cannot be created or the files cannot be written there.
 
-The last item, and a tcpdump that does not start (below), come after the cards were set. When a
+The last item, and a recorder that does not begin (below), come after the cards were set. When a
 card then cannot be put back, the refusal names it too: `...; port cap0: its former setting is not
 back: ...`.
 
@@ -211,25 +223,31 @@ A port without link does not refuse the start: a capture is normally started bef
 powered.
 
 After these checks the agent sets the cards and switches on those that are off ("Speed of the
-ports"), then starts the ports at once. It does not wait for a link: `started` says that the ports
-capture, not that they have one. Setting a card drops its link for a moment, so the first frames in
-the file are those after the link is back.
+ports"), then starts the ports at once. Setting a card drops its link for a moment. Each recorder waits
+until its link has been up for 1 s, but only 3 s for the link to come and never longer than 4 s in all
+([capture-recorder.md](capture-recorder.md#record)). So `started` says that the ports capture, not that
+they have a link, and frames that arrive before it may be missing in the file.
 
-Start: each port runs `tcpdump -i <port> -j adapter_unsynced --time-stamp-precision=nano -B 16384
--U -w -`, with a filter also `-- <filter>`, under the agent's guard. A port has started when its 24-byte pcap global header
-has been read with the ns magic and link type 1 (the bits above 16 masked off) and its
-stderr up to then holds no time stamp warning: a line containing `warning` and `time stamp`,
-`timestamp` or `tstamp` (case-insensitive; libpcap falls back to host stamps with only a
-warning). Other warnings (e.g. no IPv4 address on the port) do not refuse the start. As the header
-(stdout) and the warning (stderr) come on different pipes, the agent waits after the header for
-tcpdump's `listening on` line (printed after any warning), at most 500 ms, also beyond the 3 s.
-`started` is sent when every port has started. If a tcpdump exits before its header (for example
-because it refuses the `-j` it was given), sends another magic or link type, or no header comes
-within 3 s, the start is refused, the other tcpdumps are stopped, the cards are put back and the
-partial files are removed (a stream still open 8 s after its tcpdump
-was stopped is given up, not waited for, so the refusal always comes). A tcpdump that exits after
-its header while another port is still starting does not refuse the start: it is reported like a
-port ending during the capture (`errors` of `status`).
+Start: each port runs the capture recorder under the agent's guard, `softes664-capture-agent
+--interface <port> --config <recorder_config> --output <data_dir>/captures/.<name>-A.rec --mode
+adapter`, `<name>` being that of the capture without its suffix and `A` or `B` the network of the port.
+A port has started when that file holds its first two blocks, which the recorder writes once it
+records; the empty file before says nothing. `started` is sent when every port has started. When a
+recorder ends before that, or one has not begun within 10 s, the start is refused, the other recorders
+are stopped, the cards are put back and all files are removed. A recorder that ends after it has begun,
+while another port is still starting, does not refuse the start: it is reported like a port ending
+during the capture (`errors` of `status`).
+
+The exit status of the recorder alone says how it ended, and its line on stderr gives the cause; for
+status 2 the `error` names the port in `port`, too ("Errors"):
+
+| End | Text |
+|---|---|
+| status 2, before it recorded | `port cap0: the recorder refused: CAUSE` |
+| status 1 | `port cap0: the recorder stopped: CAUSE` |
+| another status, a signal, or status 0 without a stop | `port cap0: the recorder ended with exit status 101: ` (or `with signal 9: `) and its last lines |
+
+A signal that ends the agent ends a start in progress too: it is refused with `the agent is ending`.
 
 File: `<data_dir>/captures/<UTC start, 20261211T101500Z>-<End System>.scope.pcapng`, created new; on
 a name collision `-2`, `-3`, ... go before the suffix. An existing file is never opened for writing.
@@ -237,8 +255,10 @@ Taken is the name of a file that is there, also of one set aside as `.failed`, a
 this run of the agent has given in a `started`: a client that still asks for a capture which another
 one has deleted never meets a later one. The names need not outlive the agent, because its end
 closes every connection. A refused start has given no name. With `"pcap":true` the capture's
-pcaps belong to its name ("tcpdump's own pcap"): a name is free only when neither the file nor any
-of its pcaps, nor any of them set aside as `.failed`, is there.
+pcaps belong to its name ("The pcap of each port"): a name is free only when neither the file nor any
+of its pcaps, nor any of them set aside as `.failed`, is there. The recorders' files belong to it in
+every capture: none of either network may be there, under any of its names ("The recorders' own
+files").
 The file format is `file-format.md`; the agent writes meta tags 1 (format version), 2 (start time,
 host clock), 3 (the End System), 4 (note), 6 (network per interface, from `agent.toml`), 12
 (periods, when given), 13 (the speed of the `start`), the `table` block when a table is given, and one interface per port with `if_name` = the port name and,
@@ -255,30 +275,88 @@ unlocked. Its pcaps are made, locked and linked the same way, together with it.
 #### Time stamps
 
 Each port stamps the frames with the clock of its card, and the agent reads the offsets between these
-clocks ("Port clocks"). A port that has no such stamps refuses the start, as above: nothing falls
-back to the clock of the computer, and a `start` cannot ask for it.
+clocks ("Port clocks"). The recorder refuses a card that gives no such stamps: nothing falls back to the
+clock of the computer, and a `start` cannot ask for it.
 
-The agent does not watch the link or the speed of a port during a capture: a capture goes on as long
-as its tcpdump does, and tcpdump goes on while the interface stays on, also when somebody changes the
-setting of the card from outside meanwhile. At the end every card gets back the setting found at the
+The agent does not watch the link or the speed of a port during a capture: a port is recorded as long
+as its recorder goes on, which decides that by itself ([capture-recorder.md](capture-recorder.md)). At the end every card gets back the setting found at the
 start ("Speed of the ports").
 
-#### tcpdump's own pcap
+#### The pcap of each port
 
-With `"pcap":true` the agent writes, for each port, every byte that tcpdump puts out, unchanged and in
-order, to `<stamp>-<End System>-A.pcap` or `-B.pcap` beside `<stamp>-<End System>.scope.pcapng`, `A`
-and `B` being the network of the port: the file `tcpdump -w FILE` would have written, classic pcap
-with ns stamps. No header is made and no record is put together.
+With `"pcap":true` the agent writes the frames of each port, as they are in the `.scope.pcapng`, also to
+`<stamp>-<End System>-A.pcap` or `-B.pcap` beside it, `A` and `B` being the network of the port: classic
+pcap with ns stamps, link type 1.
 
 - The capture's one writer thread writes and syncs these files with its own, within the same limits:
   a failed or stalled write of a pcap fails the `stop` as one of the file does, and the whole set is
   set aside as `.failed`. A refused start removes the set.
-- A record that the end of the stream cut is kept in the pcap as it came; the `.scope.pcapng` has
-  whole records only, and the port is failed (`failed` of `stopped`).
-- A stream that breaks inside, at a record header that cannot be read, is read no further: its pcap
-  ends with the bytes read up to there, and what tcpdump wrote after it is not in it.
 - `stopped` and `last` list them in `pcap`; `files`, `fetch` and `delete` take their names ("File
   names").
+
+#### The recorders' own files
+
+Each recorder writes its file under a hidden name, `.<name>-A.rec` or `-B.rec` in `captures/`, which no
+command takes, and nobody touches it before the recorder has ended. The stop removes it once the capture
+file is whole. With `"recording":true` it gives it a name instead, byte for byte as the recorder left it:
+
+- `<name>-A.pcapng` (`-B`) when the recorder ended with exit status 0, `<name>-A.pcapng.failed` at any
+  other end. Nothing else counts: neither what the file holds nor what became of the capture file or
+  of the cards. So a `stop` that fails for one of these names the recorders' files all the same.
+- An empty file is removed. A name that is there by then is never replaced: the recorder's file stays
+  hidden. The names have 2 s for all ports together; a rename stuck longer (a stalled disk) may still
+  succeed later.
+- `files`, `fetch` and `delete` take these names ("File names").
+
+Also without `"recording":true` no file goes that may hold frames the capture file misses. It gets its name
+as above, a text for people says so, and it stays in `captures/` until somebody deletes it:
+
+- those of every port when the capture file could not be written in full or was not finished: the `error`
+  says `the recorders' own files are kept as captures/...`;
+- that of a port whose recorder ended well, but whose file could not be read or has no end: its text in
+  `failed` says so.
+
+A recorder that gave up or was killed leaves none: every frame it wrote is in the capture file. Nor does a
+refused `start`.
+
+`stopped`, `kept`, and a failed capture of `last` without `kept` then have, beside their other fields:
+
+```json
+"recording":[{"name":"20261211T101500Z-es-1-A.pcapng","size":1300000}],
+"recording_missing":{"cap1":"20261211T101500Z-es-1-B.pcapng exists, so ..."},
+"agent_toml_sha256":"9f86d081...",
+"steps":{"cards_set":"2026-12-11T10:15:00.120Z","started":{"cap0":"2026-12-11T10:15:00.310Z"},"ended":{"cap0":"2026-12-11T10:16:02.040Z"},"cards_back":"2026-12-11T10:16:02.900Z"}
+```
+
+- `recording`: the files that have a name, in the order of the ports; `[]` when none has.
+- `recording_missing`: why a port has none, by port; absent when each has one. When a recorder may still
+  run, no port has one, and `error` says why.
+- `agent_toml_sha256`: of the agent's configuration file as it was read at the agent's start, in
+  lowercase hex.
+- `steps`: the agent's clock, UTC, at the moment the cards were set, each recorder was seen to record
+  and seen to be gone, and the cards were put back. `cards_back` is absent when a card could not be put
+  back, or when that is still to be done. The agent looks every 50 ms: `started` is when it read the first
+  blocks of the recorder's file, `ended` when it saw that the recorder was gone. A recorder that ends at
+  once can be gone before they are read; then both have the time of `ended`. So a port never ends before
+  it started, unless the clock was set back in between.
+
+An agent that was killed leaves the hidden files. The next one names them at its start, when no
+recorder of the former one runs any more: `.failed`, since nobody saw how they ended, also those of a
+capture without `recording` and of a port no longer configured. Empty ones it removes; one whose name is
+there stays hidden, and the log says so.
+
+A hidden file also marks a capture that was cut, as it gets its name only after the capture file is
+finished. When the capture file beside it does not end with its `stats` block, the next agent first
+renames it and its pcaps to `<name>.failed`, as after a failed stop: none of them is listed or fetched
+any more. Such a capture is the last one of its End System in `status`, with an `error` that names the
+files. A capture file without a hidden file beside it is never touched, whether it has a `stats` block
+or not: of a capture that was cut before its recorders had made their files, the capture file, without
+a frame, keeps its name.
+
+When such a file cannot be renamed (a disk without room, a name that is taken), no file of the capture is
+listed, fetched or deleted by this agent, although it still has its name; the `error` in `last`, and that
+of a `fetch` or `delete`, says why. The recorders' files stay hidden, and by them the next start knows
+the capture and tries again.
 
 ### `status`
 
@@ -302,12 +380,14 @@ when none runs. Each has:
 
 An entry of `errors` is a text for people:
 
-- a port whose tcpdump exited during the capture: it names the port and quotes the tail of its
-  stderr. The other ports go on, and the capture runs until it is stopped even when no port is left;
+- a port whose recorder ended during the capture, in the words above. The other ports go on, and the
+  capture runs until it is stopped even when no port is left;
+- a recorder's file that cannot be read any more, while the recorder goes on: `port cap0: the
+  recorder's file cannot be read any more, later frames are lost: ...`;
 - the first failed write of a frame to the file (`writing <file>: ...; later frames are lost`). The
   capture then runs on without writing, and its `stop` fails (see `stop`).
 
-There are no drops while a capture runs: tcpdump reports them only when it exits.
+There are no drops while a capture runs: the recorder writes them at its end.
 
 `last` holds, for each End System, the last capture of it that ended since the agent started, in the
 order of the End System names; `[]` when none did. So the client of one End System still learns how
@@ -317,13 +397,24 @@ An entry has one of two forms:
 ```json
 {"file":"20261211T101500Z-es-1.scope.pcapng","end_system":"es-1","frames":{"cap0":5000,"cap1":4998},"drops":{"cap0":0,"cap1":null},"size":1300000}
 {"file":"20261211T101500Z-es-1.scope.pcapng","end_system":"es-1","error":"finishing 20261211T101500Z-es-1.scope.pcapng: ..."}
-{"file":"20261211T101500Z-es-1.scope.pcapng","end_system":"es-1","error":"20261211T101500Z-es-1.scope.pcapng is finished and kept, but port cap0: ...","kept":true}
+{"file":"20261211T101500Z-es-1.scope.pcapng","end_system":"es-1","error":"20261211T101500Z-es-1.scope.pcapng is finished and kept, but port cap0: ...","kept":{"frames":{"cap0":5000,"cap1":4998},"drops":{"cap0":0,"cap1":null},"size":1300000}}
 ```
 
 The first is a finished file, with the fields of `stopped`. The second is a capture whose `stop`
 failed, with the message of that `error`. There is then no capture file to fetch, except when
-`kept` is `true` (absent = `false`): the file was finished in full, and only a card could not be put
-back ("Speed of the ports"). The file can then be fetched and deleted as after a good stop.
+it has `kept`: the file was finished in full, and only a card could not be put back ("Speed of the
+ports"). `kept` has the fields of `stopped` but `file`, so a port that failed is named there too. The
+file can then be fetched and deleted as after a good stop. With `"recording":true` at the start each
+form also says what became of the recorders' files, the second one beside `error` ("The recorders' own
+files").
+
+`owed` lists the End Systems that are not free although no capture of them runs: a recorder of one that has
+ended may still run, so its cards are not put back yet ("The recorder and its guard"). Absent when
+there is none; `why` is a text for people:
+
+```json
+"owed":[{"end_system":"es-1","why":"its cards are not put back yet, as the recorder of port cap0 may still run"}]
+```
 
 `reservations` are the reservations held, the oldest first ("Reservations"):
 
@@ -348,31 +439,43 @@ back ("Speed of the ports"). The file can then be fetched and deleted as after a
   others run. So a late `stop` never ends a capture that someone started since. Refused as well when
   a reservation whose id the `stop` does not carry holds the End System, also one of the same
   client: `es-1 is reserved by WHO: WHY` ("Reservations").
-- SIGINT to each tcpdump, SIGKILL after 5 s; the frames still in the pipes are written; each
-  tcpdump's summary is parsed. Then the port clocks are read a second time and the cards put back
-  ("Speed of the ports").
-- `drops` per port = dropped by kernel + dropped by interface (absent line = 0); `null` when the
-  port's summary is missing (killed). The file's drops (`stats` tag 2) are omitted when any port's
-  drops are unknown.
+- Each recorder is asked to end, and killed after 15 s; every frame it has written is in the file. Then
+  the port clocks are read a second time, the files are finished, the recorders' files get their names or are removed
+  ("The recorders' own files"), and the cards are put back ("Speed of the ports").
+- `drops` per port = the frames that the recorder's socket and the card dropped, from the totals at the
+  end of its file; `null` when the port has failed. The file's drops (`stats` tag 2) are omitted when
+  any port's drops are unknown.
 - `size`: the finished file in bytes.
-- `pcap`: with `"pcap":true` at the start, tcpdump's own pcaps, `[{"name","size"}]`, one per port;
+- `pcap`: with `"pcap":true` at the start, the pcaps, `[{"name","size"}]`, one per port;
   absent without.
-- `failed`: the ports that did not end well, `{"<port>":"<reason>"}`, absent when none: a stream
-  that ended with an error or before the stop, and a tcpdump whose exit status is not 0, also when
-  that shows only during the stop (a tcpdump killed at the stop counts). The file and the `stop`
-  are not affected; `capture --pcap` ends with status 1 for it.
+- `failed`: the ports that did not end well, `{"<port>":"<reason>"}`, absent when none: a
+  recorder that ended before the stop, one whose exit status is not 0, also when that shows only
+  during the stop (one killed there counts), and one whose file could not be read or has no end (what
+  its recorder failed of then stands after a semicolon). The file and the `stop`
+  are not affected; `capture --pcap` and `capture --recording` end with status 1 for it.
+- `failed_at_stop`: those ports of `failed` whose recorder went on until it was asked to end and
+  failed only then, `["cap0"]`, in the order of the ports; absent when none. Such a port has its
+  frames up to the stop, only its drops are not known. A port of `failed` that is not in it lacks
+  frames from some moment on: its recorder ended by itself, or went on while its file could not be
+  read any more.
 - A capture whose file was not written in full fails its `stop` with an `error`: when any frame
   write failed during the capture (even if the disk works again by the stop), or when writing the
   `stats` block or syncing the file fails. The file is then renamed to `<file>.failed` (removed
   when the rename fails), which is not a capture file name: `files` does not list it and `fetch`
   and `delete` refuse it, so a client never fetches it as a good capture (and never deletes it).
   It stays in `captures/` for a look by hand; the `msg` says what happened to it. No `stats` block
-  is written after a frame write failed. The same holds for the stop at a signal ("Signals").
-- The `stats` block is written only after every port's stream has ended, i.e. its last frame is
-  in the queue to the file. A stream still open 8 s after the stop (a stalled disk holding the
-  port's reader, or a process other than tcpdump holding its pipe) fails the `stop` the same way:
-  its last frames could not be written, so the file is set aside as `<file>.failed`.
-- The `stats` block must be written and the file synced within 8 s once every stream has ended;
+  is written after a frame write failed. The `msg` also says where the recorders' own files are, and
+  what each port of `failed` would have said. The same holds for the stop at a signal ("Signals").
+- The `stats` block is written only after every recorder has ended and its file is read to the end. A
+  file that is not (a stalled disk holding the port's reader) fails the `stop` the same way: its last
+  frames could not be written, so the capture file is set aside as `<file>.failed`.
+- When a recorder may still run at the end (not even SIGKILL has ended it), the `stop` fails and nothing of
+  the capture is touched: its files keep their names and stay locked, its cards are not put back, and
+  the message names both. The agent looks before every command and at its own end, and makes up for it
+  once the recorder is gone: it sets the files aside, gives the recorders' files their names, asked for or
+  not, and puts the cards back. The first message names what the files will be called; the entry in
+  `last` then says what became of all of it. The same holds for a refused `start`, whose files are then removed.
+- The `stats` block must be written and the file synced within 8 s once every port has ended;
   a writer stuck longer (a stalled disk) is given up and the `stop` fails the same way (file set
   aside). The stop at a signal uses the same bounds.
 - The agent keeps the file's exclusive lock until it is set aside, so no other client can
@@ -381,11 +484,11 @@ back ("Speed of the ports"). The file can then be fetched and deleted as after a
   saying so. A refused `start` removes its file with the same bound.
 - The cards are put back after the file ("Speed of the ports"). A card that cannot be put back fails
   the `stop` with `<file> is finished and kept, but port cap0: ...`: the file is whole, stays under
-  its name and can be fetched and deleted as usual; its entry in `last` of `status` has
-  `"kept":true`.
+  its name and can be fetched and deleted as usual; its entry in `last` of `status` says
+  in `kept` what `stopped` would have said.
 - Frames go from the port readers to the file through a queue of 1024 frames. When the disk is
-  slower than the ports, the full queue stops the readers, tcpdump's pipe fills, and tcpdump
-  drops in the kernel (counted in its drops); the agent's memory does not grow.
+  slower than the ports, the full queue stops the readers, which then fall behind in the recorders'
+  files; no frame is lost by it, and the agent's memory does not grow.
 
 ### `files`
 
@@ -394,9 +497,10 @@ back ("Speed of the ports"). The file can then be fetched and deleted as after a
 {"ev":"files","files":[{"name":"20261211T101500Z-es-1.scope.pcapng","size":1300000}]}
 ```
 
-The capture files in `captures/` and the pcaps beside them ("tcpdump's own pcap"), sorted by name,
-without those of a capture that is being written. A file that the agent cannot open now is left out too:
-only the refusal of a `fetch` or a `delete` says whether a file is gone.
+The capture files in `captures/` and the files beside them ("File names"), sorted by name, without those
+of a capture that is being written or of one that was cut and could not be set aside ("The recorders' own
+files"). A file that the agent cannot open now is left out too: only the refusal of a `fetch` or a
+`delete` says whether a file is gone.
 
 ### `fetch`
 
@@ -430,7 +534,8 @@ only the refusal of a `fetch` or a `delete` says whether a file is gone.
 {"ev":"deleted","file":"20261211T101500Z-es-1.scope.pcapng"}
 ```
 
-Refused for a file of a running capture, for a file being sent by a `fetch` (on any
+Refused for a file of a running capture, for one of a cut capture that could not be set aside, as by
+`fetch`, for a file being sent by a `fetch` (on any
 connection), for a name that is not a regular file in `captures/`, and when the name
 no longer names the file it opened once that is locked (the same check as `fetch`): a new file
 under a reused name is never deleted. Two refusals have a fixed text, so that a client can tell them
@@ -483,7 +588,8 @@ between its own captures. The refusals name the holder.
   comes.
 - **All or nothing.** Refused when one of the End Systems is reserved (`es-1 is reserved by WHO:
   WHY`, also when it is being captured in that reservation) or being captured (`End System es-1 is
-  being captured (FILE); stop it first`), is unknown (`End System es-9 unknown (not in the agent's
+  being captured (FILE); stop it first`) or is in `owed` of `status` (`es-1: its cards are not put back
+  yet, as the recorder of port cap0 may still run; try again when it has ended`), is unknown (`End System es-9 unknown (not in the agent's
   configuration)`) or is named twice (`End System es-1 given twice`), and when `end_systems` is
   empty (`no End System given`). `who` and `why` have 1 to 200 characters and no control character.
   The agent never waits: a reservation it cannot give is refused at once.
@@ -519,23 +625,27 @@ capture they cannot stop. `fetch` and `delete` do not look at reservations.
 
 `file` of `stop`, `fetch` and `delete` is a bare file name: only `[A-Za-z0-9_.-]`, not starting
 with `.`, ending in `.scope.pcapng` with a non-empty part before it, at most 255 bytes. `fetch` and
-`delete` (and `files`) also take the name of a pcap, which ends in `-A.pcap` or `-B.pcap` instead,
-by the same rule. Anything else (`/`, `..`, empty, another suffix) is refused; a `stop` refuses it as
+`delete` (and `files`) also take, by the same rule, the name of a file beside a capture: a pcap, which
+ends in `-A.pcap` or `-B.pcap` instead, or a recorder's own file, `-A.pcapng` or `-B.pcapng`, with
+`.failed` after it when it did not become whole. Anything else (`/`, `..`, empty, another suffix) is refused; a `stop` refuses it as
 a name that is not a running capture. `started`, `status` and `stop` name `.scope.pcapng` files only.
 
 ## The agent on the host
 
 `softes664-scope agent --config PATH` serves with the configuration file `PATH`, by default
 `/etc/softes664-scope/agent.toml`, read once at the start: a changed file counts from the next start.
-With `--check` it only checks the file. A file that is refused ends the agent with exit code 2 and
-the reason on stderr. Once it serves it says so on stderr (`agent: serving on <socket>`).
+With `--check` it only checks the file; `--recorder PATH` and `--recorder-config PATH`, which only
+`--check` takes, name another recorder and another configuration file of it for this check than the
+ones in the file, such as copies that are not installed yet. A file that is refused ends the agent with exit code 2 and
+the reason on stderr, before it touches anything: no socket, no folder, no card. Once it serves it says so on stderr (`agent: serving on <socket>`).
 
 | Key of `agent.toml` | Default | Meaning |
 |---|---|---|
 | `socket` | `/run/softes664-scope/agent.sock` | the socket to listen on. The agent accepts paths that no address can name: use no `:`, and no `%`, `$` or `\` when clients come through ssh ("Addresses") |
 | `data_dir` | `/var/lib/softes664-scope` | holds `captures/` and the table root `tables/` |
 | `table_roots` | none | globs of more table roots (`tables`) |
-| `tcpdump` | `/usr/bin/tcpdump` | the tcpdump to run |
+| `recorder` | `/usr/local/bin/softes664-capture-agent` | the capture recorder |
+| `recorder_config` | `/etc/softes664-scope/capture-recorder.conf` | the recorder's configuration file, a line for each model of card it can record with |
 | `sysfs` | `/sys` | the root of `class/net/<port>`; another root is for tests and stands for cards made of files, never real ones |
 | `[[port]]` | at least one | a capture port and what it is cabled to: `name`, `end_system`, `network` (`"A"` or `"B"`) |
 
@@ -551,12 +661,21 @@ Every path is absolute; `~` is not expanded. An unknown key is refused, and so a
 
 ### Start
 
-The agent takes its place in this order. A step that fails refuses the start: the reason goes to
+First, before it touches anything, the agent looks whether the recorder can record on every port
+whose card is there: the cards, the recorder and its configuration file as with `--check`, and its own
+access: the rights CAP_NET_RAW and CAP_NET_ADMIN, the clock of the card opened for reading, and the
+packet steering of the first receive queue (`rps_cpus`, `rps_flow_cnt`), which is 0 or can be changed.
+While something is wrong it looks again every 500 ms for 20 s, then ends with exit code 2. stderr has
+every fault at the first look and at the last. A signal ends the wait as it ends the agent.
+
+Then the agent takes its place in this order. A step that fails refuses the start: the reason goes to
 stderr and the exit code is 1. The data folder and the socket's folder must exist; the agent does not
 make them.
 
 1. It locks `<data_dir>/agent.lock` (exclusive `flock`). When the lock is held, another agent serves
-   this data folder.
+   this data folder. Then it waits up to 20 s for the recorders of a former agent to end: until every
+   `<data_dir>/recorder-<port>.lock` is free, also that of a port no longer configured. What those
+   recorders left in `captures/` gets its name then ("The recorders' own files").
 2. It locks `<socket>.lock`, beside the socket, the same way. So two agents with different data
    folders never both take one socket path.
 3. It looks at the socket path:
@@ -585,37 +704,44 @@ group.
 
 On SIGTERM, SIGINT or SIGHUP (a closed terminal) the agent:
 
-1. finishes a `start` or `stop` it is carrying out;
+1. gives up a `start` in progress as a refused one, or finishes a `stop` it is carrying out;
 2. stops the running captures one after another as `stop` does, so the files are finished and kept
    and the cards are put back; what happened meanwhile in a capture not yet stopped (a port that
-   ended) is taken in before its stop, so it is not waited for. One stop takes up to about 24 s when
-   the disk stalls ("Limits");
+   ended) is taken in before its stop, so it is not waited for. A Ctrl-C in the terminal of an agent
+   started by hand reaches the recorders as well: from the signal on, one that ended with status 0
+   was asked to, whoever asked it. One stop takes up to about 43 s when the disk stalls ("Limits");
 3. removes its socket, unless the path by now holds another one;
 4. exits with code 0.
 
 A SIGHUP that was ignored when the agent started (`nohup`) stays ignored, by the guards and their
-tcpdumps too: a running capture goes on.
+recorders too: a running capture goes on.
 
 Commands that still wait are not carried out. Answers already given are written for up to 1 s more;
 then every connection is closed, also one whose `fetch` is not through. An agent that is killed
-(SIGKILL) or crashes does none of this: its tcpdumps are ended by their guards (below), the file of
-its captures have no `stats` block, the cards stay at the speed of the capture and switched on, and
-the socket is left behind for the next start to remove.
+(SIGKILL) or crashes does none of this: its recorders are ended by their guards (below), the files of
+its captures have no `stats` block, and the recorders' files stay hidden until the next start names them
+and sets the files of the captures aside ("The recorders' own files"), the cards stay at the speed of
+the capture and switched on, and the socket is left behind for the next start to remove.
 
-### tcpdump and its guard
+### The recorder and its guard
 
-- Each tcpdump runs under `softes664-scope agent-guard -- <tcpdump argv>` (hidden subcommand): the
-  guard forwards tcpdump's stdout unchanged and, when signalled by the agent (SIGTERM, SIGINT or
-  SIGHUP) or when the agent dies (Linux: parent death signal; every Unix: its parent pid changes),
-  sends SIGINT to tcpdump, SIGKILL after 5 s, and exits with tcpdump's status. Linux clears the
-  parent death signal of a program with file capabilities, so tcpdump itself cannot carry it.
-  Right after the spawn the guard writes `agent-guard: tcpdump pid <pid>` to stderr: when the
-  agent has to SIGKILL a guard that does not end (its stream still open 8 s after the stop, or
-  the guard not exiting 2 s after its stream ended), it SIGKILLs tcpdump by that pid first.
-- tcpdump's stderr goes to the agent: it is checked for the time stamp warning at start, parsed
-  for the summary (`N packets captured`, `received by filter`, `dropped by kernel`, optional
-  `dropped by interface`) at stop, and its tail is quoted in errors.
-- The agent's own stderr is its log, tcpdump's lines included; it is not part of the protocol. A
+- Each recorder runs under `softes664-scope agent-guard -- <recorder's command line>` (hidden
+  subcommand). When signalled by the agent (SIGTERM, SIGINT or SIGHUP) or when the agent dies (Linux:
+  parent death signal; every Unix: its parent pid changes), the guard sends SIGINT to the recorder,
+  SIGKILL after 15 s, and exits with the recorder's status. Linux clears the parent death signal of a
+  program with file capabilities, so the recorder itself cannot carry it. The recorder is started with
+  SIGHUP ignored. Right after the spawn the guard writes `agent-guard: recorder pid <pid>` to stderr:
+  when the agent has to SIGKILL a guard that does not end, it SIGKILLs the recorder by that pid first.
+  A guard that was killed alone leaves its recorder running: the capture goes on, and at its end the
+  agent sends that recorder SIGINT and after 15 s SIGKILL itself, by that pid and only while the lock of
+  the port is held. Nobody saw its exit status then, so the port has failed and its drops are unknown.
+- The lock of a port, `<data_dir>/recorder-<port>.lock` (`flock`), says whether a recorder may still run
+  on it. The agent takes it before it touches a card and hands it to the guard, from which the recorder
+  inherits it; so it is free only when both are gone, however they ended. A port has ended when its lock
+  is free and its file is read to the end. During a capture the agent looks at the open lock file, so a
+  lock file taken from the folder ends nothing. The files stay, the locks do not.
+- The recorder's stderr goes to the agent, which quotes it in errors.
+- The agent's own stderr is its log, the recorder's lines included; it is not part of the protocol. A
   failed write there is ignored, so it never ends a capture.
 
 ### Speed of the ports
@@ -634,12 +760,12 @@ administratively down) is switched on for the capture. The way to the cards is t
 - **Before the capture.** The agent reads the present setting of each card and whether it is on. One
   that is set to the speed already (fixed, full duplex, no auto-negotiation) is not set, one that is
   on not switched. Every other one is set so, then switched on. If that fails for one, the start is
-  refused and all are put back. The first tcpdump runs after the last card.
+  refused and all are put back. The first recorder runs after the last card.
 - **The switch** changes the flag `IFF_UP` alone: the other flags are read again just before each
   change and written back as they are.
 - **During the capture** no card is touched, and the speed is not read, compared or watched. Another
   speed on the other side means no link. A change of the card from outside (another speed and back,
-  for a cut of the link) does not end the capture: tcpdump goes on while the interface stays on.
+  for a cut of the link) is for the recorder to judge.
 - **After the capture,** once the port clocks are read the second time, every card of the capture
   gets the setting found at the start: one that the start changed its former setting,
   auto-negotiation with the modes it advertised; one that the start left as it was is read again and
@@ -661,7 +787,7 @@ adjusts a clock.
 
 - The clock of a port is `/dev/ptpN`, `ptpN` being the single entry of that form in
   `<sysfs>/class/net/<port>/device/ptp/`. The agent opens it read-only, so its user needs the right
-  to read the device ([agent-service.md](agent-service.md#6-the-clocks-of-the-ports), "The clocks of the ports"). Linux only.
+  to read the device ([agent-service.md](agent-service.md#4-the-clocks-of-the-ports), "The clocks of the ports"). Linux only.
 - One reading of a port: the request `PTP_SYS_OFFSET_EXTENDED` gives 25 samples of the system time,
   the port's clock and the system time again. The sample with the shortest time between its two
   system times counts: the port's clock minus the middle of the two is its offset to the system
@@ -684,7 +810,7 @@ adjusts a clock.
   become `stats` tags 4 and 5, and the largest error of all of them tag 6 (`file-format.md`).
 - The first reading waits for the frames because a port may set its clock anew when its link comes
   up, which a `start` often causes ("Speed of the ports"). A reading before that would compare a
-  clock that is gone. A frame, one that passes the filter of the `start`, shows that the link is up.
+  clock that is gone. A frame shows that the link is up.
 - A thread of its own makes the first reading: neither the frames nor the answers wait for it. A
   capture that ends meanwhile waits for it 2 s at most.
 - What the two readings do not cover: a link that is lost and comes back during the capture, after
@@ -758,8 +884,8 @@ adjusts a clock.
 ### A capture
 
 `hello` → `list`, `tables` → `table` (for a table of the capture machine) → `reserve` → `start` →
-`status` once a second → `stop` → `release` → `fetch` → `delete` (and with `--pcap` a `fetch` and a
-`delete` for each pcap).
+`status` once a second → `stop` → `release` → `fetch` → `delete` (and with `--pcap` and `--recording` a
+`fetch` and a `delete` for each file beside the capture).
 
 - One capture is one End System. `capture` takes it and its channels by name (`--end-system`,
   `--channel`) and finds their ports in `list`, network A first. Without `--end-system` the agent must
@@ -827,11 +953,11 @@ adjusts a clock.
   before the count does.
 - An agent without `resumable` refuses the dialog's `reserve`; the dialog then says that the capture
   machine runs another version.
-- A capture that failed (the `error` form of `last`) is not fetched, except one with `"kept":true`,
+- A capture that failed (the `error` form of `last`) is not fetched, except one with `kept`,
   whose file was kept whole while a card could not be put back: `capture` prints why, fetches the
-  file (and with `--pcap` its pcaps) as usual and ends with status 1. The dialog fetches and opens the
-  file too, takes its size from `files`, and says `The capture was saved to this computer.` and what
-  became of the cards. For that it reads the message after `but`, one or more of these joined by `; `:
+  file (and with `--pcap` and `--recording` what stands beside it) as usual and ends with status 1. The dialog fetches and opens the
+  file too, and says which channel failed, what became of the cards, and last `The capture was saved to
+  this computer.` For the cards it reads the message after `but`, one or more of these joined by `; `:
 
   | In the message | In the dialog |
   |---|---|
@@ -851,6 +977,14 @@ adjusts a clock.
   Once every file is fetched it ends with status 1 when a port failed (`failed`), a port's drops are
   unknown, or how the capture ended is unknown; without `--pcap` these do not change its status. A
   file that was missing gives status 1 with and without `--pcap`.
+- `capture --recording` sends `"recording":true` and fetches the recorders' own files in the same way, by
+  the same rules, to `<stem>-A.pcapng` and `<stem>-B.pcapng`, or with `.failed` after it, as the agent
+  names them; each of these names has to be free. Its status is 1 also when a port has no such file
+  (`recording_missing`). They are fetched whatever became of the capture file: when that failed,
+  `capture` fetches them alone and ends with status 1. When the agent no longer knows how the capture
+  ended, it takes those of its stem from `files`. Before the fetch it prints on standard output, a line
+  each: `agent.toml sha256 H`, `cards set T`, `port cap0: recorder started T`, `port cap0: recorder ended
+  T`, `cards put back T`; a step that was not done has no line.
 - Two clients may fetch the same file, and both get it. Each deletes the agent's copy after its
   verified fetch. A `delete` refused because the file is already gone counts as done, and so does one
   refused because the file is in use: the client that still fetches it deletes it.
@@ -872,7 +1006,11 @@ adjusts a clock.
   the terminal's Ctrl-C still gets its file. A SIGHUP ignored
   at the start (`nohup`) stays ignored. SIGKILL leaves the tunnel behind, and
   the agent ends the capture as after a lost connection.
-- `hello` is waited for 20 s, every other answer 300 s ("Limits"); a fetch may take any time but not
+- The dialog says of a port in `failed` that its channel stopped recording early, of one in
+  `failed_at_stop` that its lost frames are not known, each with the reason.
+- A `start` refused with a `port` greys the dialog's "Start capture" as long as that port is chosen, until
+  the next Connect. A refusal without `port` can be tried again at once.
+- `hello` is waited for 20 s, every other answer 360 s ("Limits"); a fetch may take any time but not
   30 s without progress. An `error` in place of `hello` (`too many connections`) is shown as it is.
 - A fetch writes `<dest>.part`, checks the sha256 and renames it to `<dest>`. The `.part` is created
   new: a fetch refuses to start when it exists (another fetch to the same name writes it, or one was
@@ -889,13 +1027,13 @@ adjusts a clock.
 - The dialog closes the connection at once at Disconnect, whatever it waits for. When the viewer
   quits, a `start`, a `stop` or a `delete` under way has 2 s for its answer, then the connection is
   closed too. Either way its ssh and the private folder are gone before the viewer has ended.
-- A file name in `started`, `status`, `stopped` or `files` that is not a bare capture file name
-  ("File names"; in `files` and in `pcap` of `stopped` and `last`, a pcap name) is a protocol error:
-  it becomes a local path.
+- A file name in `started`, `status` or `stopped` that is not a bare capture file name, one in `pcap`
+  or `recording` of `stopped` and `last` that is not of that kind, and one in `files` that is none of a capture or of a
+  file beside it ("File names") is a protocol error: it becomes a local path.
 - Local names: `-o`, or `~/Documents/softes664-scope/captures/<name>`; when that file (or its
   `.part`) already exists, e.g. an earlier copy whose `delete` failed, the dialog and `capture`
-  without `-o` use `<stem>-2.scope.pcapng`, `-3`, ...; with `--pcap` the first at which neither the
-  file nor any of its pcaps (or `.part`) exists. An existing `-o` is refused.
+  without `-o` use `<stem>-2.scope.pcapng`, `-3`, ...; with `--pcap` or `--recording` the first at which neither the
+  file nor any of those beside it (or `.part`) exists. An existing `-o` is refused.
 
 ### `reserve` and `status`
 
@@ -911,6 +1049,7 @@ adjusts a clock.
   otherwise it fails before COMMAND.
 - `reserve` does not ask for a resumable reservation: it cannot come back, so the End Systems are free
   as soon as it is gone.
-- `status` asks `status` once and prints a line per capture and per reservation, or `free`. The line of
+- `status` asks `status` once and prints a line per capture, per reservation and per entry of `owed`, or
+  `free`; its exit status is 3 when there is any line. The line of
   a lost reservation says so at its end: `(5f3a91c2-2, 12 s, connection lost)`. It is held all the
   same, so the exit status is 3.

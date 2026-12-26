@@ -11,8 +11,8 @@
 //! version and title of every scenario, tab-separated, and `synthetic only: REASON` after them
 //! for a scenario the bench cannot play (its `bench` key);
 //! `cargo run -p scope-file --example gen_scenario -- --bench-args SCENARIOS.toml ID` prints the
-//! line a bench run needs, `version=V periods=P swap_ports=0|1`, and refuses a scenario the
-//! bench cannot play. A wrong argument list exits with 2, an error of the file or the
+//! line a bench run needs, `version=V periods=P swap_ports=0|1 bad_fcs=-|A|B|AB`, the last the
+//! networks it sends a frame with a wrong FCS on, and refuses a scenario the bench cannot play. A wrong argument list exits with 2, an error of the file or the
 //! scenario, and that refusal, with 1.
 
 use std::ffi::OsString;
@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
+use scope_core::frame::Net;
 use scope_file::scenario;
 
 const USAGE: &str = "usage: gen_scenario SCENARIOS.toml ID OUT_DIR | gen_scenario --list \
@@ -98,7 +99,8 @@ fn entry(file: &Path, id: &str) -> Result<scenario::Entry, Failure> {
         .ok_or_else(|| Failure::Error(format!("{}: no scenario {id}", file.display())))
 }
 
-/// The bench run's line of scenario `id` of `file`: version, periods and port swap; an error
+/// The bench run's line of scenario `id` of `file`: version, periods, port swap and the networks
+/// with a frame planned with a wrong FCS (`-` for none), which their capture port drops; an error
 /// for a scenario the bench cannot play.
 fn bench_args(file: &Path, id: &str) -> Result<String, Failure> {
     let e = entry(file, id)?;
@@ -108,8 +110,19 @@ fn bench_args(file: &Path, id: &str) -> Result<String, Failure> {
             e.version
         )));
     }
+    let f = e
+        .scenario
+        .frames()
+        .map_err(|err| Failure::Error(format!("{id}: {err}")))?;
+    let damaged = |net| f.planned.iter().any(|p| p.net == net && p.bad_fcs);
+    let bad_fcs = match (damaged(Net::A), damaged(Net::B)) {
+        (false, false) => "-",
+        (true, false) => "A",
+        (false, true) => "B",
+        (true, true) => "AB",
+    };
     Ok(format!(
-        "version={} periods={} swap_ports={}\n",
+        "version={} periods={} swap_ports={} bad_fcs={bad_fcs}\n",
         e.version,
         e.scenario.periods,
         u8::from(e.swap_ports)
@@ -192,15 +205,41 @@ mod tests {
     #[test]
     fn bench_args_prints_version_periods_and_swap() {
         for (id, line) in [
-            ("FS-02", "version=1 periods=4 swap_ports=0\n"),
-            ("FS-14", "version=1 periods=4 swap_ports=1\n"),
-            ("FS-20", "version=2 periods=17 swap_ports=0\n"),
-            ("FS-26", "version=2 periods=4 swap_ports=0\n"),
+            ("FS-02", "version=1 periods=4 swap_ports=0 bad_fcs=-\n"),
+            ("FS-14", "version=1 periods=4 swap_ports=1 bad_fcs=-\n"),
+            ("FS-20", "version=2 periods=17 swap_ports=0 bad_fcs=-\n"),
+            ("FS-26", "version=2 periods=4 swap_ports=0 bad_fcs=A\n"),
         ] {
             assert_eq!(
                 run(&args(&["--bench-args", &catalogue(), id])).unwrap(),
                 line,
                 "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_args_names_the_networks_with_a_wrong_fcs_from_the_planned_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.toml");
+        let bad = |net| format!(r#"{{ kind = "fcs_bad", net = "{net}", vl = 17, nth = 20 }}"#);
+        let drop = r#"{ kind = "drop", net = "A", vl = 17, nth = 20 }"#.to_owned();
+        for (faults, want) in [
+            (vec![bad("B")], "B"),
+            (vec![bad("B"), bad("A")], "AB"),
+            // The damaged frame is not sent.
+            (vec![bad("A"), drop], "-"),
+        ] {
+            let text = format!(
+                "[[scenario]]\nid = \"X-1\"\nversion = 1\ntitle = \"t\"\nclause = \"c\"\n\
+                 es_counter = \"e\"\ntable = \"synth:tx_100_ab\"\nperiods = 4\nfaults = [{}]\nscope = {{}}\n",
+                faults.join(", ")
+            );
+            std::fs::write(&file, text).unwrap();
+            let line = run(&args(&["--bench-args", &file.display().to_string(), "X-1"])).unwrap();
+            assert_eq!(
+                line,
+                format!("version=1 periods=4 swap_ports=0 bad_fcs={want}\n")
             );
         }
     }

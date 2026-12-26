@@ -19,7 +19,7 @@ use scope_decode::frame::{
     UDP_LENGTH, UDP_SRC, ipv4_checksum,
 };
 use scope_decode::table::{
-    H_CRC, H_VL_COUNT, H_VL_OFF, NETWORK_A, NETWORK_B, V_NETWORKS, VL_LEN, table_crc,
+    H_CRC, H_SPEED, H_VL_COUNT, H_VL_OFF, NETWORK_A, NETWORK_B, V_NETWORKS, VL_LEN, table_crc,
 };
 
 use crate::blocks::{ClockOffsets, Stats};
@@ -77,6 +77,21 @@ pub fn table_bytes() -> Vec<u8> {
 pub(crate) fn set_vl_networks(b: &mut [u8], i: usize, networks: u8) {
     let vl_off = be32(b, H_VL_OFF).expect("a table header") as usize;
     b[vl_off + VL_LEN * i + V_NETWORKS] = networks;
+    renew_crc(b);
+}
+
+/// Sets the link speed in the table bytes `b`, which `table::parse` reads, and writes the table's
+/// CRC-32 again.
+///
+/// # Panics
+/// When `b` is shorter than its header.
+pub(crate) fn set_speed(b: &mut [u8], mbps: u32) {
+    b[H_SPEED..H_SPEED + 4].copy_from_slice(&mbps.to_be_bytes());
+    renew_crc(b);
+}
+
+/// Writes the CRC-32 of the table bytes `b` into their header ([`table_crc`]).
+fn renew_crc(b: &mut [u8]) {
     let crc = table_crc(b);
     b[H_CRC..H_CRC + 4].copy_from_slice(&crc.to_be_bytes());
 }

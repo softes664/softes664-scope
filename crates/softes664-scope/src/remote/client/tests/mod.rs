@@ -17,11 +17,11 @@ use tempfile::TempDir;
 
 use super::io::rename_new;
 use super::*;
-use crate::agent::tcpdump::test_bins;
+use crate::agent::test_bins;
 use crate::remote::fake_ssh::FakeSsh;
 use crate::remote::proto::{self, Event, PROTO, Start};
 use crate::remote::tunnel::Ssh;
-use crate::test_data::fixed;
+use crate::test_data::{fixed, recordable_card};
 
 mod fetch;
 mod follow;
@@ -56,6 +56,7 @@ impl Env {
         fs::create_dir_all(p.join("sys/class/net/cap0")).unwrap();
         fs::write(p.join("sys/class/net/cap0/operstate"), "up\n").unwrap();
         fs::write(p.join("sys/class/net/cap0/card"), fixed(100)).unwrap();
+        recordable_card(&p.join("sys/class/net/cap0"));
         Self { dir }
     }
 

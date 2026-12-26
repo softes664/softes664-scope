@@ -60,7 +60,7 @@ fn a_second_start_of_an_end_system_is_refused_by_its_name() {
             format!("End System es-1 is being captured ({file}); stop it first")
         );
     }
-    assert_eq!(env.files(), [file.as_str()]);
+    assert_eq!(env.shown_files(), [file.as_str()]);
     a.stop(&file);
 }
 
@@ -96,22 +96,25 @@ fn assert_ended_and_stopped(env: &Env, c: &mut Client, file: &str) {
     let [msg] = run.errors.as_slice() else {
         panic!("not one error: {run:?}");
     };
-    assert!(msg.contains("port cap0: tcpdump ended"), "{msg}");
+    assert!(msg.contains("port cap0: the recorder stopped"), "{msg}");
     let t0 = Instant::now();
     let st = c.stop(file);
-    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < KILL, "{:?}", t0.elapsed());
     assert_eq!(st.totals.frames["cap0"], 5);
     assert_eq!(stats_frames(env, file), [5]);
 }
 
 #[test]
 fn a_port_that_ends_while_another_capture_starts_is_not_lost() {
-    let (env, go) = ending_beside("pa=idle,header_delay:1500;pb=idle");
+    let (env, go) = ending_beside("pa=idle,setup_ms:1500;pb=idle");
     let server = env.serve();
     let (mut a, mut b) = (server.connect(), server.connect());
     let one = started_file(a.cmd(&start_line(&["cap0"])));
     b.send(&start_line(&["pa", "pb"]));
-    thread::sleep(Duration::from_millis(300));
+    // The start has begun: its file is there beside the other one.
+    until("the file of the start", || {
+        (env.shown_files().len() == 2).then_some(())
+    });
     fs::write(&go, "").unwrap();
     let two = started_file(b.ev());
     assert_ended_and_stopped(&env, &mut a, &one);
@@ -121,13 +124,13 @@ fn a_port_that_ends_while_another_capture_starts_is_not_lost() {
 #[test]
 fn a_port_that_ends_while_another_capture_stops_is_not_lost() {
     let (env, go) = ending_beside("pa=idle,ignore_int;pb=idle");
-    let server = env.serve();
+    let mut server = env.serve();
     let (mut a, mut b) = (server.connect(), server.connect());
     let one = started_file(a.cmd(&start_line(&["cap0"])));
     let two = started_file(b.cmd(&start_line(&["pa", "pb"])));
-    // The guard of `pa` waits 5 s before it kills its tcpdump.
+    // The guard of `pa` waits 5 s before it kills its recorder.
     b.send(&stop_line(&two));
-    thread::sleep(Duration::from_millis(300));
+    server.is_stopping(&two);
     fs::write(&go, "").unwrap();
     assert!(matches!(b.ev(), Event::Stopped(_)));
     assert_ended_and_stopped(&env, &mut a, &one);
@@ -197,17 +200,17 @@ fn a_signal_finishes_both_captures_and_puts_their_cards_back() {
 /// `hello` does not wait behind a start: the connection's reader answers it.
 #[test]
 fn a_new_client_gets_its_hello_while_a_slow_start_runs() {
-    let env = Env::new("pa=idle,header_delay:2000;pb=idle");
-    let server = env.serve();
+    let env = Env::new("pa=idle,setup_ms:4000;pb=idle");
+    let mut server = env.serve();
     let mut a = server.connect();
     a.send(&start_line(&["pa", "pb"]));
     // The start has begun: its file is there.
     until("the file of the start", || env.files().pop());
     let mut b = server.connect();
-    let t0 = Instant::now();
     let hello = b.cmd(r#"{"cmd":"hello"}"#);
-    assert!(matches!(hello, Event::Hello { proto: 3, .. }), "{hello:?}");
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(matches!(hello, Event::Hello { proto: 4, .. }), "{hello:?}");
+    let records = |l: &String| l.contains("port pa: records");
+    assert!(!server.log_now().iter().any(records), "the start is over");
     let file = started_file(a.ev());
     a.stop(&file);
 }
@@ -221,15 +224,40 @@ fn a_port_that_ends_while_a_signal_stops_another_capture_is_not_lost() {
     let mut c = server.connect();
     let one = started_file(c.cmd(&start_line(&["cap0"])));
     let two = started_file(c.cmd(&start_line(&["pa", "pb"])));
-    // `es-2` is stopped first; the guard of `pa` waits 5 s before it kills its tcpdump.
+    // `es-2` is stopped first; the guard of `pa` waits 5 s before it kills its recorder.
     let t0 = Instant::now();
     server.signal(libc::SIGTERM);
-    thread::sleep(Duration::from_millis(300));
+    server.is_stopping(&two);
     fs::write(&go, "").unwrap();
     assert_eq!(server.wait_exit(WAIT).code(), Some(0));
-    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < 2 * KILL, "{:?}", t0.elapsed());
     let mut want = vec![one.clone(), two];
     want.sort();
     assert_eq!(env.files(), want);
     assert_eq!(stats_frames(&env, &one), [5]);
+}
+
+/// A Ctrl-C in the terminal of an agent started by hand reaches the agent, the guards and the
+/// recorders at once. The recorders of `es-1` have ended before the agent comes to its stop, and
+/// were asked to all the same: both files are whole, with the drops of every port.
+#[test]
+fn a_ctrl_c_to_the_whole_group_ends_every_capture_well() {
+    let env =
+        Env::new("cap0=nopace,drops:1;pa=nopace,drops:2,stop_ms:1000;pb=nopace,net:B,drops:3");
+    let (mut server, mut c) = env.client();
+    let one = started_file(c.cmd(&start_line(&["cap0"])));
+    let two = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    reaches(&mut c, "es-1", "cap0", 2240);
+    reaches(&mut c, "es-2", "pa", 2240);
+    reaches(&mut c, "es-2", "pb", 2240);
+    server.group.signal(libc::SIGINT);
+    assert_eq!(server.wait_exit(WAIT).code(), Some(0));
+    let log = server.last_log();
+    let faults: Vec<&String> = log.iter().filter(|l| l.contains("the recorder ")).collect();
+    assert_eq!(faults, [""; 0], "{log:#?}");
+    let drops = |file: &str| env.capture(file).stats.expect("a stats block").drops;
+    assert_eq!((drops(&one), drops(&two)), (vec![1], vec![2, 3]));
+    let mut files = vec![one, two];
+    files.sort();
+    assert_eq!(env.files(), files);
 }

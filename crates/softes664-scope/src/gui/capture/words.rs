@@ -14,7 +14,7 @@ use super::fmt_elapsed;
 use super::machine::Line;
 use super::own::{Known, Taken};
 use crate::remote::client::{BadTable, Error, Unreached};
-use crate::remote::proto::{self, CardFault, CardLeft};
+use crate::remote::proto::{self, CardFault, CardLeft, Network, RefusedPort};
 
 /// Said after a Connect of the own capture whose minute was over.
 pub const ENDED_AWAY: &str = "The capture ended while this program was not connected.";
@@ -31,7 +31,7 @@ const OTHER_VERSION: &str = "The capture machine runs another version of softes6
 /// Said when Cancel ended the copying of the file.
 pub const COPY_CANCELLED: &str = "Cancelled. The file stays on the capture machine.";
 
-/// Said before [`card_left`] when the file is here all the same.
+/// Said after [`stopped_early`] and [`card_left`] when the file is here all the same.
 pub const SAVED: &str = "The capture was saved to this computer.";
 
 /// The session's thread ended without a word.
@@ -201,6 +201,67 @@ pub fn not_reserved(msg: &str, in_use: bool) -> Vec<Line> {
     }
 }
 
+/// The start was refused because of the port `refused`, that of `channel`; `why` is the agent's
+/// reason, and what it says of cards comes in their own lines. What to do comes after it:
+/// [`after_refusal`].
+pub fn port_refused(channel: Network, refused: &RefusedPort, why: &str) -> Vec<Line> {
+    let what = if refused.gone {
+        format!("the network card of Channel {channel} is missing")
+    } else {
+        format!("the recorder refused Channel {channel}")
+    };
+    let (why, cards) = proto::split_cards_left(why);
+    let own = why.strip_prefix(&format!("port {}: ", refused.port));
+    let text = format!("The capture was not started: {what}.");
+    let mut lines = because(&text, &cause(own.unwrap_or(why)));
+    lines.extend(cards_told(&cards));
+    lines
+}
+
+/// The start failed because of `why`, the agent's own sentence, but for what it says of cards.
+pub fn start_failed(why: &str) -> Vec<Line> {
+    let (why, cards) = proto::split_cards_left(why);
+    let mut lines = vec![Line::error(sentence(why))];
+    lines.extend(cards_told(&cards));
+    lines
+}
+
+/// What to do after [`port_refused`]: record without `channel`, the refused one, or, when that leaves
+/// nothing to record, mend it.
+pub fn after_refusal(channel: Option<Network>) -> Line {
+    Line::good(channel.map_or_else(
+        || "Fix it on the capture machine, then connect again.".to_owned(),
+        |channel| format!("Untick Channel {channel}, or fix it and connect again."),
+    ))
+}
+
+/// The recording of `port` ended before the capture did, because of `why`. `channel`: its network,
+/// when the agent still has the port.
+pub fn stopped_early(channel: Option<Network>, port: &str, why: &str) -> Vec<Line> {
+    let name = channel_name(channel, port);
+    let text = format!("{name} stopped recording early: later frames are missing.");
+    because(&text, &cause(why))
+}
+
+/// `port` recorded until the stop, but not how many frames were lost, because of `why`. `channel`
+/// as for [`stopped_early`].
+pub fn losses_unknown(channel: Option<Network>, port: &str, why: &str) -> Vec<Line> {
+    let name = channel_name(channel, port);
+    because(&format!("{name}: lost frames are not known."), &cause(why))
+}
+
+/// How the dialog calls `port`: by its `channel`, or by its name when the agent has it no more.
+fn channel_name(channel: Option<Network>, port: &str) -> String {
+    channel.map_or_else(|| format!("Port {port}"), |n| format!("Channel {n}"))
+}
+
+/// The recorder's own words in `why`, or all of it when it has none, as a sentence.
+fn cause(why: &str) -> String {
+    let own = [proto::REFUSED, proto::STOPPED];
+    let own = own.iter().find_map(|before| why.strip_prefix(before));
+    sentence(plain(own.unwrap_or(why)))
+}
+
 /// The agent refused the Stop because of `msg`; the capture runs on.
 pub fn not_stopped(msg: &str) -> Vec<Line> {
     because("The capture was not stopped.", msg)
@@ -217,9 +278,14 @@ pub fn capture_failed(why: &str) -> Vec<Line> {
 pub fn card_left(file: &str, error: &str) -> Vec<Line> {
     let why = error.strip_prefix(&proto::kept_but(file, ""));
     let why = why.unwrap_or(error);
-    let Some(cards) = proto::read_cards_left(why) else {
-        return because("A card of the capture machine was not put back.", why);
-    };
+    match proto::read_cards_left(why) {
+        Some(cards) => cards_told(&cards),
+        None => because("A card of the capture machine was not put back.", why),
+    }
+}
+
+/// What failed of the `cards`: a line for each fault and one for its system errors.
+fn cards_told(cards: &[CardLeft]) -> Vec<Line> {
     let told = CardFault::ALL.into_iter().flat_map(|fault| {
         let of_fault: Vec<&CardLeft> = cards.iter().filter(|c| c.fault == fault).collect();
         if of_fault.is_empty() {
@@ -260,11 +326,11 @@ fn fault_told(fault: CardFault, cards: &[&CardLeft]) -> Vec<Line> {
     because(&format!("The capture machine {what}."), &why)
 }
 
-/// The finished file was not copied to this computer, and after that the `card` that was not put
-/// back. `again`: the next Connect tries once more, and the line on the own capture says so.
+/// The `card` that was not put back, and after that that the finished file was not copied to this
+/// computer. `again`: the next Connect tries once more, and the line on the own capture says so.
 pub fn not_copied(e: &Error, card: Vec<Line>, again: bool) -> Vec<Line> {
-    let mut lines = file_stays(e, again);
-    lines.extend(card);
+    let mut lines = card;
+    lines.extend(file_stays(e, again));
     lines
 }
 

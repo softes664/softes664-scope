@@ -194,7 +194,7 @@ fn ended(
         line,
         size,
         dest,
-        frames: totals.map(|t| t.frames),
+        totals,
     };
     Ok((found, Next::Copy(copying)))
 }

@@ -1,66 +1,217 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! One port of a capture: tcpdump's stderr kept as a log, its pcap stream read into the writer's
-//! queue, and the guard reaped.
+//! One port of a capture: its guard with the recorder, what they say on stderr, and how the port
+//! ended.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStderr, ChildStdout, ExitStatus};
-use std::sync::mpsc::{Sender, SyncSender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStderr, ExitStatus};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
-use scope_file::pcap::LINKTYPE_ETHERNET;
-use scope_file::pcap::stream::{Reader, StreamError};
-
-use super::POLL;
-use super::writer::ToWriter;
+use super::recording::FileEnd;
 use crate::agent::guard::PID_LINE;
-use crate::agent::raw;
-use crate::agent::{Msg, PIPE_BUF};
+use crate::agent::port_lock::Watch;
+use crate::agent::ports::Network;
+use crate::agent::recorder::{self, Fault};
 
-/// tcpdump stderr lines kept per port.
+/// stderr lines kept per port.
 const LOG_LINES: usize = 200;
 
 /// stderr lines quoted in an error.
 const TAIL_LINES: usize = 4;
 
-/// tcpdump's stderr of one port, as far as read.
+/// One capture port.
+pub(super) struct Live {
+    pub name: String,
+    /// The guard running the recorder.
+    pub guard: Child,
+    pub log: Arc<Mutex<ErrLog>>,
+    pub reader: Option<JoinHandle<()>>,
+    /// The lock of the port, held as long as guard or recorder runs.
+    pub lock: Arc<Watch>,
+    pub network: Network,
+    /// The bare name of the recorder's file while it is written.
+    pub recording: String,
+    /// Its file has its first two blocks: it records.
+    pub started: bool,
+    /// Its recorder was asked to end while it still ran, or the agent itself has got its signal.
+    pub asked: bool,
+    /// Its recorder, which has lost its guard, got its SIGINT ([`Live::interrupt`]).
+    pub interrupted: bool,
+    /// Guard and recorder are gone and the file is read to its end.
+    pub end: Option<FileEnd>,
+    /// The guard's status once reaped.
+    pub status: Option<ExitStatus>,
+    pub failed: Option<Failure>,
+}
+
+/// Why a port failed, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Failure {
+    pub when: When,
+    /// For the user, without the port.
+    pub why: String,
+}
+
+/// When a port failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    /// Before it recorded: the recorder refused it.
+    Refused,
+    /// The recorder ended by itself, before it recorded or while it did.
+    Early,
+    /// It recorded until the stop and failed then.
+    AtStop,
+    /// Its recorder went on, but from then on no frame was taken from its file.
+    Unread,
+}
+
+impl Live {
+    /// Guard and recorder are gone, and all of the file is read.
+    pub fn ended(&self) -> bool {
+        self.end.is_some()
+    }
+
+    /// The guard has exited; its status is kept.
+    pub fn exited(&mut self) -> bool {
+        if self.status.is_none() {
+            match self.guard.try_wait() {
+                Ok(status) => self.status = status,
+                Err(e) => {
+                    elog!("agent: {}: wait: {e}", self.name);
+                    return true;
+                }
+            }
+        }
+        self.status.is_some()
+    }
+
+    /// The recorder has ended with exit status 0, the one end after which its file counts as whole.
+    pub fn ended_with_0(&self) -> bool {
+        self.status.and_then(|s| s.code()) == Some(0)
+    }
+
+    /// The guard or the recorder may still run.
+    pub fn may_run(&self) -> bool {
+        !self.lock.is_free()
+    }
+
+    /// Asks a recorder that has lost its guard to end, once: SIGINT, as its guard would have done.
+    pub fn interrupt(&mut self) {
+        if !self.interrupted && !self.ended() && self.exited() {
+            self.interrupted = self.signal_alone(libc::SIGINT);
+        }
+    }
+
+    /// Kills a recorder that has lost its guard.
+    pub fn kill_alone(&mut self) {
+        if !self.ended() && self.exited() {
+            self.signal_alone(libc::SIGKILL);
+        }
+    }
+
+    /// Sends `signal` to the recorder of a guard that has exited. Its pid, which that guard told, may be
+    /// another process's once the recorder is gone, so it counts only while the lock of the port is
+    /// held, which by then the recorder alone can do. False when nothing was sent.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI (kill), each block with its SAFETY comment"
+    )]
+    fn signal_alone(&self, signal: libc::c_int) -> bool {
+        let Some(pid) = lock(&self.log).recorder_pid.filter(|_| self.may_run()) else {
+            return false;
+        };
+        elog!(
+            "agent: {}: the guard is gone, signal {signal} to the recorder",
+            self.name
+        );
+        // SAFETY: kill(2) on the recorder, which runs, as it holds the lock.
+        unsafe { libc::kill(pid, signal) == 0 }
+    }
+
+    /// Kills a guard that does not end: the recorder first (its pid from the guard's stderr), as it
+    /// does not die with its guard.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI (kill), each block with its SAFETY comment"
+    )]
+    pub fn kill(&mut self) {
+        if self.exited() {
+            self.kill_alone();
+            return;
+        }
+        elog!(
+            "agent: {}: guard did not exit, killing it and the recorder",
+            self.name
+        );
+        // The guard is not reaped, and as long as it lives it has not reaped the recorder: the pid
+        // is still the recorder's.
+        if let Some(pid) = lock(&self.log).recorder_pid {
+            // SAFETY: kill(2) on the guard's unreaped child.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = self.guard.kill();
+    }
+
+    /// The capture file misses frames, or may miss some, that the recorder's own file holds. It misses
+    /// none when the recorder gave up: every frame that such a file still got was read.
+    pub fn lost_frames(&self) -> bool {
+        let unread = self.failed.as_ref().is_some_and(|f| f.when == When::Unread);
+        unread || (self.ended_with_0() && self.end == Some(FileEnd::Cut))
+    }
+
+    /// Judges the end of the port, whose guard was given time to exit. An earlier failure stays; when it
+    /// was one of reading the file, what the recorder itself failed of is added to it.
+    pub fn judge(&mut self) {
+        self.exited();
+        let fault = recorder::fault(self.status, self.asked, &lock(&self.log).tail());
+        if let Some(earlier) = &mut self.failed {
+            if let Some(Fault { why, .. }) = fault.filter(|_| earlier.when == When::Unread) {
+                earlier.why = format!("{}; {why}", earlier.why);
+            }
+            return;
+        }
+        let when = match &fault {
+            Some(Fault { refused: true, .. }) if !self.started => When::Refused,
+            _ if self.asked => When::AtStop,
+            _ => When::Early,
+        };
+        self.failed = match (fault, self.end) {
+            (Some(Fault { why, .. }), _) => Some(Failure { when, why }),
+            (None, Some(FileEnd::Cut)) => Some(Failure {
+                when,
+                why: "the recorder ended well, but its file has no end: frames may be missing"
+                    .into(),
+            }),
+            (None, _) => None,
+        };
+    }
+
+    /// The frames that socket and card dropped; `None` when not known: only the totals of a
+    /// recorder that ended well count, read together with all of its frames.
+    pub fn drops(&self) -> Option<u64> {
+        match (&self.failed, self.end) {
+            (None, Some(FileEnd::Whole { drops })) => drops,
+            _ => None,
+        }
+    }
+}
+
+/// The stderr of one port's guard and recorder, as far as read.
 #[derive(Debug, Default)]
 pub(super) struct ErrLog {
     lines: VecDeque<String>,
-    /// A `listening on` line came.
-    pub listening: bool,
-    /// The first time stamp warning: a line with `warning` and `time stamp`, `timestamp` or
-    /// `tstamp` (any case), e.g. libpcap falling back from `adapter_unsynced`. Other warnings
-    /// (no IPv4 address, snap length) do not refuse a start.
-    pub warning: Option<String>,
-    /// tcpdump's pid, from the guard's [`PID_LINE`] (not kept in `lines`).
-    pub tcpdump_pid: Option<libc::pid_t>,
-}
-
-/// `line` warns about the time stamps.
-fn stamp_warning(line: &str) -> bool {
-    let l = line.to_ascii_lowercase();
-    l.contains("warning")
-        && ["time stamp", "timestamp", "tstamp"]
-            .iter()
-            .any(|w| l.contains(w))
+    /// The recorder's pid, from the guard's [`PID_LINE`] (not kept in `lines`).
+    pub recorder_pid: Option<libc::pid_t>,
 }
 
 impl ErrLog {
     pub fn push(&mut self, line: String) {
         if let Some(pid) = line.strip_prefix(PID_LINE) {
-            self.tcpdump_pid = pid.trim().parse().ok().filter(|p| *p > 1);
+            self.recorder_pid = pid.trim().parse().ok().filter(|p| *p > 1);
             return;
-        }
-        if line.contains("listening on") {
-            self.listening = true;
-        }
-        if self.warning.is_none() && stamp_warning(&line) {
-            self.warning = Some(line.clone());
         }
         if self.lines.len() == LOG_LINES {
             self.lines.pop_front();
@@ -68,19 +219,10 @@ impl ErrLog {
         self.lines.push_back(line);
     }
 
-    pub fn text(&self) -> String {
-        self.lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect()
-    }
-
     /// The last lines, for an error message.
-    pub fn tail(&self) -> String {
+    pub fn tail(&self) -> Vec<String> {
         let skip = self.lines.len().saturating_sub(TAIL_LINES);
-        let tail: Vec<&str> = self.lines.iter().skip(skip).map(String::as_str).collect();
-        if tail.is_empty() {
-            "no output".into()
-        } else {
-            tail.join(" | ")
-        }
+        self.lines.iter().skip(skip).cloned().collect()
     }
 }
 
@@ -89,43 +231,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Waits up to `limit` for the guard to exit, then kills it: tcpdump first (its pid from the
-/// guard's stderr), as it does not die with a killed guard (Linux clears its parent death signal,
-/// and on an idle port it never gets SIGPIPE).
-#[expect(
-    unsafe_code,
-    reason = "libc FFI (kill), each block with its SAFETY comment"
-)]
-pub(super) fn reap(
-    guard: &mut Child,
-    name: &str,
-    log: &Mutex<ErrLog>,
-    limit: Duration,
-) -> Option<ExitStatus> {
-    let deadline = Instant::now() + limit;
-    loop {
-        match guard.try_wait() {
-            Ok(Some(s)) => return Some(s),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
-            Ok(None) => {
-                elog!("agent: {name}: guard did not exit, killing it and tcpdump");
-                // The guard is alive, so it has not reaped tcpdump: the pid is still tcpdump's.
-                if let Some(pid) = lock(log).tcpdump_pid {
-                    // SAFETY: kill(2) on the guard's unreaped child.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                let _ = guard.kill();
-                return guard.wait().ok();
-            }
-            Err(e) => {
-                elog!("agent: {name}: wait: {e}");
-                return None;
-            }
-        }
-    }
-}
-
-/// Reads tcpdump's stderr line by line into `log`, then echoes it to the agent's own stderr (a
+/// Reads the stderr `err` line by line into `log`, then echoes it to the agent's own stderr (a
 /// closed stderr loses only the echo).
 pub(super) fn read_stderr(err: ChildStderr, name: &str, log: &Mutex<ErrLog>) {
     let mut r = BufReader::new(err);
@@ -139,96 +245,5 @@ pub(super) fn read_stderr(err: ChildStderr, name: &str, log: &Mutex<ErrLog>) {
         let line = String::from_utf8_lossy(&buf).trim_end().to_string();
         lock(log).push(line.clone());
         elog!("{name}: {line}");
-    }
-}
-
-/// What the reader thread of a port reads for.
-pub(super) struct Pump {
-    pub run_id: u64,
-    pub port: usize,
-    /// Told the port at its first record.
-    pub first_frame: Option<Sender<usize>>,
-    /// Also hand on the bytes as tcpdump wrote them, for its own pcap.
-    pub raw: bool,
-}
-
-/// Reads one port's pcap stream: checks the header, sends every record to the writer (`port` to
-/// `first_frame` at the first one), and at the end (after its stderr is read to the end) sends
-/// `PortEnded`. With `raw` the writer gets every byte read as well: the header first, each record
-/// with its frame, and at the end what is left (a last record that was cut).
-pub(super) fn pump(
-    out: ChildStdout,
-    errs: JoinHandle<()>,
-    mut p: Pump,
-    frames: &SyncSender<ToWriter>,
-    main: &Sender<Msg>,
-) {
-    let (input, kept) = raw::keep(BufReader::with_capacity(PIPE_BUF, out), p.raw);
-    let iface = u32::try_from(p.port).unwrap_or(u32::MAX);
-    let checked = Reader::new(input)
-        .map_err(|e| header_error(&e))
-        .and_then(|r| {
-            let h = r.header();
-            if !h.nanos {
-                Err("pcap stream with us time stamps, not ns".to_string())
-            } else if h.linktype != LINKTYPE_ETHERNET {
-                Err(format!("pcap link type {}, not Ethernet (1)", h.linktype))
-            } else {
-                Ok(r)
-            }
-        });
-    let (result, reader) = match checked {
-        Ok(r) => (Ok(()), Some(r)),
-        Err(e) => (Err(e), None),
-    };
-    let header = kept.take();
-    if reader.is_some() && !header.is_empty() {
-        let _ = frames.send(ToWriter::Raw {
-            iface,
-            bytes: header,
-        });
-    }
-    let (run_id, port) = (p.run_id, p.port);
-    let _ = main.send(Msg::Header {
-        run_id,
-        port,
-        result,
-    });
-    let why = reader.and_then(|mut r| {
-        loop {
-            match r.next_record() {
-                Ok(Some(rec)) => {
-                    if let Some(first) = p.first_frame.take() {
-                        let _ = first.send(port);
-                    }
-                    let frame = ToWriter::Frame {
-                        iface,
-                        stamp_ns: rec.stamp_ns,
-                        data: rec.data,
-                        raw: kept.take(),
-                    };
-                    if frames.send(frame).is_err() {
-                        break None;
-                    }
-                }
-                Ok(None) => break None,
-                Err(e) => break Some(e.to_string()),
-            }
-        }
-    });
-    // Dropping the reader has closed our end of the pipe: a refused or abandoned tcpdump cannot
-    // block.
-    let rest = kept.take();
-    if !rest.is_empty() {
-        let _ = frames.send(ToWriter::Raw { iface, bytes: rest });
-    }
-    let _ = errs.join();
-    let _ = main.send(Msg::PortEnded { run_id, port, why });
-}
-
-fn header_error(e: &StreamError) -> String {
-    match e {
-        StreamError::Short => "tcpdump exited before writing its pcap header".into(),
-        other => other.to_string(),
     }
 }

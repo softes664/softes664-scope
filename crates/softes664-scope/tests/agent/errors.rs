@@ -18,13 +18,9 @@ fn unknown_command_and_bad_lines_keep_the_agent_up() {
 
 #[test]
 fn unusable_ports_are_refused() {
-    let env = Env::new("pa=nohw");
+    let env = Env::new("");
     let (_server, mut a) = env.client();
-    for (port, why) in [
-        ("pa", "hardware"),
-        ("gone", "restart of the agent"),
-        ("nope", "unknown"),
-    ] {
+    for (port, why) in [("gone", "not present on the host"), ("nope", "unknown")] {
         let msg = error_msg(a.cmd(&start_line(&[port])), "start");
         assert!(msg.contains(port) && msg.contains(why), "{msg}");
     }
@@ -35,9 +31,58 @@ fn unusable_ports_are_refused() {
     assert!(env.files().is_empty(), "{:?}", env.files());
 }
 
+/// A start refused because of a port names it, and says when it is not on the machine at all.
+#[test]
+fn a_start_names_the_port_that_cannot_record() {
+    for (modes, ports, port) in [
+        ("pa=refuse:busy;pb=idle", &["pa", "pb"][..], "pa"),
+        ("pa=idle;pb=refuse_late:busy", &["pa", "pb"], "pb"),
+        ("cap0=refuse:busy", &["cap0"], "cap0"),
+    ] {
+        let env = Env::new(modes);
+        let (_server, mut a) = env.client();
+        let refused = refused_port(a.cmd(&start_line(ports)));
+        assert_eq!(refused, Some((port.into(), false)), "{modes}");
+    }
+    let env = Env::new("");
+    let (_server, mut a) = env.client();
+    let refused = refused_port(a.cmd(&start_line(&["gone"])));
+    assert_eq!(refused, Some(("gone".into(), true)));
+}
+
+/// Every other refusal names none: nothing is wrong with the port that a client could leave out.
+#[test]
+fn other_refusals_of_a_start_name_no_port() {
+    let env = Env::new("cap0=idle;pa=abort_first:no");
+    let (_server, mut a) = env.client();
+    let table = start_line(&["pa"]).replace(&table_b64(), "AAAA");
+    for line in [
+        start_line(&["nope"]),
+        start_line(&["pa", "pa"]),
+        start_line(&["pa", "cap0"]),
+        start_at(&["pa"], 1000),
+        table,
+        // its recorder stopped, it did not refuse
+        start_line(&["pa"]),
+    ] {
+        assert_eq!(refused_port(a.cmd(&line)), None, "{line}");
+    }
+    started_file(a.cmd(&start_line(&["cap0"])));
+    assert_eq!(
+        refused_port(a.cmd(&start_line(&["cap0"]))),
+        None,
+        "captured"
+    );
+    reserve(&mut a, &["es-2"]);
+    assert_eq!(refused_port(a.cmd(&start_line(&["pa"]))), None, "reserved");
+}
+
 #[test]
 fn failed_starts_remove_the_partial_file() {
-    for (mode, why) in [("fail_start", "exited"), ("tstamp_fallback", "warning")] {
+    for (mode, why) in [
+        ("refuse:busy", "the recorder refused: busy"),
+        ("abort_first:no", "the recorder stopped: no"),
+    ] {
         let env = Env::new(&format!("cap0={mode}"));
         let (_server, mut a) = env.client();
         let msg = error_msg(a.cmd(&start_line(&["cap0"])), "start");
@@ -50,15 +95,16 @@ fn failed_starts_remove_the_partial_file() {
 }
 
 #[test]
-fn missing_header_times_out_after_three_seconds() {
-    let env = Env::new("cap0=no_header");
+fn a_recorder_that_does_not_begin_times_out_after_ten_seconds() {
+    let env = Env::new("cap0=no_file");
     let (_server, mut a) = env.client();
     let t0 = Instant::now();
     let msg = error_msg(a.cmd(&start_line(&["cap0"])), "start");
     let took = t0.elapsed();
-    assert!(msg.contains("cap0") && msg.contains("3 s"), "{msg}");
-    assert!(took >= Duration::from_secs(3), "{took:?}");
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(msg.contains("cap0") && msg.contains("10 s"), "{msg}");
+    assert!(took >= Duration::from_secs(10), "{took:?}");
+    // it was not killed either
+    assert!(took < Duration::from_secs(10) + KILL, "{took:?}");
     assert!(env.files().is_empty(), "{:?}", env.files());
 }
 
@@ -83,7 +129,7 @@ fn port_exit_during_capture_is_an_error_of_the_capture() {
     let file = started_file(a.cmd(&start_line(&["cap0"])));
     let msg = a.error();
     assert!(
-        msg.contains("cap0") && msg.contains("interface disappeared"),
+        msg.starts_with("port cap0: the recorder stopped: "),
         "{msg}"
     );
     let proto::Totals { frames, drops, .. } = a.stop(&file).totals;
@@ -101,7 +147,7 @@ fn port_exit_during_capture_is_an_error_of_the_capture() {
 }
 
 /// Whoever read the agent's stderr is gone. Its own log lines then fail to write; it must still
-/// finish the file, with the drops of tcpdump's summary.
+/// finish the file, with the drops of the recorder's totals.
 #[test]
 fn stderr_closed_mid_capture_still_finishes_the_file() {
     let env = Env::new("cap0=idle,drops:4");
@@ -119,7 +165,7 @@ fn stderr_closed_mid_capture_still_finishes_the_file() {
     let file = started_file(a.cmd(&start_line(&["cap0"])));
     assert_eq!(server.terminate().code(), Some(0));
     let stats = env.capture(&file).stats.expect("stats block written");
-    assert_eq!(stats.drops, [4], "tcpdump's summary was read");
+    assert_eq!(stats.drops, [4], "the recorder's totals were read");
 }
 
 #[test]

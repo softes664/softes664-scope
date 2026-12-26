@@ -13,39 +13,51 @@
 # Folders (whole)
 .github/
 assets/
+crates/scope-analyze/
 crates/scope-core/
 crates/scope-decode/
 crates/scope-file/
+crates/softes664-capture-agent/
 crates/softes664-scope/
 docs/release-notes/
 tests/
+tools/card-check/
 tools/sender/
+tools/test-card-check/
 
 # User docs, one by one; the rest of docs/ stays closed
 docs/agent-protocol.md
 docs/agent-service.md
+docs/analyzer.md
+docs/capture-recorder.md
 docs/fault-scenarios.md
 docs/file-format.md
 docs/guide.md
 docs/info-json.md
 docs/trio-format.md
 
-# The agent's example configuration and systemd unit
+# The agent's example configuration and systemd unit, the recorder's configuration file
 packaging/agent.toml
+packaging/capture-recorder.conf
 packaging/softes664-scope-agent.service
 
 # Bench examples; the bench's own configuration (bench/*.toml) stays closed
 bench/bench.example.toml
+bench/card-check.example.toml
 
 # Scripts, one by one
 tools/about.hbs
 tools/about.toml
+tools/analyze-check.sh
+tools/analyzer-steps.sh
 tools/archive-readme.txt
 tools/archive.sh
 tools/bench-lib.sh
 tools/bench-smoke.sh
 tools/bench-target.sh
 tools/build-agent.sh
+tools/card-check.sh
+tools/check-archive.sh
 tools/deploy-agent.sh
 tools/deploy-disk-full-check.sh
 tools/disk-full-check.sh
@@ -56,14 +68,21 @@ tools/module-size.sh
 tools/render-dialog.sh
 tools/render-view.sh
 tools/open-copy.sh
+tools/recorder-check.sh
 tools/scenario-bench.sh
 tools/test-agent-build.sh
 tools/test-agent.sh
+tools/test-analyze-check.sh
+tools/test-analyzer-steps.sh
 tools/test-archive.sh
 tools/test-bench-target.sh
+tools/test-card-check.sh
+tools/test-deploy-agent.sh
 tools/test-header-check.sh
 tools/test-module-size.sh
 tools/test-open-copy.sh
+tools/test-recorder-check.sh
+tools/test-recorder-netns.sh
 tools/test-scenario-bench.sh
 tools/test-sender.sh
 tools/test-verify.sh

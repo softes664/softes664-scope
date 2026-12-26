@@ -10,8 +10,9 @@ what it held.
 
 ## Opening a run
 
-- `softes664-scope view PATH`, where `PATH` is a `*.scope.pcapng` file (`file-format.md`) or the
-  `.pcap` of a trio or of a board run's folder (both layouts in `trio-format.md`).
+- `softes664-scope view PATH`, where `PATH` is a `*.scope.pcapng` file (`file-format.md`), the
+  `.pcap` of a trio or of a board run's folder (both layouts in `trio-format.md`) or a pcapng of another
+  program, such as the recorder's own file (below).
   `softes664-scope` with no arguments opens an empty window. To record an End System of your own, see
   [agent-service.md](agent-service.md).
 - In the window: "Open…", or drop a file on it. "Capture…" takes a new capture through the
@@ -21,9 +22,19 @@ what it held.
 - A file that cannot be read is refused with its reason. A table that cannot be read is not an
   error: the frames are shown without slots, with a red warning naming the table and the reason.
 - A capture made without a table (`capture --speed`) shows its frames without slots, with the
-  warning "no table"; the speed for the wire time comes from the file. The pcaps that
-  `capture --pcap` fetches beside a capture hold the frames alone; the `.scope.pcapng` holds them with
-  the table and the counts.
+  warning "no table"; the speed for the wire time comes from the file.
+- `softes664-scope capture` can put more files beside the capture. Open the `.scope.pcapng` here: it alone
+  holds the frames of all channels with the table and the counts. The others are for other programs, one
+  file for each channel:
+  - `-A.pcap`, `-B.pcap` (`--pcap`): the same frames and time stamps as a plain pcap;
+  - `-A.pcapng`, `-B.pcapng` (`--recording`): the file of the capture recorder, unchanged, with the losses
+    of the link and the accuracy of the stamps, which the viewer does not show
+    ([capture-recorder.md](capture-recorder.md#what-is-in-the-file)). Programs with Apple's libpcap 1.10.1
+    reject its frames; give them the pcap. The capture analyzer, `scope-analyze`, judges the file of
+    network A against the configuration table ([analyzer.md](analyzer.md)). It is an aid for development.
+    It is not a qualified tool, and its verdict is no evidence for a certification.
+- A capture has no filter: it holds every frame that the port received undamaged. Damaged ones are only
+  counted, as drops.
 - A fault scenario's synthetic capture opens the same way; [fault-scenarios.md](fault-scenarios.md)
   tells how to make one and where each scenario's expected warnings are written.
 
@@ -110,7 +121,9 @@ From top to bottom:
   whenever a file is opened. It holds the End System, channels and their capture ports, link speed
   and the number of transmit VLs, the clock fit per channel (drift in ppm and the residual spread in
   ns), the allowed jitter per network, the board's own Lb and `late_max`, frames and drops per
-  channel, the largest A/B skew (see "Networks A and B") and the note. A field without any value is
+  channel, the largest A/B skew (see "Networks A and B") and the note. In a capture made with the capture
+  recorder the drops hold the frames that the card found damaged too (a wrong FCS, for example); one such
+  frame can count more than once. A field without any value is
   left out; in a field with a value for one network only, the other shows `—`, or `none` for the
   clock fit.
 - **Warnings**, always shown: one chip per kind and network (see "Warnings").
@@ -333,8 +346,8 @@ a network nothing is reported (see "The ends of a capture").
 
 The **A/B skew** is the time between the two copies of a frame, B − A. The two capture ports have
 separate clocks, so it is measured only when the file holds the offset between them, with an error
-of at most 10 us for each port. The capture agent records the offset when it has the right to read
-the clocks ([agent-service.md](agent-service.md#6-the-clocks-of-the-ports), "The clocks of the ports").
+of at most 10 us for each port. The capture agent reads the clocks and records the
+offset ([agent-service.md](agent-service.md#4-the-clocks-of-the-ports), "The clocks of the ports").
 
 - The summary shows the largest skew of the run with its error
   (`max 3.500 us (B − A) ± 0.200 us`), the details panel that of the selected frame. The error is
@@ -649,6 +662,8 @@ IPv4/UDP, no network). A frame whose source MAC is the capturing host's own port
 "Sent by: capture host" in its details and has a thin outline. Its time stamp may come from
 another clock than those of the received frames: the frame is drawn at its stamp, not corrected,
 its start in the details is marked "approx. (another clock)", and one warning per channel says so.
+A capture made with the capture recorder has no such frames: the recorder leaves out what its own
+computer sends.
 
 ### Details
 
@@ -679,6 +694,9 @@ A click anywhere in the panel (title, fields, tree, dump; not on ×) brings its 
 view: when the frame is not fully visible, the view moves, with the zoom kept, to centre it in
 time and to show its row; when it is visible, nothing moves. A double click on the panel's title
 also zooms, so that the frame takes about a third of the timeline's width.
+
+The panel is made higher and lower by dragging its upper edge; the timeline keeps some room above it,
+except in a very low window.
 
 ## Controls
 
@@ -829,8 +847,10 @@ Two warnings say that scope could not check something, not that the End System i
 
 - **`lost frames unknown: the file has no counts`**: the file does not say how many frames the
   capture dropped, so a frame may be missing because the capture lost it. A trio and
-  every file that `pack` makes have this warning always, and so does a capture that was interrupted
-  before it was closed. When only one port has no count, the chip names its network: `B · lost frames
+  every file that `pack` makes have this warning always. So does a capture that was interrupted
+  before it was closed, and one in which the recording of a channel did not end well, for example because
+  the link was down at the stop ([agent-service.md](agent-service.md#what-happens-to-the-cards), "What
+  happens to the cards"). When only one port has no count, the chip names its network: `B · lost frames
   unknown: no count for this port`.
 - **`A/B skew not checked: no offset between the port clocks`**: frames came on both networks and the
   table sends a VL on both, but the time between the two copies of a frame could not be checked

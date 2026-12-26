@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! `capture --pcap`: tcpdump's own pcap of each port fetched beside the capture file, and the exit
+//! `capture --pcap`: the pcap of each port fetched beside the capture file, and the exit
 //! status that says whether every port ended well.
 
 use super::*;
 
-/// The fake tcpdump of `cap0` with the modes `modes`, keeping a copy of what it puts out in
-/// `cap0.out` of the env.
-fn teed(env: &CaptureEnv, modes: &str) -> String {
+/// The stand-in recorder of `cap0` with the modes `modes`, keeping a copy of its file in `cap0.out`
+/// of the env.
+pub(super) fn teed(env: &CaptureEnv, modes: &str) -> String {
     format!("cap0={modes},tee:{}", env.path("cap0.out").display())
 }
 
 /// `capture --pcap` of `es-1` with the arguments `args` into `out` of the env.
-fn capture_pcap(env: &CaptureEnv, out: &str, args: &[&str]) -> std::process::Command {
+pub(super) fn capture_pcap(env: &CaptureEnv, out: &str, args: &[&str]) -> std::process::Command {
     let mut cmd = env.command();
     cmd.args(["capture", "--host", &env.unix(), "--pcap", "--table"])
         .arg(data().join("tx_100.table.bin"))
@@ -34,7 +34,6 @@ fn the_pcap_is_fetched_and_verified_beside_the_output() {
         let r = Job::spawn(capture_pcap(&env, out, &["--seconds", "1"])).end();
         assert_eq!(r.code, Some(0), "{out}: {}", r.stderr);
         let bytes = fs::read(env.path(pcap)).unwrap();
-        assert_eq!(bytes, fs::read(env.path("cap0.out")).unwrap(), "{out}");
         let line = format!(
             "wrote {}: {} bytes, sha256 ",
             env.path(pcap).display(),
@@ -43,8 +42,11 @@ fn the_pcap_is_fetched_and_verified_beside_the_output() {
         assert!(r.stdout.contains(&line), "{out}: {}", r.stdout);
         assert!(r.stdout.contains("2240 frames"), "{out}: {}", r.stdout);
         assert!(env.host_files().is_empty(), "{out}: {:?}", env.host_files());
-        let src = scope_file::read(&env.path(pcap)).unwrap();
-        assert_eq!(src.channels[0].stamps.len(), 2240, "{out}");
+        let src = &scope_file::read(&env.path(pcap)).unwrap().channels[0];
+        let recorded = scope_file::pcapng::read(&fs::read(env.path("cap0.out")).unwrap());
+        let recorded = &recorded.unwrap().channels[0];
+        assert_eq!(src.stamps, recorded.stamps, "{out}");
+        assert_eq!(src.data.len(), recorded.data.len(), "{out}");
     }
     drop(server);
     env.assert_no_leftovers();
@@ -88,11 +90,7 @@ fn a_port_that_fails_during_the_capture_gives_status_1_with_pcap() {
     let env = CaptureEnv::new();
     let _server = env.serve("cap0=exit_after:10");
     let r = Job::spawn(capture_pcap(&env, "out.scope.pcapng", &["--seconds", "2"])).end();
-    fails_after_the_fetch(
-        &r,
-        &env,
-        "port cap0 failed: tcpdump ended during the capture",
-    );
+    fails_after_the_fetch(&r, &env, "port cap0 failed: the recorder stopped: ");
     assert_eq!(
         scope_file::read(&env.path("out-A.pcap")).unwrap().channels[0]
             .stamps
@@ -110,25 +108,11 @@ fn a_port_that_fails_during_the_capture_gives_status_1_with_pcap() {
 }
 
 #[test]
-fn a_tcpdump_that_ends_with_an_error_at_the_stop_gives_status_1() {
+fn a_recorder_that_gives_up_at_the_stop_gives_status_1() {
     let env = CaptureEnv::new();
-    let _server = env.serve("cap0=idle,stop_exit:3");
+    let _server = env.serve("cap0=idle,no_carrier");
     let r = Job::spawn(capture_pcap(&env, "out.scope.pcapng", &["--seconds", "0"])).end();
-    fails_after_the_fetch(
-        &r,
-        &env,
-        "port cap0 failed: tcpdump ended with exit status: 3",
-    );
-    assert!(r.stdout.contains("drops: cap0 0") || r.stderr.contains("drops: cap0 0"));
-}
-
-#[test]
-fn unknown_drops_give_status_1() {
-    let env = CaptureEnv::new();
-    let _server = env.serve("cap0=idle,no_summary");
-    let r = Job::spawn(capture_pcap(&env, "out.scope.pcapng", &["--seconds", "0"])).end();
-    fails_after_the_fetch(&r, &env, "the drops of port cap0 are unknown");
-    assert!(!r.stderr.contains("failed:"), "{}", r.stderr);
+    fails_after_the_fetch(&r, &env, "port cap0 failed: the recorder stopped: ");
 }
 
 /// The reservation of the capture ends, with a port that failed: the result in `last` counts the

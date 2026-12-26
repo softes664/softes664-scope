@@ -33,7 +33,7 @@ fn a_capture_at_a_given_speed_has_no_table() {
 }
 
 /// At a speed the board does not use there is no link: the capture ends well without a frame, its
-/// files are fetched (the pcap is tcpdump's header alone) and the card is put back.
+/// files are fetched (the pcap is its header alone) and the card is put back.
 #[test]
 fn a_capture_without_a_link_ends_well_and_empty() {
     let env = CaptureEnv::new();

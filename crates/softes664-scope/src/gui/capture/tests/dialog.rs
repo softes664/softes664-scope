@@ -44,14 +44,14 @@ fn shown(m: Machine) -> Harness<'static, Dialog> {
 }
 
 /// As [`shown`], in a window of this size.
-fn shown_at(m: Machine, size: egui::Vec2) -> Harness<'static, Dialog> {
+pub(super) fn shown_at(m: Machine, size: egui::Vec2) -> Harness<'static, Dialog> {
     let mut d = Dialog::new();
     d.m = m;
     d.show_window();
     harness(d, size)
 }
 
-fn off(h: &Harness<'_, Dialog>, label: &str) -> bool {
+pub(super) fn off(h: &Harness<'_, Dialog>, label: &str) -> bool {
     h.get_by_label(label).accesskit_node().is_disabled()
 }
 
@@ -135,9 +135,8 @@ fn the_form_takes_clicks() {
     assert_eq!(h.state().m.end_system.as_deref(), Some("es-1"));
 
     let mut h = shown(ready());
-    assert!(h.query_by_label("Record only").is_none());
+    assert!(h.query_by_label("Note").is_none());
     click(&mut h, "More options");
-    assert!(h.query_all_by_label("Record only").next().is_some());
     assert!(h.query_all_by_label("Note").next().is_some());
     assert!(h.query_all_by_label_contains("delay").next().is_none());
     click(&mut h, "Start capture");
@@ -383,11 +382,43 @@ fn the_window_stays_after_the_copy_only_to_name_a_card() {
         assert_eq!(h.state_mut().m.take_opened(), None, "opened: {what}");
         h.state_mut().show_window();
         h.run_steps(2);
-        for (text, colour) in [(words::SAVED, pal::DIALOG_TEXT), (card, pal::TEXT_ERROR)] {
-            let drawn = h.query_by_label(text).is_some();
-            assert_eq!(drawn, left.is_some(), "{text}: {what}");
+        let mut above = 0.0;
+        for (text, colour) in [(card, pal::TEXT_ERROR), (words::SAVED, pal::DIALOG_TEXT)] {
+            let top = h.query_by_label(text).map(|n| n.rect().top());
+            assert_eq!(top.is_some(), left.is_some(), "{text}: {what}");
+            assert!(top.is_none_or(|top| top > above), "{text}: {what}");
+            above = top.unwrap_or(above);
             assert_eq!(colour_of(&h, text), left.map(|_| colour), "{text}: {what}");
         }
+    }
+}
+
+/// It stays for a channel that stopped early too: the error, its cause, then the good news.
+#[test]
+fn the_window_stays_to_name_a_channel_that_stopped_early() {
+    let mut m = resumed();
+    m.stop().unwrap();
+    let mut h = shown(m);
+    let m = &mut h.state_mut().m;
+    m.on(Report::Stopped(totals(7, &[("eth1", "the clock moved")])));
+    m.on(Report::Fetched {
+        path: PathBuf::from("/out").join(FILE),
+        card: Vec::new(),
+    });
+    h.run_steps(3);
+    assert!(h.state().open);
+    let early = "Channel A stopped recording early: later frames are missing.";
+    let lines = [
+        (early, pal::TEXT_ERROR),
+        ("The clock moved.", pal::DIALOG_WEAK),
+        (words::SAVED, pal::DIALOG_TEXT),
+    ];
+    let mut above = 0.0;
+    for (text, colour) in lines {
+        let top = h.get_by_label(text).rect().top();
+        assert!(top > above, "{text}");
+        above = top;
+        assert_eq!(colour_of(&h, text), Some(colour), "{text}");
     }
 }
 

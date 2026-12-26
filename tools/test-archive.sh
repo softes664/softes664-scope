@@ -2,17 +2,19 @@
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 # SPDX-License-Identifier: Apache-2.0
 # softes664-scope: capture and visualization tool of softes664
-# Tests of tools/archive.sh:
-# 1. offline refusals, before any build: no arguments and an unknown target (status 2), a
-#    non-empty OUT_DIR and a missing cargo-about (status 1);
-# 2. when cargo-about is installed and this machine's own target is a release target
+# Tests of tools/archive.sh and tools/check-archive.sh:
+# 1. offline refusals of archive.sh, before any build: no arguments and an unknown target
+#    (status 2), a non-empty OUT_DIR and a missing cargo-about (status 1);
+# 2. offline, in a copy of the scripts with stand-ins for cargo, cargo-zigbuild, zig, cargo-about
+#    and file, whose programs are small shell scripts: check-archive.sh accepts the archive of each
+#    target, that of the capture machine with --run too, and refuses a broken one of each kind with
+#    its own message;
+# 3. when cargo-about is installed and this machine's own target is a release target
 #    (aarch64-apple-darwin, x86_64-unknown-linux-gnu): one release build into a relative OUT_DIR,
-#    which lands in the caller's directory; the archive is named by the workspace version and
-#    platform, holds exactly the expected files with their modes and owner 0, its SHA256SUMS
-#    verifies, the binary names no home path and runs `--version` and `info` on a sample capture.
-# What it does not reach: the other targets (the release workflow builds them), and part 2 where
-# the toolchain or cargo-about is missing (it prints `skip`). cargo about may fetch licence data,
-# so part 2 may need the network.
+#    which lands in the caller's directory; check-archive.sh --run accepts the archive.
+# What it does not reach: the real programs of the other targets (the release workflow builds
+# them), and part 3 where the toolchain or cargo-about is missing (it prints `skip`). cargo about
+# may fetch licence data, so part 3 may need the network.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,33 +30,203 @@ run() {
     status=$?
     set -e
 }
-archive=$root/tools/archive.sh
+archive_sh=$root/tools/archive.sh
 
 # 1. refusals
-run "$archive"
+run "$archive_sh"
 if [ "$status" -eq 2 ]; then pass "no arguments: usage error"; else fail "no arguments: status $status, $out"; fi
-run "$archive" sparc-unknown-none "$tmp/out-unknown"
+run "$archive_sh" sparc-unknown-none "$tmp/out-unknown"
 if [ "$status" -eq 2 ] && [[ $out == *"unknown target"* ]] && [ ! -e "$tmp/out-unknown" ]; then
     pass "unknown target refused"
 else
     fail "unknown target: status $status, $out"
 fi
 mkdir "$tmp/full" && : >"$tmp/full/keep"
-run "$archive" aarch64-apple-darwin "$tmp/full"
+run "$archive_sh" aarch64-apple-darwin "$tmp/full"
 if [ "$status" -eq 1 ] && [[ $out == *"not empty"* ]]; then
     pass "non-empty OUT_DIR refused"
 else
     fail "non-empty OUT_DIR: status $status, $out"
 fi
-run env PATH=/usr/bin:/bin "$archive" aarch64-apple-darwin "$tmp/out-noabout"
+run env PATH=/usr/bin:/bin "$archive_sh" aarch64-apple-darwin "$tmp/out-noabout"
 if [ "$status" -eq 1 ] && [[ $out == *"cargo-about not found"* ]] && [ ! -e "$tmp/out-noabout" ]; then
     pass "missing cargo-about refused"
 else
     fail "missing cargo-about: status $status, $out"
 fi
 
-# 2. a native build
-host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+# 2. stand-ins
+repo=$tmp/repo
+mkdir -p "$repo/tools" "$repo/tests/data" "$tmp/bin"
+cp "$root"/tools/{archive.sh,check-archive.sh,build-agent.sh,archive-readme.txt,about.toml,about.hbs} "$repo/tools/"
+cp "$root"/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.md} "$repo/"
+cp -R "$root/packaging" "$repo/"
+: >"$repo/tests/data/sabre_tx100.scope.pcapng"
+# Builds shell scripts in place of the programs. Their second line is what the stand-in for `file`
+# says of them; one built without remapped paths names a home path.
+cat >"$tmp/bin/cargo" <<'STANDIN'
+#!/usr/bin/env bash
+set -euo pipefail
+command=$1
+target= package=scope-analyze target_dir=target output=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --target) target=$2 ;;
+    --target-dir) target_dir=$2 ;;
+    -p) package=$2 ;;
+    -o) output=$2 ;;
+    esac
+    shift
+done
+case $command in
+pkgid) echo "path+file:///repo/crates/softes664-scope#9.8.7" ;;
+metadata) echo "{\"target_directory\":\"$PWD/target\"}" ;;
+about) echo "licences" >"$output" ;;
+build | zigbuild)
+    case $target in
+    aarch64-apple-darwin) kind="Mach-O 64-bit executable arm64" ;;
+    x86_64-apple-darwin) kind="Mach-O 64-bit executable x86_64" ;;
+    x86_64-unknown-linux-gnu) kind="ELF 64-bit LSB pie executable, x86-64, dynamically linked" ;;
+    x86_64-unknown-linux-musl) kind="ELF 64-bit LSB executable, x86-64, statically linked" ;;
+    esac
+    mkdir -p "$target_dir/$target/release"
+    program=$target_dir/$target/release/$package
+    printf '#!/bin/sh\n# file: %s\n' "$kind" >"$program"
+    home=home # in parts, for the leak scan of this file
+    [ -n "${CARGO_ENCODED_RUSTFLAGS-}" ] || echo "# /$home/someone/src/main.rs" >>"$program"
+    case $package in
+    softes664-scope)
+        cat >>"$program" <<'PROGRAM'
+case $* in
+--version) echo "softes664-scope 9.8.7" ;;
+"info "*) [ -f "$2" ] ;;
+"agent --check --config agent.example.toml --recorder softes664-capture-agent --recorder-config capture-recorder.conf")
+    [ -f agent.example.toml ] && [ -f softes664-capture-agent ] && [ -f capture-recorder.conf ] ;;
+*) exit 64 ;;
+esac
+PROGRAM
+        ;;
+    scope-analyze) printf 'echo "tool 0.1.0"\necho "ERROR no options"\nexit 2\n' >>"$program" ;;
+    softes664-capture-agent)
+        printf 'echo "softes664-capture-agent 0.1.0: refused: no options" >&2\nexit 2\n' >>"$program"
+        ;;
+    esac
+    ;;
+esac
+STANDIN
+cat >"$tmp/bin/file" <<'STANDIN'
+#!/bin/sh
+sed -n 's/^# file: //p' "$2"
+STANDIN
+printf '#!/bin/sh\n' >"$tmp/bin/zig"
+cp "$tmp/bin/zig" "$tmp/bin/cargo-zigbuild"
+cp "$tmp/bin/zig" "$tmp/bin/cargo-about"
+chmod +x "$tmp/bin"/*
+
+# check ARG...: the copy's check-archive.sh with the stand-ins.
+check() { run env PATH="$tmp/bin:$PATH" "$repo/tools/check-archive.sh" "$@"; }
+# accepted WHAT ARG...: check-archive.sh ARG... ends with 0.
+accepted() {
+    local what=$1
+    shift
+    check "$@"
+    if [ "$status" -eq 0 ]; then pass "$what"; else fail "$what: status $status, $out"; fi
+}
+for leg in aarch64-apple-darwin:macos-arm64 x86_64-apple-darwin:macos-x86_64 \
+    x86_64-unknown-linux-gnu:linux-x86_64 x86_64-unknown-linux-musl:linux-x86_64-musl; do
+    platform=${leg#*:}
+    run env PATH="$tmp/bin:$PATH" "$repo/tools/archive.sh" "${leg%:*}" "$tmp/built/$platform"
+    [ "$status" -eq 0 ] || fail "archive.sh ${leg%:*}: status $status, $out"
+    accepted "$platform: its archive is accepted" "$platform" "$tmp/built/$platform/softes664-scope-9.8.7-$platform.tar.gz"
+done
+musl=$tmp/built/linux-x86_64-musl/softes664-scope-9.8.7-linux-x86_64-musl.tar.gz
+accepted "linux-x86_64-musl: --run passes" --run linux-x86_64-musl "$musl"
+
+if tar --version | grep -q "GNU tar"; then
+    owner_flags=(--owner=0 --group=0 --numeric-owner)
+else
+    owner_flags=(--uid 0 --gid 0 --numeric-owner)
+fi
+# altered PLATFORM EDIT [TAR-FLAG...]: packs the archive of PLATFORM again as $archive, with a right sum,
+# after the shell text EDIT has run in its folder; owner 0 unless TAR-FLAGs say otherwise.
+altered() {
+    local name=softes664-scope-9.8.7-$1 built=$tmp/built/$1 edit=$2 flags=("${owner_flags[@]}")
+    shift 2
+    [ $# -eq 0 ] || flags=("$@")
+    rm -rf "$tmp/altered"
+    mkdir "$tmp/altered"
+    archive=$tmp/altered/$name.tar.gz
+    tar -xzf "$built/$name.tar.gz" -C "$tmp/altered"
+    (cd "$tmp/altered/$name" && eval "$edit")
+    COPYFILE_DISABLE=1 tar "${flags[@]}" -C "$tmp/altered" -czf "$archive" "$name"
+    (cd "$tmp/altered" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)
+}
+# refused WHAT MESSAGE ARG...: check-archive.sh ARG... ends with 1 and says MESSAGE.
+refused() {
+    local what=$1 message=$2
+    shift 2
+    check "$@"
+    if [ "$status" -eq 1 ] && [[ $out == *"$message"* ]]; then
+        pass "$what is refused: $message"
+    else
+        fail "$what: expected '$message', got status $status, $out"
+    fi
+}
+m=linux-x86_64-musl
+altered $m :
+accepted "packed again without a change it is accepted" --run $m "$archive"
+rm "$tmp/altered/SHA256SUMS"
+check $m "$archive"
+if [ "$status" -eq 0 ] && [[ $out == *"sum was not checked"* ]]; then
+    pass "without a file of sums it says so"
+else
+    fail "without a file of sums: status $status, $out"
+fi
+(cd "$tmp/altered" && shasum -a 256 ./*.tar.gz | sed 's,\./,,' >"SHA256SUMS-$m")
+accepted "the sum under its name on the release page" $m "$archive"
+echo "$(printf '0%.0s' {1..64})  ${archive##*/}" >"$tmp/altered/SHA256SUMS-$m"
+refused "a damaged sum" "is not the sum in SHA256SUMS-$m" $m "$archive"
+
+altered $m "rm capture-recorder.conf"
+refused "a missing file" "missing: capture-recorder.conf" $m "$archive"
+altered linux-x86_64 "cp scope-analyze softes664-capture-agent"
+refused "a file too many" "not expected: softes664-capture-agent" linux-x86_64 "$archive"
+altered $m "chmod 644 scope-analyze"
+refused "a wrong mode" "mode or owner: -rw-r--r--" $m "$archive"
+if [ "$(id -u)" -eq 0 ]; then
+    echo "skip: another owner (the tests run as root)"
+else
+    altered $m : --numeric-owner
+    refused "another owner" "mode or owner: -rw" $m "$archive"
+fi
+altered $m "sed -i.old 's/statically linked/dynamically linked/' softes664-capture-agent; rm ./*.old"
+refused "a program that is not static" "softes664-capture-agent is not static" $m "$archive"
+altered macos-x86_64 "sed -i.old 's/x86_64/arm64/' scope-analyze; rm ./*.old"
+refused "a program for another processor" "scope-analyze is not for x86_64" macos-x86_64 "$archive"
+home=Users # in parts, for the leak scan of this file
+altered macos-arm64 "echo '# /$home/someone/src/main.rs' >>scope-analyze"
+refused "a home path" "scope-analyze names a home path" macos-arm64 "$archive"
+altered $m "echo card=8086:0000 >>capture-recorder.conf"
+refused "another capture-recorder.conf" "capture-recorder.conf is not that of packaging/capture-recorder.conf" $m "$archive"
+check sparc "$archive"
+if [ "$status" -eq 2 ] && [[ $out == *"unknown platform"* ]]; then
+    pass "unknown platform: usage error"
+else
+    fail "unknown platform: status $status, $out"
+fi
+
+# What --run finds: the static programs run nowhere but on Linux, so this is tried with scripts.
+altered $m "sed -i.old 's/exit 2/exit 0/' softes664-capture-agent; rm ./*.old"
+refused "a recorder that ends with 0" "softes664-capture-agent without arguments: status 0" --run $m "$archive"
+altered $m "sed -i.old 's/exit 2/exit 0/' scope-analyze; rm ./*.old"
+refused "an analyzer that ends with 0" "scope-analyze without arguments: status 0" --run $m "$archive"
+altered $m "sed -i.old 's/9.8.7/9.8.6/' softes664-scope; rm ./*.old"
+refused "another version" "softes664-scope --version: status 0, softes664-scope 9.8.6" --run $m "$archive"
+altered $m "sed -i.old 's/\"agent --check/\"agent --other/' softes664-scope; rm ./*.old"
+refused "a refused example" "softes664-scope agent --check: status 64" --run $m "$archive"
+
+# 3. a native build
+host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p') || true
 case $host in
 aarch64-apple-darwin) platform=macos-arm64 ;;
 x86_64-unknown-linux-gnu) platform=linux-x86_64 ;;
@@ -68,52 +240,20 @@ else
     name=softes664-scope-$version-$platform
     mkdir "$tmp/caller"
     set +e
-    (cd "$tmp/caller" && "$archive" "$host" dist >"$tmp/archive.out" 2>"$tmp/archive.err")
+    (cd "$tmp/caller" && "$archive_sh" "$host" dist >"$tmp/archive.out" 2>"$tmp/archive.err")
     status=$?
     set -e
     tarball=$tmp/caller/dist/$name.tar.gz
     if [ "$status" -eq 0 ] && [ -f "$tarball" ] && [ "$(cat "$tmp/archive.out")" = "$tarball" ]; then
         pass "archive $name.tar.gz in the caller's relative OUT_DIR"
+        run "$root/tools/check-archive.sh" --run "$platform" "$tarball"
+        if [ "$status" -eq 0 ] && [[ $out != *"not checked"* ]]; then
+            pass "check-archive.sh --run accepts it"
+        else
+            fail "check-archive.sh --run: status $status, $out"
+        fi
     else
         fail "native archive: status $status, $(tail -n 20 "$tmp/archive.err"), out: $(cat "$tmp/archive.out")"
-    fi
-    if [ -f "$tarball" ]; then
-        if (cd "$tmp/caller/dist" && shasum -a 256 -c SHA256SUMS >/dev/null); then
-            pass "SHA256SUMS verifies"
-        else
-            fail "SHA256SUMS does not verify"
-        fi
-        listing=$(tar -tzf "$tarball" | LC_ALL=C sort)
-        expected=$(printf '%s/\n' "$name"
-            for f in LICENSE NOTICE README.txt THIRD-PARTY-LICENSES.html THIRD-PARTY-NOTICES.md softes664-scope; do
-                echo "$name/$f"
-            done | LC_ALL=C sort)
-        if [ "$listing" = "$expected" ]; then pass "the expected files, nothing else"; else fail "files: $listing"; fi
-        verbose=$(tar --numeric-owner -tvzf "$tarball")
-        bad=$(printf '%s\n' "$verbose" | awk '
-            $NF ~ /\/$/ { next }
-            {
-                mode = $1
-                want = ($NF ~ /\/softes664-scope$/) ? "-rwxr-xr-x" : "-rw-r--r--"
-                owner = ($2 == "0/0") || ($3 == "0" && $4 == "0")
-                if (mode != want || !owner) print
-            }')
-        if [ -z "$bad" ]; then pass "modes 755/644, owner 0"; else fail "modes or owner: $bad"; fi
-        user=$(id -un)
-        if [[ $verbose != *"$user"* ]]; then pass "no local user name"; else fail "the archive names the local user"; fi
-        mkdir "$tmp/unpacked"
-        tar -xzf "$tarball" -C "$tmp/unpacked"
-        bin=$tmp/unpacked/$name/softes664-scope
-        if strings -a "$bin" | grep -E '/(Users|home)/[A-Za-z0-9]' >/dev/null; then
-            fail "the binary names a home path"
-        else
-            pass "the binary names no home path"
-        fi
-        if "$bin" --version >/dev/null && "$bin" info "$root/tests/data/sabre_tx100.scope.pcapng" >/dev/null; then
-            pass "the packed binary runs --version and info"
-        else
-            fail "the packed binary does not run"
-        fi
     fi
 fi
 

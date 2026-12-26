@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "scope-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "scope-decode",
  "serde_json",
@@ -3248,12 +3248,13 @@ dependencies = [
 
 [[package]]
 name = "scope-file"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "scope-core",
  "scope-decode",
  "serde",
  "serde_json",
+ "softes664-capture-agent",
  "tempfile",
  "toml",
 ]
@@ -3535,8 +3536,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "softes664-scope"
+name = "softes664-capture-agent"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "softes664-scope"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "base64",
@@ -3558,6 +3568,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
+ "softes664-capture-agent",
  "tempfile",
  "toml",
 ]

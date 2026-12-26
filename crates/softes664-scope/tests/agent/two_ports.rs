@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Two ports into one file: interfaces, port MACs, a port that fails or ends, a stream still
-//! open after the stop, and no tcpdump left behind a killed agent.
+//! Two ports into one file: interfaces, port MACs, a port that fails or ends, and no recorder left
+//! behind a killed agent.
 
 use super::*;
 
@@ -81,15 +81,13 @@ fn port_mac_from_sysfs_is_in_its_interface_block() {
 
 #[test]
 fn two_ports_one_fails_to_start_refuses_the_whole_start() {
-    let env = Env::new("pa=idle;pb=fail_start");
+    let env = Env::new("pa=idle;pb=refuse:busy");
     let (_server, mut a) = env.client();
-    // A filter unique to this test marks its guards and fakes in the process list.
-    let token = format!("port {}", env.dir.path().display());
-    let msg = error_msg(a.cmd(&start_line_marked(&["pa", "pb"], &token)), "start");
-    assert!(msg.contains("pb") && msg.contains("exited"), "{msg}");
+    let msg = error_msg(a.cmd(&start_line(&["pa", "pb"])), "start");
+    assert!(msg == "port pb: the recorder refused: busy", "{msg}");
     assert!(env.files().is_empty(), "{:?}", env.files());
-    // pa's child was stopped before the refusal: no guard or fake with the token is left.
-    let left = processes_with(&token);
+    // pa's child was stopped before the refusal: no guard or recorder of this test is left.
+    let left = env.recorders();
     assert!(left.is_empty(), "{left:?}");
     // Nothing runs, a new capture of pa starts.
     let msg = error_msg(a.cmd(&stop_line(OTHER)), "stop");
@@ -100,7 +98,7 @@ fn two_ports_one_fails_to_start_refuses_the_whole_start() {
     assert_eq!(
         drops["pa"],
         Some(0),
-        "pa's summary came, it was stopped by SIGINT"
+        "pa's totals came, it was stopped in order"
     );
 }
 
@@ -129,12 +127,11 @@ fn two_ports_one_exits_the_other_goes_on() {
     assert_eq!(counts, [2240, 100]);
 }
 
-/// A port that ends right after its header while the start still waits for another port: the
-/// start succeeds and the ended port is reported afterwards (was a race in the test above: under
-/// load `pb` ended before `pa`'s header came, and the start failed).
+/// A port that ends right after it began while the start still waits for another port: the start
+/// succeeds and the ended port is reported afterwards.
 #[test]
 fn port_ending_during_the_start_does_not_fail_it() {
-    let env = Env::new("pa=header_delay:400;pb=net:B,exit_after:0");
+    let env = Env::new("pa=setup_ms:400;pb=net:B,exit_after:0");
     let (_server, mut a) = env.client();
     let file = started_file(a.cmd(&start_line(&["pa", "pb"])));
     let msg = a.error();
@@ -158,11 +155,8 @@ fn two_ports_one_ignores_sigint_and_is_killed_at_stop() {
     let t0 = Instant::now();
     let proto::Totals { frames, drops, .. } = a.stop(&file).totals;
     let took = t0.elapsed();
-    assert!(
-        took >= Duration::from_secs(5),
-        "pb killed after 5 s: {took:?}"
-    );
-    assert!(took < Duration::from_secs(14), "{took:?}");
+    assert!(took >= KILL, "pb killed: {took:?}");
+    assert!(took < KILL + Duration::from_secs(3), "{took:?}");
     assert_eq!((frames["pa"], frames["pb"]), (0, 0));
     assert_eq!((drops["pa"], drops["pb"]), (Some(0), None));
 
@@ -175,113 +169,26 @@ fn two_ports_one_ignores_sigint_and_is_killed_at_stop() {
     assert_eq!(run.channels.len(), 2);
 }
 
-/// A stream that stays open after the stop (here a process holding tcpdump's pipe; a stalled
-/// disk holding the reader does the same) could still bring frames: the stop does not finish the
-/// file without them, it fails and sets the file aside.
-#[test]
-fn a_stream_still_open_after_the_stop_fails_it() {
-    let env = Env::new("pa=idle;pb=idle,hold_stdout:40");
-    env.set_sys("pa", "card", AUTO);
-    let (_server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["pa", "pb"])));
-    let msg = error_msg(a.cmd(&stop_line(&file)), "stop");
-    assert!(
-        msg.contains("port pb did not end") && msg.contains(&format!("{file}.failed")),
-        "{msg}"
-    );
-    assert_eq!(env.card("pa"), AUTO, "put back all the same");
-    assert!(env.captures().join(format!("{file}.failed")).exists());
-    assert!(!env.captures().join(&file).exists());
-    let failed = proto::Finished {
-        file: file.clone(),
-        end_system: "es-2".into(),
-        outcome: proto::Outcome::Failed {
-            error: msg,
-            kept: false,
-        },
-    };
-    assert_eq!(
-        a.cmd(r#"{"cmd":"status"}"#),
-        Event::Status {
-            captures: Vec::new(),
-            last: vec![failed],
-            reservations: Vec::new(),
-        }
-    );
-    assert_eq!(env.files(), [format!("{file}.failed")]);
-    // Not offered for a fetch, and the agent goes on.
-    assert_eq!(
-        a.cmd(r#"{"cmd":"files"}"#),
-        Event::Files { files: Vec::new() }
-    );
-}
-
-/// A start that fails (no header on `pa` within 3 s) while `pb`'s stream stays open after the
-/// stop of its tcpdump: the refusal still comes within the stop limit (the writer is given up,
-/// not waited for), the partial file is removed and the agent ends at a signal.
-#[test]
-fn a_failed_start_with_a_stream_still_open_is_answered() {
-    let env = Env::new("pa=no_header;pb=idle,hold_stdout:40");
-    let (mut server, mut a) = env.client();
-    let t0 = Instant::now();
-    let msg = error_msg(a.cmd(&start_line(&["pa", "pb"])), "start");
-    let took = t0.elapsed();
-    assert!(msg.contains("port pa") && msg.contains("3 s"), "{msg}");
-    // 3 s to the refusal, 8 s for the streams to end.
-    assert!(took < Duration::from_secs(14), "{took:?}");
-    assert!(env.files().is_empty(), "{:?}", env.files());
-    let t0 = Instant::now();
-    assert_eq!(server.terminate().code(), Some(0));
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
-}
-
-/// Command lines of the running processes that contain `token`.
-fn processes_with(token: &str) -> Vec<String> {
-    let ps = Command::new("ps")
-        .args(["-axww", "-o", "pid=,command="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&ps.stdout)
-        .lines()
-        .filter(|l| l.contains(token))
-        .map(str::to_string)
-        .collect()
-}
-
-/// A `start` of `ports` whose filter is `token`, so its guards and fakes can be found by `ps`.
-fn start_line_marked(ports: &[&str], token: &str) -> String {
-    start_line(ports).replacen(
-        r#""cmd":"start","#,
-        &format!(r#""cmd":"start","filter":"{token}","#),
-        1,
-    )
-}
-
 /// SIGKILL of the agent: the guard notices (Linux: parent death signal; every Unix: its parent
-/// pid changes) and stops the fake tcpdump.
+/// pid changes) and stops the recorder.
 #[test]
-fn killed_agent_leaves_no_tcpdump() {
+fn killed_agent_leaves_no_recorder() {
     let env = Env::new("killp=idle");
-    let token = format!("port {}", env.dir.path().display());
     let (mut server, mut a) = env.client();
-    started_file(a.cmd(&start_line_marked(&["killp"], &token)));
-    let fakes = || -> Vec<String> {
-        processes_with(&token)
-            .into_iter()
-            .filter(|l| l.contains("fake_tcpdump -i killp"))
-            .collect()
-    };
+    started_file(a.cmd(&start_line(&["killp"])));
+    let fakes = || env.recorders();
     assert_eq!(
         fakes().len(),
         2,
-        "one guard and one fake run: {:?}",
+        "one guard and one recorder run: {:?}",
         fakes()
     );
+    let file = env.files().into_iter().find(|f| f.starts_with('.'));
     // Only the agent, not its group.
     server.child.kill().unwrap();
-    let t0 = Instant::now();
-    while !fakes().is_empty() {
-        assert!(t0.elapsed() < Duration::from_secs(6), "left: {:?}", fakes());
-        thread::sleep(Duration::from_millis(50));
-    }
+    until("the end of guard and recorder", || {
+        fakes().is_empty().then_some(())
+    });
+    // it was asked to end, not killed
+    assert!(has_totals(&env, &file.expect("the recorder's file")));
 }

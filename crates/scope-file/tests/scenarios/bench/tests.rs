@@ -10,7 +10,8 @@ use scope_core::text::MINUS;
 use scope_file::pcapng::{self, Capture, Writer};
 
 /// Writes the synthetic capture of `e` as its bench capture `ID/ID.bench.scope.pcapng` in folder
-/// `out`, with `ID/version` and its interfaces renamed, each frame's stamp through `edit`
+/// `out`, with `ID/version`, its interfaces renamed and a drop on each that carries a network with a
+/// damaged frame, as the recorder counts it, each frame's stamp through `edit`
 /// (channel, frame index, stamp; `None` leaves the frame out); returns the capture's path.
 fn write_bench(out: &Path, e: &Entry, edit: impl Fn(usize, usize, i64) -> Option<i64>) -> PathBuf {
     write_changed(out, e, |_| (), edit)
@@ -26,6 +27,9 @@ fn write_changed(
     let f = e.scenario.frames().unwrap();
     let bytes = scenario::write_capture(Vec::new(), e, &f).unwrap();
     let mut cap = pcapng::read(&bytes).unwrap();
+    let damaged = |net| f.planned.iter().any(|p| p.net == net && p.bad_fcs);
+    // Interface 0 carries A's frames, whatever network it is set as.
+    cap.stats.as_mut().unwrap().drops = [Net::A, Net::B].map(|n| u64::from(damaged(n))).to_vec();
     change(&mut cap);
     let dir = out.join(&e.id);
     fs::create_dir_all(&dir).unwrap();
@@ -345,6 +349,37 @@ fn one_failure(dir: &Path, entry: &Entry) -> String {
     r.failed[0].clone()
 }
 
+/// The agent records whatever reaches a port: a frame to another destination, which no scenario
+/// sends, is not compared, wherever it lies in the capture.
+#[test]
+fn other_traffic_is_left_out() {
+    let e = by_id("FS-02");
+    let dir = tempfile::tempdir().unwrap();
+    let add = |cap: &mut Capture| {
+        for ch in &mut cap.channels {
+            let mut with_others = RawChannel {
+                mac: ch.mac,
+                clock: ch.clock,
+                ..RawChannel::new(&ch.iface, ch.net)
+            };
+            for (k, (&stamp, r)) in ch.stamps.iter().zip(&ch.ranges).enumerate() {
+                let sent = &ch.data[r.clone()];
+                if k % 100 == 0 {
+                    let mut other = sent.to_vec();
+                    other[..6].copy_from_slice(&[0x01, 0x80, 0xC2, 0, 0, 0x0E]);
+                    with_others.push(stamp - 1, &other);
+                }
+                with_others.push(stamp, sent);
+            }
+            with_others.push(ch.stamps[0] + 1, &[3, 0, 0]);
+            *ch = with_others;
+        }
+    };
+    write_changed(dir.path(), &e, add, |_, _, s| Some(s));
+    let r = bench_check(Some(dir.path().as_os_str()), std::slice::from_ref(&e)).unwrap();
+    assert_eq!(r.equal, ["FS-02"], "{}", r.text());
+}
+
 #[test]
 fn a_bad_fcs_frame_the_sender_did_not_send_fails_naming_it() {
     let e = by_id("FS-26");
@@ -404,6 +439,91 @@ fn a_bad_fcs_frame_without_a_whole_log_fails_naming_it() {
         m.contains("VL 17 SN ") && m.contains("FS-26.A.txs.log"),
         "{m}"
     );
+}
+
+/// The result of [`compare`] for `e` captured with `drops` on the interface that carries A's frames
+/// and on the one that carries B's; `None` leaves the counts out.
+fn with_drops(e: &Entry, drops: Option<[u64; 2]>) -> Result<(), String> {
+    let run = changed_run(e, |cap| {
+        cap.stats.as_mut().unwrap().drops = drops.map_or(Vec::new(), |d| d.to_vec());
+    });
+    compare(e, &run)
+}
+
+#[test]
+fn a_damaged_frame_is_a_drop_on_its_network_and_on_no_other() {
+    let e = by_id("FS-26");
+    for drops in [[1, 0], [3, 0]] {
+        with_drops(&e, Some(drops)).unwrap_or_else(|err| panic!("{drops:?}: {err}"));
+    }
+    for (drops, why) in [
+        ([0, 0], "port0 counted no drop"),
+        ([0, 1], "port0 counted no drop"),
+        ([0, 1], "bench only: drops "),
+        ([1, 1], "bench only: drops "),
+        ([1, 30], "bench only: drops "),
+    ] {
+        let err = with_drops(&e, Some(drops)).unwrap_err();
+        assert!(err.contains(why), "{drops:?}: {err}");
+    }
+}
+
+#[test]
+fn a_drop_without_a_damaged_frame_fails() {
+    let e = by_id("FS-02");
+    with_drops(&e, Some([0, 0])).unwrap();
+    for drops in [[1, 0], [0, 1]] {
+        let err = with_drops(&e, Some(drops)).unwrap_err();
+        assert!(err.contains("bench only: drops "), "{drops:?}: {err}");
+    }
+}
+
+#[test]
+fn unknown_drops_fail_with_and_without_a_damaged_frame() {
+    for id in ["FS-02", "FS-26"] {
+        let err = with_drops(&by_id(id), None).unwrap_err();
+        assert!(err.contains("bench only: drops_unknown "), "{id}: {err}");
+    }
+}
+
+#[test]
+fn damaged_frames_on_both_networks_are_drops_on_both() {
+    let bad = |net| Fault::FcsBad {
+        net,
+        vl: 17,
+        nth: 20,
+    };
+    let e = with_faults("FS-26", vec![bad(Nets::A), bad(Nets::B)]);
+    let synth = synthetic_identities(&e);
+    assert!(!synth.iter().any(|((key, _), _)| *key == "drops"));
+    with_drops(&e, Some([1, 2])).unwrap();
+    for (drops, why) in [([1, 0], "port1"), ([0, 1], "port0")] {
+        let err = with_drops(&e, Some(drops)).unwrap_err();
+        assert!(err.contains(&format!("{why} counted no drop")), "{err}");
+    }
+}
+
+#[test]
+fn with_swapped_ports_the_drop_is_on_the_port_that_carries_the_frame() {
+    let mut e = by_id("FS-26");
+    e.swap_ports = true;
+    with_drops(&e, Some([1, 0])).unwrap();
+    let err = with_drops(&e, Some([0, 1])).unwrap_err();
+    assert!(err.contains("port0 counted no drop"), "{err}");
+    assert!(err.contains("bench only: drops "), "{err}");
+}
+
+#[test]
+fn a_frame_lost_beside_a_damaged_one_fails() {
+    // The drops alone do not tell the two apart.
+    let e = by_id("FS-26");
+    let dir = tempfile::tempdir().unwrap();
+    let two = |cap: &mut Capture| cap.stats.as_mut().unwrap().drops = vec![2, 0];
+    let path = write_changed(dir.path(), &e, two, |c, k, s| {
+        ((c, k) != (0, 50)).then_some(s)
+    });
+    let err = compare(&e, &scope_file::open(&path).unwrap()).unwrap_err();
+    assert!(err.contains("frame 50 differs"), "{err}");
 }
 
 #[test]

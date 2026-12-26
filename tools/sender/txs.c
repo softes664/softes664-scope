@@ -8,6 +8,16 @@
  *   txs --tai-offset
  *       prints CLOCK_TAI - CLOCK_REALTIME in whole seconds (0 when the kernel's TAI offset is
  *       unset).
+ *   txs --set-tai-offset SECONDS
+ *       sets the kernel's TAI offset (0 to 100000): CLOCK_TAI moves, CLOCK_REALTIME does not.
+ *   txs --clock-rate
+ *       prints the rate of the system clock as the kernel has it, two numbers: the tick (us) and
+ *       the frequency (2^-16 ppm).
+ *   txs --set-clock-rate TICK FREQUENCY
+ *       sets both, as --clock-rate prints them.
+ *   txs --drop-slew
+ *       makes the kernel drop what it has yet to slew out of an offset that a time service gave it;
+ *       the rate stays.
  *   txs IF FILE T0_TAI_NS LOG
  *       sends the frames of FILE (schedule file version 1, docs/fault-scenarios.md) out of IF;
  *       frame k leaves at T0_TAI_NS + its planned time (CLOCK_TAI, ns). Writes one line per frame
@@ -19,7 +29,8 @@
  * (tools/sender/setup.sh sets the qdiscs up and makes the port clock TAI). A frame whose flags say
  * it ends with its own FCS goes out of a second socket with SO_NOFCS. The port's hardware TX
  * stamping is turned on for the run and its old setting put back at exit, also on SIGINT, SIGTERM
- * and SIGHUP. A reader of stdout or stderr that is gone (a dropped ssh) does not end it.
+ * and SIGHUP; when it is on already, txs changes nothing on the port. A reader of stdout or stderr
+ * that is gone (a dropped ssh) does not end it.
  *
  * Exit codes: 0 every frame handed over and none dropped by the qdisc; 1 a frame not sent or
  * dropped, or the run stopped by a signal; 2 wrong arguments, a bad schedule file, a T0 in the
@@ -44,6 +55,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/timex.h>
 
 #include <linux/errqueue.h>
 #include <linux/if_packet.h>
@@ -65,6 +77,11 @@
 #define TXS_ERRORS_SHOWN 10
 
 #define NS_PER_S 1000000000ull
+
+/* The largest TAI offset the kernel takes; it ignores a larger one without an error. */
+#define TXS_MAX_TAI_OFFSET 100000
+/* The largest frequency the kernel takes, 500 ppm; it cuts a larger one without an error. */
+#define TXS_MAX_FREQUENCY (500L << 16)
 
 enum frame_state { FRAME_NOT_SENT = 0, FRAME_SENT, FRAME_NOFCS };
 
@@ -122,6 +139,88 @@ static int print_tai_offset(void)
     return 0;
 }
 
+static int set_tai_offset(const char *text)
+{
+    uint64_t seconds;
+    if (sch_parse_ns(text, &seconds) != 0 || seconds > TXS_MAX_TAI_OFFSET) {
+        fprintf(stderr, "txs: %s is not an offset in s\n", text);
+        return 2;
+    }
+    struct timex t;
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_TAI;
+    t.constant = (long)seconds;
+    if (adjtimex(&t) < 0) {
+        perror("txs: adjtimex");
+        return 3;
+    }
+    return 0;
+}
+
+static int print_clock_rate(void)
+{
+    struct timex t;
+    memset(&t, 0, sizeof t);
+    if (adjtimex(&t) < 0) {
+        perror("txs: adjtimex");
+        return 3;
+    }
+    printf("%ld %ld\n", (long)t.tick, (long)t.freq);
+    return 0;
+}
+
+/* Reads a decimal number with its sign; -1 when `text` is none. */
+static int parse_long(const char *text, long *value)
+{
+    char *end;
+    errno = 0;
+    *value = strtol(text, &end, 10);
+    return errno == 0 && end != text && *end == '\0' ? 0 : -1;
+}
+
+static int set_clock_rate(const char *tick_text, const char *frequency_text)
+{
+    long tick, frequency;
+    /* The kernel refuses a tick that is more than 10 % off. */
+    long hz = sysconf(_SC_CLK_TCK);
+    if (parse_long(tick_text, &tick) != 0 || parse_long(frequency_text, &frequency) != 0 ||
+        hz <= 0 || tick < 900000 / hz || tick > 1100000 / hz || frequency > TXS_MAX_FREQUENCY ||
+        frequency < -TXS_MAX_FREQUENCY) {
+        fprintf(stderr, "txs: %s %s is not a rate of the system clock\n", tick_text,
+                frequency_text);
+        return 2;
+    }
+    struct timex t;
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_TICK | ADJ_FREQUENCY;
+    t.tick = tick;
+    t.freq = frequency;
+    if (adjtimex(&t) < 0) {
+        perror("txs: adjtimex");
+        return 3;
+    }
+    return 0;
+}
+
+/* An offset of 0 replaces the rest of the last one and leaves the frequency (ntp_update_offset in
+ * kernel/time/ntp.c). The kernel takes it only while its PLL is on, as systemd-timesyncd leaves
+ * it. */
+static int drop_slew(void)
+{
+    struct timex t;
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_OFFSET;
+    if (adjtimex(&t) < 0) {
+        perror("txs: adjtimex");
+        return 3;
+    }
+    if (t.offset != 0) {
+        fprintf(stderr, "txs: the kernel still slews the system clock by %ld %s\n", (long)t.offset,
+                (t.status & STA_NANO) != 0 ? "ns" : "us");
+    }
+    return 0;
+}
+
 /* Port hardware time stamping: get (SIOCGHWTSTAMP) or set (SIOCSHWTSTAMP) its configuration. */
 static int hwts(int fd, const char *ifname, unsigned long req, struct hwtstamp_config *c)
 {
@@ -132,7 +231,9 @@ static int hwts(int fd, const char *ifname, unsigned long req, struct hwtstamp_c
     return ioctl(fd, req, &ifr);
 }
 
-/* Turns TX stamping on, keeping the receive filter; `old` gets the setting to put back. */
+/* Turns TX stamping on, keeping the receive filter; `old` gets the setting to put back. When it is
+ * on already the port is left alone, then and at the end: a change of its setting could disturb a
+ * recording beside this run. */
 static int hwts_on(int fd, const char *ifname, struct hwtstamp_config *old)
 {
     memset(old, 0, sizeof *old);
@@ -140,6 +241,9 @@ static int hwts_on(int fd, const char *ifname, struct hwtstamp_config *old)
         fprintf(stderr, "txs: %s: cannot read its hardware stamping: %s\n", ifname,
                 strerror(errno));
         return -1;
+    }
+    if (old->tx_type == HWTSTAMP_TX_ON) {
+        return 0;
     }
     struct hwtstamp_config on = *old;
     on.tx_type = HWTSTAMP_TX_ON;
@@ -473,7 +577,8 @@ static int send_file(char **argv)
     if (code == 0) {
         realtime();
         run_schedule(&r);
-        if (hwts(r.sock[0].fd, r.ifname, SIOCSHWTSTAMP, &old) != 0) {
+        if (old.tx_type != HWTSTAMP_TX_ON &&
+            hwts(r.sock[0].fd, r.ifname, SIOCSHWTSTAMP, &old) != 0) {
             fprintf(stderr, "txs: %s: its hardware stamping setting could not be put back: %s\n",
                     r.ifname, strerror(errno));
         }
@@ -509,8 +614,23 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--tai-offset") == 0) {
         return print_tai_offset();
     }
+    if (argc == 3 && strcmp(argv[1], "--set-tai-offset") == 0) {
+        return set_tai_offset(argv[2]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--clock-rate") == 0) {
+        return print_clock_rate();
+    }
+    if (argc == 4 && strcmp(argv[1], "--set-clock-rate") == 0) {
+        return set_clock_rate(argv[2], argv[3]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--drop-slew") == 0) {
+        return drop_slew();
+    }
     if (argc != 5) {
-        fprintf(stderr, "usage: txs --tai-offset | txs IF FILE T0_TAI_NS LOG\n");
+        fprintf(stderr, "usage: txs --tai-offset | txs --set-tai-offset SECONDS |"
+                        " txs --clock-rate | txs --set-clock-rate TICK FREQUENCY |"
+                        " txs --drop-slew |"
+                        " txs IF FILE T0_TAI_NS LOG\n");
         return 2;
     }
     return send_file(argv);

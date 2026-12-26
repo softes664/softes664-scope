@@ -11,7 +11,7 @@ use egui::{
     WidgetInfo,
 };
 
-use super::App;
+use super::{App, PANEL_LINE_H};
 use crate::gui::palette as pal;
 use crate::gui::timeline::{self as tl, Shown};
 
@@ -21,6 +21,10 @@ const WORD: &str = "Legend";
 const TEXT_SIZE: f32 = 12.0;
 /// Height of the line, px.
 const LINE_H: f32 = 20.0;
+/// Space around the line, px.
+pub(super) const LINE_PAD: i8 = 10;
+/// Height of the legend's panel: the line, the space around it and the panel's line, px.
+pub(super) const PANEL_H: f32 = LINE_H + 2.0 * LINE_PAD as f32 + PANEL_LINE_H;
 /// Space between the word and the first mark and between two marks, px.
 const MARK_GAP: f32 = 14.0;
 /// Size of most marks, px.

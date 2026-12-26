@@ -311,6 +311,20 @@ fn several_faults_are_told_one_after_the_other() {
     assert_eq!(lines, expected.concat());
 }
 
+/// A start that fails for no port: its cards have their own lines there too.
+#[test]
+fn a_failed_start_tells_the_cards_apart() {
+    let why = "the disk is full; port eth2: not switched off again: No such device (os error 19)";
+    let told = card("switch off network card eth2", "No such device.");
+    let expected = [&[Line::error("The disk is full.")], &told[..]].concat();
+    assert_eq!(start_failed(why), expected);
+    let other = "the disk is full; try again";
+    assert_eq!(
+        start_failed(other),
+        [Line::error("The disk is full; try again.")]
+    );
+}
+
 /// The agent's text is shown as it came, only without the file, which the dialog speaks of itself.
 #[test]
 fn a_card_left_in_other_words_is_not_lost() {
@@ -369,6 +383,7 @@ fn a_file_that_was_not_copied_stays() {
             Error::Agent {
                 cmd: "fetch".into(),
                 msg: "f: Permission denied".into(),
+                refused: None,
             },
             true,
             &["The file was not copied.", "f: Permission denied."],
@@ -388,8 +403,9 @@ fn a_file_that_was_not_copied_stays() {
         ),
     ] {
         assert_eq!(texts_of(&not_copied(&e, Vec::new(), again)), texts);
-        let card = error("A card.");
-        let both = [texts, &["A card."]].concat();
+        // the fault comes first
+        let card = vec![Line::error("A card."), Line::note("Its cause.")];
+        let both = [&["A card.", "Its cause."], texts].concat();
         assert_eq!(texts_of(&not_copied(&e, card, again)), both);
     }
 }

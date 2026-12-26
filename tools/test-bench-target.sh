@@ -77,12 +77,13 @@ expect_target "SCOPE_BENCH wins" env-user@env-host
 SCOPE_BENCH= resolve
 expect_target "empty SCOPE_BENCH ignored" file-user@file-host
 
-# deploy-agent.sh with a binary given, without an argument and with one
+# deploy-agent.sh with all files given, without an argument and with one
 : >"$tmp/agent"
 : >"$tmp/agent.toml"
 deploy() {
     run env SCOPE_SSH="$tmp/bin/ssh" SCOPE_SCP="$tmp/bin/scp" SCOPE_AGENT_CONFIG="$tmp/agent.toml" \
-        "$@" "$fake/tools/deploy-agent.sh"
+        SCOPE_RECORDER_BIN="$tmp/agent" SCOPE_RECORDER_CONFIG="$tmp/agent" "$@" \
+        "$fake/tools/deploy-agent.sh"
 }
 deploy SCOPE_AGENT_BIN="$tmp/agent" SCOPE_BENCH=env-user@env-host
 if [ "$status" -eq 0 ] && grep -q '^ssh -o BatchMode=yes env-user@env-host ' "$log" &&
@@ -92,6 +93,7 @@ else
     fail "deploy-agent with SCOPE_BENCH: status $status, $out, calls: $(cat "$log")"
 fi
 run env SCOPE_SSH="$tmp/bin/ssh" SCOPE_SCP="$tmp/bin/scp" SCOPE_AGENT_CONFIG="$tmp/agent.toml" \
+    SCOPE_RECORDER_BIN="$tmp/agent" SCOPE_RECORDER_CONFIG="$tmp/agent" \
     SCOPE_AGENT_BIN="$tmp/agent" "$fake/tools/deploy-agent.sh" arg-user@arg-host
 if [ "$status" -eq 0 ] && grep -q '^ssh -o BatchMode=yes arg-user@arg-host ' "$log"; then
     pass "deploy-agent argument wins"
@@ -99,7 +101,7 @@ else
     fail "deploy-agent with an argument: status $status, $out, calls: $(cat "$log")"
 fi
 
-# no target: both deploy scripts refuse before any build (cargo is on PATH, no binary is given)
+# no target: both deploy scripts refuse before any build (cargo is on PATH, no agent is given)
 # or remote call
 rm "$fake/bench/bench.toml"
 deploy
@@ -107,11 +109,11 @@ expect_none "deploy-agent without a target refused before any build"
 run "$fake/tools/deploy-disk-full-check.sh"
 expect_none "deploy-disk-full-check without a target refused before any build"
 
-# deploy-disk-full-check.sh builds the fake tcpdump and copies it to the resolved target
+# deploy-disk-full-check.sh builds the stand-in recorder and copies it to the resolved target
 SCOPE_BENCH=env-user@env-host run "$fake/tools/deploy-disk-full-check.sh"
-if [ "$status" -eq 0 ] && grep -q '^cargo zigbuild .*--example fake_tcpdump' "$log" &&
+if [ "$status" -eq 0 ] && grep -q '^cargo zigbuild .*--example fake_recorder' "$log" &&
     grep -q '^ssh -o BatchMode=yes env-user@env-host ' "$log" &&
-    grep -q "^scp -o BatchMode=yes $tmp/target/.*fake_tcpdump .* env-user@env-host:work/scope/test/" "$log"; then
+    grep -q "^scp -o BatchMode=yes $tmp/target/.*fake_recorder .* env-user@env-host:work/scope/test/" "$log"; then
     pass "deploy-disk-full-check builds and copies to SCOPE_BENCH"
 else
     fail "deploy-disk-full-check: status $status, $out, calls: $(cat "$log")"

@@ -11,10 +11,21 @@ use scope_core::layout::{self, field_at};
 use scope_core::query::Target;
 
 use super::reveal::Reveal;
-use super::{App, FieldReveal, LABEL_RADIUS, filled};
+use super::{App, FieldReveal, LABEL_RADIUS, MINIMAP_PANEL_H, PANEL_LINE_H, filled, legend};
 use crate::gui::details;
 use crate::gui::palette as pal;
+use crate::gui::timeline as tl;
 
+/// Height of the details panel when it is first opened, px.
+pub(super) const FIRST_H: f32 = 240.0;
+/// Least height of the details panel, px, except in a window too low for it ([`most_height`]).
+pub(super) const LEAST_H: f32 = 120.0;
+/// Space above and below the contents of the details panel, px.
+pub(super) const PAD_Y: i8 = 8;
+/// Width of the details panel's outline, px.
+pub(super) const OUTLINE: f32 = 1.0;
+/// Height of the details panel with its title row alone, px.
+const TITLE_H: f32 = CLOSE_PX + 2.0 * (PAD_Y as f32 + OUTLINE) + PANEL_LINE_H;
 /// Width of the field list beside the frame details, px.
 const FIELDS_PANEL_W: f32 = 400.0;
 /// Narrowest field tree, px: below it the dump gives way and scrolls sideways.
@@ -23,6 +34,15 @@ const TREE_MIN_W: f32 = 200.0;
 pub(super) const CLOSE_PX: f32 = 28.0;
 /// Gap between the three columns of the details panel, px.
 const DETAILS_GAP: f32 = 24.0;
+
+/// Greatest height of the details panel in the height `room` that the bars above leave, px: the
+/// legend, the overview, the time axis and one channel row keep theirs. In less room the timeline
+/// gives way first, down to [`LEAST_H`] of the panel, then the panel, down to its title row.
+pub(super) fn most_height(room: f32) -> f32 {
+    let beside_timeline = room - legend::PANEL_H - MINIMAP_PANEL_H;
+    let most = beside_timeline - tl::AXIS_H - tl::CHANNEL_ROW_H;
+    most.max(LEAST_H.min(beside_timeline)).max(TITLE_H)
+}
 
 impl App {
     /// Fields of the selected frame, its field tree and its dump; × closes the panel. A click
@@ -68,6 +88,11 @@ impl App {
             ui,
             sel.map(|(c, f)| details::title(&doc.run.channels[c], f)),
         );
+        // egui moves a panel whose contents are higher than it: the height of what is under the
+        // title row is not reported, so in a very low panel it is cut and the row stays
+        let rest = ui.available_rect_before_wrap();
+        let panel = ui;
+        let ui = &mut panel.new_child(egui::UiBuilder::new().max_rect(rest));
         ui.separator();
         let Some((c, f)) = sel else {
             ui.label(
@@ -91,6 +116,7 @@ impl App {
         let mut field_sel = self.field_sel;
         let mut reveal = self.field_reveal.take();
         let mut settled = true;
+        // the columns scroll in any height, and the dump's title is never wrapped
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = DETAILS_GAP;
             // solid bars take their own strip instead of floating over the last row
@@ -109,13 +135,15 @@ impl App {
                             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                         )
                         .auto_shrink([false, false])
+                        .min_scrolled_height(0.0)
                         .show(ui, |ui| {
                             settled &= field_tree(ui, &marks, &mut field_sel, &mut reveal);
                         });
                 },
             );
             ui.vertical(|ui| {
-                ui.label(RichText::new("Bytes (no FCS)").color(pal::TEXT_DIM));
+                let title = RichText::new("Bytes (no FCS)").color(pal::TEXT_DIM);
+                ui.add(egui::Label::new(title).extend());
                 egui::Frame::new()
                     .fill(pal::BG)
                     .stroke(Stroke::new(1.0, pal::BORDER))
@@ -127,12 +155,16 @@ impl App {
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                             )
                             .auto_shrink([false, false])
+                            .min_scrolled_height(0.0)
                             .show(ui, |ui| {
                                 settled &= dump(ui, bytes, &marks, &mut field_sel, &mut reveal);
                             });
                     });
             });
         });
+        // in a narrow window the columns reach past its right edge, and the panel with them
+        panel.expand_to_include_x(ui.min_rect().right());
+        panel.expand_to_include_y(panel.max_rect().bottom());
         if settled {
             self.fields_shown = Some((c, f));
         }
@@ -193,6 +225,7 @@ fn fields_column(ui: &mut egui::Ui, fields: &[details::Field], mut to_red: bool)
                 .id_salt("details-fields-scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
                 .show(ui, |ui| {
                     egui::Grid::new("details-fields")
                         .num_columns(2)
@@ -466,5 +499,26 @@ fn outline_selection(
     for outline in hex.into_iter().chain(ascii) {
         ui.painter()
             .rect_stroke(outline, 0.0, stroke, egui::StrokeKind::Outside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_greatest_height_leaves_the_parts_above_theirs() {
+        // legend 41, overview 33, time axis 28 and channel row 56 px; the panel's title row 47 px
+        for (room, most) in [
+            (767.0, 609.0),
+            (279.0, 121.0),
+            (278.0, 120.0),
+            (194.0, 120.0),
+            (131.0, 57.0),
+            (121.0, 47.0),
+            (0.0, 47.0),
+        ] {
+            assert!((most_height(room) - most).abs() < 0.01, "in {room} px");
+        }
     }
 }

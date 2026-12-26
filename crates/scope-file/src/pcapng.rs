@@ -7,6 +7,7 @@
 //! Written little-endian: SHB, `meta`, `table` (optional), one IDB per interface, EPBs, `stats`
 //! at the end. Every block is written and flushed whole, so an interrupted file stays readable up
 //! to its last block; the reader reads up to the last whole block and warns `FileTruncated`.
+//! [`Growing`] reads the capture recorder's file while it is written.
 
 use std::fmt;
 use std::fs::File;
@@ -16,6 +17,10 @@ use std::path::Path;
 use scope_core::model::{Meta, Net, RawChannel, Warning, WarningKind};
 
 use crate::blocks::{self, BlockError, Stats, pad4, u16_at, u32_at};
+
+mod growing;
+
+pub use growing::{Block, Growing, ISB, MAX_BLOCK_BYTES};
 
 /// Everything read from a pcapng file, ours or another program's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +73,26 @@ pub enum PcapngError {
     PacketBlock(u32),
     /// One of our custom blocks cannot be read.
     Block(BlockError),
+    /// The block at byte `at` gives a length that no block has or that [`Growing`] does not take.
+    Length {
+        /// Offset of the block.
+        at: u64,
+        /// The length it gives.
+        len: u32,
+    },
+    /// The two lengths of the block at byte `at` differ ([`Growing`] only).
+    Lengths {
+        /// Offset of the block.
+        at: u64,
+        /// The length at its start.
+        first: u32,
+        /// The length at its end.
+        last: u32,
+    },
+    /// A second interface ([`Growing`] only: the recorder describes one).
+    Interfaces,
+    /// A statistics block too short for its fields (offset of the block).
+    Statistics(u64),
 }
 
 impl fmt::Display for PcapngError {
@@ -96,6 +121,18 @@ impl fmt::Display for PcapngError {
                 "frames in a block type that is not read ({t}); save the capture as pcap"
             ),
             Self::Block(e) => e.fmt(f),
+            Self::Length { at, len } => {
+                write!(f, "pcapng block at byte {at}: a length of {len} bytes")
+            }
+            Self::Lengths { at, first, last } => write!(
+                f,
+                "pcapng block at byte {at}: its two lengths differ ({first} and {last})"
+            ),
+            Self::Interfaces => write!(f, "pcapng file with more than one interface"),
+            Self::Statistics(at) => write!(
+                f,
+                "pcapng statistics block at byte {at}: shorter than its fields"
+            ),
         }
     }
 }
@@ -127,6 +164,9 @@ const SHB_USERAPPL: u16 = 4;
 const IF_NAME: u16 = 2;
 const IF_MACADDR: u16 = 6;
 const IF_TSRESOL: u16 = 9;
+
+/// Bytes of the shortest block: its type and its two lengths.
+const MIN_BLOCK_LEN: usize = 12;
 
 /// Default `if_tsresol`: 10^-6 s.
 const TSRESOL_DEFAULT: u8 = 6;
@@ -188,8 +228,9 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
     while pos < data.len() {
         // A block that is not whole (or whose lengths disagree) ends the readable file.
         let whole = (pos + 8 <= data.len())
-            .then(|| u32_at(data, pos + 4) as usize)
-            .filter(|&len| len >= 12 && len.is_multiple_of(4) && len <= data.len() - pos)
+            .then(|| u32_at(data, pos + 4))
+            .and_then(block_len)
+            .filter(|&len| len <= data.len() - pos)
             .filter(|&len| u32_at(data, pos + len - 4) as usize == len);
         let Some(len) = whole else {
             let frames = cap.channels.iter().map(|c| c.stamps.len() as u64).sum();
@@ -207,20 +248,8 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
                 tsresol.push(res);
             }
             EPB => {
-                if body.len() < 20 {
-                    return Err(PcapngError::Epb(pos as u64));
-                }
-                let iface = u32_at(body, 0);
-                let i = iface as usize;
-                if i >= cap.channels.len() {
-                    return Err(PcapngError::Interface(iface));
-                }
-                let ts = u64::from(u32_at(body, 4)) << 32 | u64::from(u32_at(body, 8));
-                let caplen = u32_at(body, 12) as usize;
-                let Some(bytes) = body.get(20..20 + caplen) else {
-                    return Err(PcapngError::Epb(pos as u64));
-                };
-                cap.channels[i].push(stamp_ns(ts, tsresol[i]), bytes);
+                let p = packet(body, pos as u64, &tsresol)?;
+                cap.channels[p.iface].push(p.stamp_ns, p.bytes);
             }
             t @ (PB | SPB) => return Err(PcapngError::PacketBlock(t)),
             blocks::BLOCK_TYPE => {
@@ -248,9 +277,72 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
     Ok(cap)
 }
 
+/// The length field `len` of a block when a block can have it: with its type and both lengths, in
+/// whole 32-bit words.
+fn block_len(len: u32) -> Option<usize> {
+    let len = len as usize;
+    (len >= MIN_BLOCK_LEN && len.is_multiple_of(4)).then_some(len)
+}
+
+/// A frame as its Enhanced Packet Block holds it.
+struct Packet<'a> {
+    /// Its interface, one that is described.
+    iface: usize,
+    stamp_ns: i64,
+    bytes: &'a [u8],
+    /// Where the options begin in the body.
+    options_at: usize,
+}
+
+/// Reads the body of the Enhanced Packet Block at byte `at` of the file; `tsresol` holds the
+/// `if_tsresol` of each interface described so far.
+///
+/// # Errors
+/// `PcapngError::Epb` when the block is too short for its fields or its frame,
+/// `PcapngError::Interface` when its interface is not described.
+fn packet<'a>(body: &'a [u8], at: u64, tsresol: &[u8]) -> Result<Packet<'a>, PcapngError> {
+    if body.len() < 20 {
+        return Err(PcapngError::Epb(at));
+    }
+    let id = u32_at(body, 0);
+    let iface = id as usize;
+    let res = *tsresol.get(iface).ok_or(PcapngError::Interface(id))?;
+    let ts = u64::from(u32_at(body, 4)) << 32 | u64::from(u32_at(body, 8));
+    let caplen = u32_at(body, 12) as usize;
+    let bytes = (body.get(20..))
+        .and_then(|b| b.get(..caplen))
+        .ok_or(PcapngError::Epb(at))?;
+    Ok(Packet {
+        iface,
+        stamp_ns: stamp_ns(ts, res),
+        bytes,
+        options_at: 20 + caplen + pad4(caplen),
+    })
+}
+
 /// Whether `data` starts as a pcapng does, with the type of its section header block.
 pub(crate) fn starts_pcapng(data: &[u8]) -> bool {
     data.starts_with(&SHB.to_le_bytes())
+}
+
+/// Checks the first [`MIN_BLOCK_LEN`] bytes of a file, `data`: the type of the section header block
+/// and its byte order, without which its length cannot be read.
+///
+/// # Errors
+/// `PcapngError` when they do not begin a little-endian pcapng section, or are fewer.
+fn section_start(data: &[u8]) -> Result<(), PcapngError> {
+    if data.len() < MIN_BLOCK_LEN {
+        return Err(PcapngError::Short);
+    }
+    let first = u32_at(data, 0);
+    if first != SHB {
+        return Err(PcapngError::NotPcapng(first.swap_bytes()));
+    }
+    match u32_at(data, 8) {
+        BYTE_ORDER_MAGIC => Ok(()),
+        m if m == BYTE_ORDER_MAGIC.swap_bytes() => Err(PcapngError::BigEndian),
+        m => Err(PcapngError::ByteOrder(m)),
+    }
 }
 
 /// Checks the section header block at the start of `data`; returns its length and the
@@ -259,18 +351,7 @@ pub(crate) fn starts_pcapng(data: &[u8]) -> bool {
 /// # Errors
 /// `PcapngError` when `data` is not a little-endian pcapng section of version 1.
 fn section_header(data: &[u8]) -> Result<(usize, Option<String>), PcapngError> {
-    if data.len() < 12 {
-        return Err(PcapngError::Short);
-    }
-    let first = u32_at(data, 0);
-    if first != SHB {
-        return Err(PcapngError::NotPcapng(first.swap_bytes()));
-    }
-    match u32_at(data, 8) {
-        BYTE_ORDER_MAGIC => {}
-        m if m == BYTE_ORDER_MAGIC.swap_bytes() => return Err(PcapngError::BigEndian),
-        m => return Err(PcapngError::ByteOrder(m)),
-    }
+    section_start(data)?;
     let shb_len = u32_at(data, 4) as usize;
     if shb_len < 28 || !shb_len.is_multiple_of(4) || shb_len > data.len() {
         return Err(PcapngError::Short);

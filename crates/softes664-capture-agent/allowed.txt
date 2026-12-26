@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# What the recorder may take from outside its own source, each with the requirement that needs it.
+# tools/recorder-check.sh compares this list with the manifest, the dependency tree and the source
+# in both directions: a thing used and not listed fails, and so does one listed and not used.
+#
+# One entry per line, its fields separated by blanks:
+#   crate NAME VERSION TOR-CAPAG-nnn[,...] REASON   a dependency of the program
+#   dev NAME REASON                                 a crate of the tests alone
+#   libc NAME TOR-CAPAG-nnn[,...] REASON            a function called as libc::NAME(...)
+#   type NAME REASON                                a type of libc: any lower case name not called
+#   std MODULE TOR-CAPAG-nnn[,...] REASON           fs, net, process, env, time or thread of std
+
+crate libc 0.2.191 TOR-CAPAG-001 the system calls of Linux that std does not offer
+
+dev sha2 the reference the program's own SHA-256 is compared with
+dev tempfile folders of the tests, removed at their end
+
+libc bind TOR-CAPAG-024 binds the packet socket to the interface, which opens the recording window
+libc close TOR-CAPAG-033 the answer of the system to the close of the output file, which std drops
+libc faccessat TOR-CAPAG-024,TOR-CAPAG-033 whether a file may be made in the folder of the output, asked before any change
+libc getsockopt TOR-CAPAG-017,TOR-CAPAG-019,TOR-CAPAG-021 ignore outgoing read back, socket drops, socket error
+libc ioctl TOR-CAPAG-011,TOR-CAPAG-014,TOR-CAPAG-015,TOR-CAPAG-017,TOR-CAPAG-020,TOR-CAPAG-032,TOR-CAPAG-034 driver, stamp filter, settings, counters, clock of the card, link speed
+libc mmap TOR-CAPAG-022,TOR-CAPAG-025 the ring with the frames of the socket
+libc munmap TOR-CAPAG-022 gives the memory of the ring back
+libc poll TOR-CAPAG-003,TOR-CAPAG-021,TOR-CAPAG-027 waits for a frame, the stop request or an error of the socket
+libc pthread_sigmask TOR-CAPAG-003 blocks SIGTERM and SIGINT, which are read from a descriptor
+libc recv TOR-CAPAG-011,TOR-CAPAG-017,TOR-CAPAG-021 the RTM_GETLINK reply
+libc send TOR-CAPAG-011,TOR-CAPAG-017,TOR-CAPAG-021 the RTM_GETLINK request
+libc setsockopt TOR-CAPAG-011,TOR-CAPAG-016,TOR-CAPAG-017,TOR-CAPAG-023,TOR-CAPAG-025,TOR-CAPAG-026 promiscuous mode, stamps, ignore outgoing, the ring and its version
+libc sigaddset TOR-CAPAG-003 the set of the two stop signals
+libc sigemptyset TOR-CAPAG-003 the set of the two stop signals
+libc signalfd TOR-CAPAG-003 the descriptor from which the stop request is read
+libc socket TOR-CAPAG-011,TOR-CAPAG-017,TOR-CAPAG-021,TOR-CAPAG-024 the packet socket with protocol 0 and that for RTM_GETLINK
+
+type ifreq a request to the driver of the interface
+type packet_mreq the membership that asks for promiscuous mode
+type pollfd what a wait looks at
+type ptp_sys_offset_extended the samples of the clock of the card
+type signalfd_siginfo a stop signal as it is read
+type sigset_t the set of the two stop signals
+type sockaddr_ll the interface and protocol of the bind
+type socklen_t the size of an option of the socket
+type tpacket_req the size of the ring
+type tpacket_stats the drops of the socket
+
+std env TOR-CAPAG-002 the arguments of the command line (args_os)
+std fs TOR-CAPAG-003,TOR-CAPAG-006,TOR-CAPAG-007,TOR-CAPAG-011,TOR-CAPAG-014,TOR-CAPAG-017,TOR-CAPAG-027,TOR-CAPAG-032,TOR-CAPAG-033,TOR-CAPAG-034 the configuration file, the output file, the files of /sys, /proc and /etc these requirements name, /dev/ptpN
+std process TOR-CAPAG-003,TOR-CAPAG-004,TOR-CAPAG-005 the exit status (ExitCode)
+std thread TOR-CAPAG-020,TOR-CAPAG-023 the waits before the end read and for the stamps of the kernel (sleep)
+std time TOR-CAPAG-019,TOR-CAPAG-027,TOR-CAPAG-028,TOR-CAPAG-032 the clock that times the reads (Instant)

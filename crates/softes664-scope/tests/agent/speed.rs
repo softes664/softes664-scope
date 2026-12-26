@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// Ports `pa` and `pb`, whose cards negotiate their speed, with tcpdumps in the modes `fake`.
+/// Ports `pa` and `pb`, whose cards negotiate their speed, with recorders in the modes `fake`.
 fn negotiating(fake: &str) -> Env {
     let env = Env::with_clocks(fake, "pa=0,0;pb=10,20");
     for port in ["pa", "pb"] {
@@ -129,7 +129,7 @@ fn a_card_that_runs_so_already_is_not_touched() {
 
 #[test]
 fn a_failed_start_puts_the_cards_back() {
-    for fake in ["pa=fail_start;pb=idle", "pa=idle;pb=fail_start"] {
+    for fake in ["pa=refuse:busy;pb=idle", "pa=idle;pb=refuse:busy"] {
         let env = negotiating(fake);
         let server = env.serve();
         error_msg(server.connect().cmd(&start_line(&["pa", "pb"])), "start");
@@ -166,10 +166,11 @@ fn the_end_of_the_agent_puts_the_cards_back() {
 /// and the other cards are put back.
 #[test]
 fn a_card_that_cannot_be_put_back_fails_the_stop_and_keeps_the_capture() {
-    let env = negotiating("pa=idle;pb=idle");
+    let env = negotiating("pa=nopace,drops:2;pb=nopace,net:B,no_carrier");
     let mut server = env.serve();
     let mut c = server.connect();
     let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    c.frames_reach(&[("pa", 2240), ("pb", 2240)]);
     env.set_sys("pa", "card.error", &libc::EIO.to_string());
     let msg = error_msg(c.cmd(&stop_line(&file)), "stop");
     assert!(
@@ -181,10 +182,27 @@ fn a_card_that_cannot_be_put_back_fails_the_stop_and_keeps_the_capture() {
     assert!(env.capture(&file).stats.is_some());
     let (captures, last) = c.status();
     assert!(captures.is_empty(), "{captures:?}");
-    assert!(
-        matches!(&last[..], [Finished { outcome: proto::Outcome::Failed { error, kept: true }, .. }] if *error == msg),
-        "{last:?}"
-    );
+    let [
+        Finished {
+            outcome:
+                proto::Outcome::Failed {
+                    error,
+                    kept: Some(totals),
+                    recorded: None,
+                },
+            ..
+        },
+    ] = &last[..]
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!(*error, msg);
+    // what it holds, and the port that failed too
+    assert_eq!((totals.frames["pa"], totals.frames["pb"]), (2240, 2240));
+    assert_eq!((totals.drops["pa"], totals.drops["pb"]), (Some(2), None));
+    assert_eq!(totals.failed_at_stop, ["pb"]);
+    let size = fs::metadata(env.captures().join(&file)).unwrap().len();
+    assert_eq!(totals.size, size);
     // it can be fetched
     let bytes = c.fetch(&file);
     assert!(scope_file::pcapng::read(&bytes).is_ok());
@@ -196,7 +214,7 @@ fn a_card_that_cannot_be_put_back_fails_the_stop_and_keeps_the_capture() {
 /// refusal of the start says so too.
 #[test]
 fn a_failed_start_says_when_a_card_is_not_put_back() {
-    let env = negotiating("pa=no_header;pb=idle");
+    let env = negotiating("pa=no_file;pb=idle");
     let server = env.serve();
     let mut c = server.connect();
     c.send(&start_line(&["pa", "pb"]));
@@ -206,7 +224,7 @@ fn a_failed_start_says_when_a_card_is_not_put_back() {
     env.set_sys("pa", "card.error", &libc::EIO.to_string());
     let msg = error_msg(c.ev(), "start");
     assert!(
-        msg.contains("3 s") && msg.contains("port pa: its former setting is not back"),
+        msg.contains("10 s") && msg.contains("port pa: its former setting is not back"),
         "{msg}"
     );
     assert_eq!(cards(&env), [fixed(100), AUTO.to_owned()]);
@@ -257,7 +275,7 @@ fn a_card_that_was_off_is_on_for_the_capture_only() {
         assert_off_again(&env, fake);
     }
 
-    let env = half_off("pa=idle;pb=fail_start");
+    let env = half_off("pa=idle;pb=refuse:busy");
     let server = env.serve();
     error_msg(server.connect().cmd(&start_line(&["pa", "pb"])), "start");
     assert_off_again(&env, "a failed start");
@@ -327,8 +345,8 @@ fn the_cards_enclose_the_capture() {
                 "port pa: set to 100 Mb/s",
                 "port pa: switched on",
                 "port pb: set to 100 Mb/s",
-                &format!("{port}: tcpdump: listening on"),
-                &format!("{port}: 0 packets dropped by kernel"),
+                &format!("port {port}: records"),
+                &format!("port {port}: the end of its recording"),
                 "port clocks after the stop",
                 "port pa: its former setting is back",
                 "port pb: its former setting is back",
@@ -338,4 +356,74 @@ fn the_cards_enclose_the_capture() {
     }
     let clocks = env.capture(&file).stats.unwrap().clocks;
     assert!(clocks.is_some(), "both readings are in the file");
+}
+
+/// A `start` that says who stamps the frames, even that the cards do, is refused before any card is
+/// set.
+#[test]
+fn a_start_with_stamps_is_refused() {
+    let env = negotiating("pa=idle;pb=idle,net:B");
+    let server = env.serve();
+    let mut c = server.connect();
+    let with = r#"{"cmd":"start","stamps":"adapter","#;
+    let line = start_line(&["pa", "pb"]).replacen(r#"{"cmd":"start","#, with, 1);
+    let msg = error_msg(c.cmd(&line), "start");
+    assert!(msg.contains("unknown field `stamps`"), "{msg}");
+    for port in ["pa", "pb"] {
+        assert_eq!(env.card(port), AUTO, "{port}");
+        assert!(env.card_log(port).iter().all(|l| !l.starts_with("set")));
+    }
+    assert!(env.files().is_empty(), "{:?}", env.files());
+}
+
+/// Waits until the frames of the only capture have grown past `n`; gives their count.
+fn frames_past(c: &mut Client, port: &str, n: u64) -> u64 {
+    until("more frames", || {
+        let got = c.running().frames.get(port).copied().unwrap_or(0);
+        (got > n).then_some(got)
+    })
+}
+
+/// The link of `pa` changed from outside during a capture (as `sabre-link` does): the frames go
+/// on, and the stop gives the card its setting of the start, whether the change was undone or not.
+#[test]
+fn a_card_changed_from_outside_gets_the_setting_of_the_start_back() {
+    for undone in [true, false] {
+        let env = negotiating("pa=loop");
+        let server = env.serve();
+        let mut c = server.connect();
+        let file = started_file(c.cmd(&start_line(&["pa"])));
+        let n = frames_past(&mut c, "pa", 0);
+        env.set_sys("pa", "card", &fixed(10));
+        let n = frames_past(&mut c, "pa", n);
+        if undone {
+            env.set_sys("pa", "card", &fixed(100));
+            frames_past(&mut c, "pa", n);
+        }
+        c.stop(&file);
+        assert_eq!(env.card("pa"), AUTO, "undone: {undone}");
+    }
+}
+
+/// A card that ran fixed at the speed of the start: the start leaves it, the stop reads it and sets
+/// it back only when it was changed meanwhile.
+#[test]
+fn a_card_that_ran_so_already_gets_its_setting_back_only_when_changed() {
+    for changed in [Some(AUTO.to_owned()), Some(fixed(10)), None] {
+        let env = negotiating("pa=idle");
+        env.set_sys("pa", "card", &fixed(100));
+        let server = env.serve();
+        let mut c = server.connect();
+        let file = started_file(c.cmd(&start_line(&["pa"])));
+        if let Some(card) = &changed {
+            env.set_sys("pa", "card", card);
+        }
+        c.stop(&file);
+        assert_eq!(env.card("pa"), fixed(100), "{changed:?}");
+        let mut want = vec!["supported".to_owned(), "current".into(), "current".into()];
+        if changed.is_some() {
+            want.push(format!("set {}", fixed(100)));
+        }
+        assert_eq!(env.card_log("pa"), want, "{changed:?}");
+    }
 }

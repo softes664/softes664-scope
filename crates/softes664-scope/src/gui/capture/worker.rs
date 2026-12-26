@@ -316,12 +316,14 @@ fn start(s: &mut Session, asked: Asked, out: &Out) -> Result<Option<Followee>, V
             out.send(Report::Started { file: file.clone() });
             Ok(Some(Followee { file, id, dir }))
         }
-        Err(Error::Agent { msg, .. }) => {
+        Err(Error::Agent { msg, refused, .. }) => {
             // known before the release, which the connection may not outlive
             out.send(Report::Over);
             s.end_reservation(&id, None).map_err(lost)?;
-            let why = Line::error(words::sentence(&msg));
-            out.send(Report::Refused(vec![why]));
+            out.send(match refused {
+                Some(refused) => Report::PortRefused { refused, why: msg },
+                None => Report::Refused(words::start_failed(&msg)),
+            });
             Ok(None)
         }
         Err(e) => Err(lost(e)),
@@ -341,7 +343,7 @@ fn follow(s: &mut Session, f: &Followee, stop: bool, out: &Out) -> Result<Follow
             match s.finish(&f.file, &f.id) {
                 Ok(outcome) => return Ok(Followed::Ended(outcome)),
                 // `finish` also asks the status, whose failure is no refusal
-                Err(Error::Agent { cmd, msg }) if cmd == "stop" => {
+                Err(Error::Agent { cmd, msg, .. }) if cmd == "stop" => {
                     out.send(Report::StopRefused(words::not_stopped(&msg)));
                 }
                 Err(e) => return Err(lost(e)),
@@ -361,7 +363,7 @@ pub(super) fn discard_copied(s: &mut Session, file: &str, cancel: &AtomicBool) {
 
 /// How a capture ended whose file can be fetched.
 struct Ending {
-    /// What the file holds; `None` when the agent does not say.
+    /// What the file holds; `None` when the agent no longer knows.
     totals: Option<Totals>,
     /// The card that was not put back, if any.
     card: Vec<Line>,
@@ -370,12 +372,12 @@ struct Ending {
 /// What `outcome` says of the capture `file` that ended with it (`None`: another capture has ended
 /// since). An error says why there is no file to fetch.
 fn ending(file: &str, outcome: Option<&Outcome>) -> Result<Ending, Vec<Line>> {
-    let (totals, card) = match outcome {
-        Some(Outcome::Done(totals)) => (Some(totals.clone()), Vec::new()),
-        Some(Outcome::Failed { error, kept: true }) => (None, words::card_left(file, error)),
+    let totals = outcome.and_then(Outcome::totals).cloned();
+    let card = match outcome {
+        Some(Outcome::Failed { error, .. }) if totals.is_some() => words::card_left(file, error),
         // The agent's message says what became of the file (set aside, not fetchable).
         Some(Outcome::Failed { error, .. }) => return Err(words::capture_failed(error)),
-        None => (None, Vec::new()),
+        Some(Outcome::Done(_)) | None => Vec::new(),
     };
     Ok(Ending { totals, card })
 }
@@ -399,8 +401,9 @@ fn bring_home(
     let dest = client::free_set(&f.dir, &f.file, &[]);
     let sought = match totals {
         Some(totals) => {
-            out.send(Report::Stopped(totals.frames));
-            Sought::Listed(totals.size)
+            let size = totals.size;
+            out.send(Report::Stopped(totals));
+            Sought::Listed(size)
         }
         None => look_up(s, &f.file, &dest, cancel),
     };

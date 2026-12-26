@@ -5,7 +5,7 @@
 
 use std::net::Shutdown;
 
-use crate::remote::proto::Network;
+use crate::remote::proto::{Beside, Network};
 
 use super::*;
 
@@ -209,8 +209,8 @@ fn free_destinations() {
     fs::write(d.join(NAME), b"").unwrap();
     fs::write(d.join("x-2.scope.pcapng.part"), b"").unwrap();
     assert_eq!(free_set(d, NAME, &[]), d.join("x-3.scope.pcapng"));
-    // With tcpdump's pcaps the whole set must be free.
-    let pcaps = [Network::A, Network::B];
+    // With files beside it the whole set must be free.
+    let pcaps = [(Beside::Pcap, Network::A), (Beside::Pcap, Network::B)];
     fs::write(d.join("x-3-B.pcap"), b"").unwrap();
     fs::write(d.join("x-4-A.pcap.part"), b"").unwrap();
     assert_eq!(free_set(d, NAME, &pcaps), d.join("x-5.scope.pcapng"));
@@ -221,18 +221,43 @@ fn free_destinations() {
     assert_eq!(taken(&d.join("x-5.scope.pcapng"), &pcaps), None);
 }
 
+/// A recording may come under two names: both must be free, and only the networks asked for count.
 #[test]
-fn a_pcap_goes_beside_its_capture() {
-    for (dest, pcap) in [
-        ("/o/out.scope.pcapng", "/o/out-B.pcap"),
-        ("/o/out.bin", "/o/out.bin-B.pcap"),
-        ("out", "out-B.pcap"),
+fn a_recording_needs_both_its_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let dest = d.join(NAME);
+    let a = [(Beside::Recording, Network::A)];
+    let b = [(Beside::Recording, Network::B)];
+    for name in [
+        "x-A.pcapng",
+        "x-A.pcapng.failed",
+        "x-A.pcapng.part",
+        "x-A.pcapng.failed.part",
     ] {
-        assert_eq!(
-            pcap_dest(Path::new(dest), Network::B),
-            Path::new(pcap),
-            "{dest}"
-        );
+        fs::write(d.join(name), b"").unwrap();
+        assert_eq!(taken(&dest, &a), Some(d.join(name)));
+        assert_eq!(free_set(d, NAME, &a), d.join("x-2.scope.pcapng"), "{name}");
+        assert_eq!(taken(&dest, &b), None, "{name}");
+        assert_eq!(taken(&dest, &[(Beside::Pcap, Network::A)]), None, "{name}");
+        fs::remove_file(d.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn the_files_beside_a_capture_go_beside_it() {
+    for (dest, suffix, want) in [
+        ("/o/out.scope.pcapng", "-B.pcap", "/o/out-B.pcap"),
+        ("/o/out.bin", "-B.pcap", "/o/out.bin-B.pcap"),
+        ("out", "-A.pcapng", "out-A.pcapng"),
+        (
+            "o/out.scope.pcapng",
+            "-A.pcapng.failed",
+            "o/out-A.pcapng.failed",
+        ),
+    ] {
+        let to = beside_dest(Path::new(dest), suffix);
+        assert_eq!(to, Path::new(want), "{dest}");
     }
 }
 

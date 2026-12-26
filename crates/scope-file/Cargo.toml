@@ -20,11 +20,17 @@ toml.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# Writes the recorder's files that the tests read.
+softes664-capture-agent.workspace = true
 tempfile.workspace = true
 
-# Its tests (argument handling, exit codes, the files written) run with the crate's.
+# Their tests (argument handling, exit codes, the files written, the figures) run with the crate's.
 [[example]]
 name = "gen_scenario"
+test = true
+
+[[example]]
+name = "card_check"
 test = true
 
 [lints]

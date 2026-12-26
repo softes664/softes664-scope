@@ -8,7 +8,10 @@
 # The keys below show their defaults. Every path is absolute.
 #socket = "/run/softes664-scope/agent.sock"
 #data_dir = "/var/lib/softes664-scope"
-#tcpdump = "/usr/bin/tcpdump"
+# The capture recorder and its configuration file, which has a line for each model of network card
+# that it can record with. With a port whose card has none the agent does not start.
+#recorder = "/usr/local/bin/softes664-capture-agent"
+#recorder_config = "/etc/softes664-scope/capture-recorder.conf"
 
 # Folders of configuration tables besides `tables` in the data folder; `*` and `?` match within one
 # path component, e.g. ["/srv/builds/*/tables"].

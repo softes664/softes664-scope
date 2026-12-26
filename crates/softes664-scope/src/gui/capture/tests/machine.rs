@@ -110,7 +110,6 @@ fn an_end_system_comes_with_all_its_channels_and_one_stays_ticked() {
 #[test]
 fn start_carries_the_ticked_channels() {
     let mut m = ready();
-    m.filter = " arp ".into();
     m.note = "first run".into();
     let asked = start_job(&mut m.clone());
     assert_eq!(asked.dir, Path::new("/out"), "where its file goes");
@@ -119,7 +118,6 @@ fn start_carries_the_ticked_channels() {
     let request = asked.request;
     assert_eq!(request.ports, ["eth1", "eth2"]);
     assert_eq!(request.note.as_deref(), Some("first run"));
-    assert_eq!(request.filter, "arp");
     assert_eq!(request.periods, None, "the dialog sends no periods");
 
     m.toggle(Network::A);
@@ -299,7 +297,7 @@ fn whole_capture_through_the_phases() {
             elapsed: Duration::from_secs(66)
         }
     );
-    m.on(Report::Stopped([("eth1".into(), 1000)].into()));
+    m.on(Report::Stopped(totals(1000, &[])));
     assert_eq!(m.frames["eth1"], 1000);
     let dest = dir.join(FILE);
     let fetching = Report::Fetching {
@@ -327,8 +325,8 @@ fn a_port_failure_shows_once() {
     assert_eq!(texts_of(&m.channel_lines), ["First.", "Second."]);
 }
 
-/// The file is opened as after a good stop. Under the address stand the good news and the card,
-/// each in its colour, until the next Connect.
+/// The file is opened as after a good stop. Under the address stand the card, its cause and the good
+/// news, each in its colour, until the next Connect.
 #[test]
 fn a_copied_file_with_a_card_left_says_both() {
     let mut m = resumed();
@@ -336,12 +334,147 @@ fn a_copied_file_with_a_card_left_says_both() {
     let path = PathBuf::from("/out").join(FILE);
     m.on(Report::Fetched {
         path: path.clone(),
-        card: error("A card."),
+        card: vec![Line::error("A card."), Line::note("Its cause.")],
     });
     assert_eq!((m.take_opened(), &m.phase), (Some(path), &Phase::Idle));
-    let saved = Line::good("The capture was saved to this computer.");
-    assert_eq!(m.address_lines, [saved, Line::error("A card.")]);
+    let lines = [
+        Line::error("A card."),
+        Line::note("Its cause."),
+        Line::good(words::SAVED),
+    ];
+    assert_eq!(m.address_lines, lines);
     m.connect().unwrap();
+    assert_eq!(m.address_lines, []);
+}
+
+/// Channel A of the capture ended early, for a cause of the recorder's.
+const EARLY: [&str; 2] = [
+    "Channel A stopped recording early: later frames are missing.",
+    "The clock of the card moved.",
+];
+
+/// What went wrong comes before the good news, until the next Connect.
+#[test]
+fn a_copied_file_with_a_channel_that_stopped_early_says_so() {
+    let mut m = resumed();
+    m.stop().unwrap();
+    m.on(Report::Stopped(totals(
+        7,
+        &[("eth1", "the clock of the card moved")],
+    )));
+    assert_eq!(m.address_lines, [], "only when the copy has ended");
+    let path = PathBuf::from("/out").join(FILE);
+    m.on(Report::Fetched {
+        path: path.clone(),
+        card: Vec::new(),
+    });
+    assert_eq!((m.take_opened(), &m.phase), (Some(path), &Phase::Idle));
+    let lines = [
+        Line::error(EARLY[0]),
+        Line::note(EARLY[1]),
+        Line::good(words::SAVED),
+    ];
+    assert_eq!(m.address_lines, lines);
+    m.connect().unwrap();
+    assert_eq!(m.address_lines, []);
+}
+
+/// The channels in the order of the form, whatever their ports are called.
+#[test]
+fn every_channel_that_stopped_early_is_named() {
+    let mut m = connecting();
+    m.on(Report::Connected {
+        ports: vec![
+            port("eth1", "es-1", Network::B, true),
+            port("eth2", "es-1", Network::A, true),
+        ],
+        tables: tables(),
+        taken: Vec::new(),
+        found: Found::Ended {
+            line: Line::good(words::ENDED_AWAY),
+            size: 5000,
+            dest: "/out/a".into(),
+            totals: Some(totals(7, &[("dock0", "c"), ("eth1", "b"), ("eth2", "a")])),
+        },
+    });
+    assert_eq!(texts_of(&m.address_lines), [words::ENDED_AWAY]);
+    m.on(Report::Fetched {
+        path: "/out/a".into(),
+        card: Vec::new(),
+    });
+    let lines = texts_of(&m.address_lines);
+    let early = |name| format!("{name} stopped recording early: later frames are missing.");
+    let (a, b, gone) = (early("Channel A"), early("Channel B"), early("Port dock0"));
+    assert_eq!(lines, [&a, "A.", &b, "B.", &gone, "C.", words::SAVED]);
+}
+
+/// A channel that failed only at the stop has all its frames: other words than for one that stopped
+/// early, each with its cause, channel A first.
+#[test]
+fn a_channel_that_failed_only_at_the_stop_has_words_of_its_own() {
+    let unknown = |name| format!("{name}: lost frames are not known.");
+    let early = |name| format!("{name} stopped recording early: later frames are missing.");
+    let (a, b) = ("Channel A", "Channel B");
+    let failed = [("eth1", "the recorder stopped: b"), ("eth2", "no end")];
+    for (at_stop, first, second) in [
+        (&["eth2"][..], unknown(a), early(b)),
+        (&["eth1"][..], early(a), unknown(b)),
+        (&["eth1", "eth2"][..], unknown(a), unknown(b)),
+    ] {
+        let mut m = connecting();
+        m.on(Report::Connected {
+            ports: vec![
+                port("eth1", "es-1", Network::B, true),
+                port("eth2", "es-1", Network::A, true),
+            ],
+            tables: tables(),
+            taken: Vec::new(),
+            found: Found::Ended {
+                line: Line::good(words::ENDED_AWAY),
+                size: 5000,
+                dest: "/out/a".into(),
+                totals: Some(totals_at_stop(7, &failed, at_stop)),
+            },
+        });
+        m.on(Report::Fetched {
+            path: "/out/a".into(),
+            card: Vec::new(),
+        });
+        let want = [
+            Line::error(first),
+            Line::note("No end."),
+            Line::error(second),
+            Line::note("B."),
+            Line::good(words::SAVED),
+        ];
+        assert_eq!(m.address_lines, want, "{at_stop:?}");
+    }
+}
+
+/// A file that was not copied does not make the channel forgotten, and the next capture has none
+/// of it.
+#[test]
+fn a_channel_that_stopped_early_is_told_without_the_file_too() {
+    let mut m = resumed();
+    m.stop().unwrap();
+    m.on(Report::Stopped(totals(
+        7,
+        &[("eth1", "the clock of the card moved")],
+    )));
+    m.on(Report::Over);
+    m.on(Report::Failed(error(words::COPY_CANCELLED)));
+    let lines = [EARLY[0], EARLY[1], words::COPY_CANCELLED];
+    assert_eq!(texts_of(&m.address_lines), lines);
+
+    // the next one ended well
+    m.connect().unwrap();
+    answer(&mut m, found(running(1_000, 1, &[])));
+    m.stop().unwrap();
+    m.on(Report::Stopped(totals(7, &[])));
+    m.on(Report::Fetched {
+        path: "/out/a".into(),
+        card: Vec::new(),
+    });
     assert_eq!(m.address_lines, []);
 }
 

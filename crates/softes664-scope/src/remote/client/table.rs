@@ -106,14 +106,14 @@ pub enum TableSource {
 pub struct Request {
     /// Capture ports of one End System.
     pub ports: Vec<String>,
-    /// BPF filter; empty = none.
-    pub filter: String,
     /// Free text for the file.
     pub note: Option<String>,
     /// Expected periods of the run.
     pub periods: Option<u32>,
-    /// Also keep tcpdump's own pcap of each port.
+    /// Also keep a pcap of each port.
     pub pcap: bool,
+    /// Also keep the recorder's own file of each port.
+    pub recording: bool,
 }
 
 impl Request {
@@ -131,13 +131,13 @@ impl Request {
     pub fn at_speed(self, mbps: u32) -> Start {
         Start {
             ports: self.ports,
-            filter: self.filter,
             table_b64: None,
             speed_mbps: mbps,
             note: self.note,
             periods: self.periods,
             reservation: None,
             pcap: self.pcap,
+            recording: self.recording,
         }
     }
 }

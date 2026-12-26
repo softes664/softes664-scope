@@ -22,7 +22,7 @@ use std::time::Duration;
 use scope_core::text;
 use scope_file::blocks::ClockOffsets;
 
-use super::ports::{self, Port};
+use super::ports::{self, DEFAULT_SYSFS, Port};
 
 /// Environment variable with made-up clock readings, for tests:
 /// `<port>=<first reading>,<second reading>[;...]`, each in ns or `-` for a clock that cannot be
@@ -37,7 +37,7 @@ const ROUNDS: usize = 32;
 const TRIES: usize = 3;
 
 /// How long the end of a capture waits for a first reading that is still being made.
-const FIRST_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const FIRST_LIMIT: Duration = Duration::from_secs(2);
 
 /// The open clocks of a capture's ports.
 struct Clocks {
@@ -165,10 +165,8 @@ enum Source {
 impl Source {
     /// Opens the PTP devices of ports `names`; the error names the port.
     fn devices(sysfs: &Path, names: &[String]) -> Result<Self, String> {
-        let open = |name: &String| {
-            let path = device_path(sysfs, name).map_err(|why| format!("port {name}: {why}"))?;
-            File::open(&path).map_err(|e| format!("port {name}: {}: {e}", path.display()))
-        };
+        let open =
+            |name: &String| open_device(sysfs, name).map_err(|why| format!("port {name}: {why}"));
         names
             .iter()
             .map(open)
@@ -246,7 +244,31 @@ fn parse_fake(text: &str) -> Result<Fake, String> {
     Ok((ports, gate))
 }
 
-/// The PTP device of port `name`: `/dev/ptpN` for the single `ptpN` under its sysfs entry.
+/// Opens the clock of the port `name` under the sysfs root `sysfs` for reading and closes it.
+///
+/// # Errors
+/// Why the port has no clock, or the device and why it cannot be opened.
+pub fn check(sysfs: &Path, name: &str) -> Result<(), String> {
+    open_device(sysfs, name).map(drop)
+}
+
+/// The open PTP device of port `name`.
+fn open_device(sysfs: &Path, name: &str) -> Result<File, String> {
+    let path = device_path(sysfs, name)?;
+    File::open(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The folder of the devices: `/dev`, but for cards made of files, whose sysfs root is another one,
+/// `dev` below that root.
+fn devices_dir(sysfs: &Path) -> PathBuf {
+    if sysfs == Path::new(DEFAULT_SYSFS) {
+        "/dev".into()
+    } else {
+        sysfs.join("dev")
+    }
+}
+
+/// The PTP device of port `name`: `ptpN` in [`devices_dir`] for the single `ptpN` under its sysfs entry.
 fn device_path(sysfs: &Path, name: &str) -> Result<PathBuf, String> {
     let dir = ports::dir(sysfs, name).join("device/ptp");
     let failed = |e: io::Error| format!("{}: {e}", dir.display());
@@ -263,7 +285,7 @@ fn device_path(sysfs: &Path, name: &str) -> Result<PathBuf, String> {
         }
     }
     let device = device.ok_or_else(|| format!("{}: no clock", dir.display()))?;
-    Ok(Path::new("/dev").join(device))
+    Ok(devices_dir(sysfs).join(device))
 }
 
 /// One reading of all clocks.

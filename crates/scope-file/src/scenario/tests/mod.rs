@@ -11,6 +11,7 @@ use super::*;
 use crate::synth;
 
 mod base;
+mod card_check;
 mod edit;
 mod errors;
 mod insert;

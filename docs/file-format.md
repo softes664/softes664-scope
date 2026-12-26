@@ -36,7 +36,8 @@ Source of the pcapng terms below (block types, option codes, field meanings): th
   name, e.g. `cap0`), `if_tsresol` = 9 (stamps in ns) and, when the port's MAC was read from
   sysfs, `if_MACaddr` (code 6, the 6 octets of the port's MAC). Frames whose source MAC is that
   MAC were sent by the capturing host. A file without the option (or with one that is not 6
-  octets) has no MAC for the interface.
+  octets) has no MAC for the interface. A capture made with the capture recorder holds no frame that its
+  own computer sent; the files of 0.1.0 may.
 - EPB: interface id, 64-bit time stamp in ns (as `if_tsresol` = 9), captured length = original
   length (frames are not cut), the frame bytes from the destination MAC to the end of the payload
   (no preamble, no FCS, as the card delivers them).
@@ -122,7 +123,7 @@ copy, section 5.2).
 | Tag | Type | Unit | Value |
 |---|---|---|---|
 | 1 | u64 per interface | frames | frames written per interface, in interface id order |
-| 2 | u64 per interface | frames | frames dropped per interface (capture drops), in interface id order |
+| 2 | u64 per interface | frames | frames dropped per interface (capture drops), in interface id order. The capture agent writes the sum of `isb_ifdrop` and `isb_osdrop` of the recorder's file: frames that the card or the socket dropped, and those the card found damaged, of which one can count more than once |
 | 3 | i64 | ns, UTC since 1970-01-01 | stop time of the capture |
 | 4 | i64 per interface | ns | port clock minus interface 0's clock, read during the capture once every interface has had a frame, in interface id order (the first is 0) |
 | 5 | i64 per interface | ns | the same, read after the streams of all ports have ended |
@@ -163,6 +164,19 @@ copy, section 5.2).
   shows no drops at all. Either way the run gets one `DropsUnknown { partly: false }` warning. A tag
   2 with fewer values than interfaces gives a `DropsUnknown { partly: true }` warning for each
   interface without one.
+
+## The files beside a capture
+
+`softes664-scope capture` can fetch more files of the same capture, one for each network. None of them is
+in the format of this page.
+
+| File | Made by | What it is |
+|---|---|---|
+| `<name>-A.pcap`, `-B.pcap` | `--pcap` | classic pcap, stamps in ns, link type 1: the frames of this interface with the bytes and stamps they have in the `.scope.pcapng` |
+| `<name>-A.pcapng`, `-B.pcapng` | `--recording` | the capture recorder's own file, unchanged ([capture-recorder.md](capture-recorder.md#what-is-in-the-file)); `.failed` after the name when it is not whole |
+
+The recorder writes a snap length of 0, "no limit". Programs with Apple's libpcap 1.10.1 reject every frame
+of such a file; the pcap of `--pcap` serves them.
 
 ## What other tools show
 

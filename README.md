@@ -22,13 +22,13 @@ There is no Windows version. In the unpacked folder:
 
 ```sh
 sudo mkdir -p /usr/local/bin
-sudo install -m 755 softes664-scope /usr/local/bin/
+sudo install -m 755 softes664-scope scope-analyze /usr/local/bin/
 ```
 
-The macOS program is not signed. If macOS refuses to start it:
+The macOS programs are not signed. If macOS refuses to start one:
 
 ```sh
-sudo xattr -d com.apple.quarantine /usr/local/bin/softes664-scope
+sudo xattr -d com.apple.quarantine /usr/local/bin/softes664-scope /usr/local/bin/scope-analyze
 ```
 
 To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-from-source).
@@ -52,9 +52,9 @@ and show the time between them. The [viewer guide](docs/guide.md) explains the r
 
 You need
 
-- a Linux machine with a network card that stamps every received frame itself. Intel I340, I350 and I210 were
-  checked. An Intel I225-V gave unusable time stamps; the cause is not known. Check any other card with a capture
-  first: [The cards](docs/agent-service.md#the-cards);
+- a Linux machine with a network card that stamps every received frame itself. These models were checked and
+  can be used: Intel I340, I350 and I210. Another model with the driver `igb` has to be checked first, and other
+  drivers are not supported: [The cards](docs/agent-service.md#the-cards);
 - the configuration table that the End System runs.
 
 Install the capture agent on that machine once: [The capture agent](docs/agent-service.md). Then, on your own
@@ -70,10 +70,18 @@ folder. On the Linux machine itself the address is `--host unix:///run/softes664
 
 Or click "Capture…" in the viewer: it copies the file to the same folder and opens it.
 
+## Judge a capture
+
+`scope-analyze`, in the same archive, checks a recording of network A against the configuration table: every frame,
+its place in the schedule and its time. A recording that it can judge ends with `PASS` or `FAIL`. It is an aid for
+development. It is not a qualified tool, and its verdict is no evidence for a certification. Its verdict holds only
+when the End System sends in every slot of the table. [The capture analyzer](docs/analyzer.md) says how to get such a
+recording.
+
 ## More
 
 - [Viewer guide](docs/guide.md) and [file format](docs/file-format.md)
-- [Release notes](docs/release-notes/0.1.0.md)
+- [Release notes](docs/release-notes/0.2.0.md)
 - Questions and faults: <https://github.com/softes664/softes664-scope/issues>
 - Working on the code: [CONTRIBUTING.md](CONTRIBUTING.md)
 

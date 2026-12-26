@@ -21,6 +21,8 @@ use crate::synth;
 
 /// Table name of `tx_100`'s table with every VL on networks A and B ([`synth::table_bytes`]).
 pub(crate) const SYNTH_TABLE: &str = "synth:tx_100_ab";
+/// The link speeds a table can have, Mb/s.
+const SPEEDS_MBPS: [u32; 3] = [10, 100, 1000];
 
 /// One scenario of a scenario file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +159,7 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, FileError> {
 /// # Errors
 /// A [`FileError`] naming the scenario for a syntax error, an unknown key or fault kind, a
 /// missing field, an empty ID or one with other characters than ASCII letters, digits, `-` and
-/// `_`, a duplicate ID, a version 0, periods 0, a warning key not among
+/// `_`, a duplicate ID, a version 0, periods 0, a speed no table has, a warning key not among
 /// [`WarningKind::ALL`]'s, a table that cannot be read, no `scope` without `pending_bench` or
 /// `bench`, an empty `bench`, `bench` together with `pending_bench`, a control character (a line
 /// break, a tab) in `title` or `bench`, or no table or periods from the scenario or the
@@ -219,6 +221,8 @@ struct RawScenario {
     es_counter: String,
     table: Option<String>,
     periods: Option<u32>,
+    /// Link speed put into the table, Mb/s; the table's own when left out.
+    speed: Option<u32>,
     #[serde(default)]
     faults: Vec<toml::Value>,
     scope: Option<BTreeMap<String, u32>>,
@@ -283,7 +287,7 @@ fn entry(v: toml::Value, d: &Defaults, dir: &Path) -> Result<Entry, FileErrorKin
         clause: r.clause,
         es_counter: r.es_counter,
         scenario: Scenario {
-            table: resolve_table(table_name, dir)?,
+            table: with_speed(resolve_table(table_name, dir)?, r.speed)?,
             periods,
             faults,
         },
@@ -356,6 +360,19 @@ fn resolve_table(name: &str, dir: &Path) -> Result<Vec<u8>, FileErrorKind> {
         name: name.to_owned(),
         error,
     })?;
+    Ok(b)
+}
+
+/// The table `b` with the link speed `speed`, or as it is without one.
+fn with_speed(mut b: Vec<u8>, speed: Option<u32>) -> Result<Vec<u8>, FileErrorKind> {
+    if let Some(mbps) = speed {
+        if !SPEEDS_MBPS.contains(&mbps) {
+            return Err(invalid(format!(
+                "speed {mbps} (a table has 10, 100 or 1000 Mb/s)"
+            )));
+        }
+        synth::set_speed(&mut b, mbps);
+    }
     Ok(b)
 }
 

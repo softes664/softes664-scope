@@ -40,7 +40,9 @@
 # Also: SCOPE_BIN (the softes664-scope binary, default target/release/softes664-scope of this
 # checkout), SCOPE_SSH and SCOPE_SCP (default ssh and scp), SCOPE_WAKE_WAIT (seconds to wait for
 # ssh after the magic packets, default 180), SCOPE_START_WAIT (seconds to wait for a capture to
-# start, default 60), SCOPE_LINK_WAIT (seconds to wait for the link after that, default 10).
+# start, default 60), SCOPE_LINK_WAIT (seconds to wait for the link after that, default 10),
+# SCOPE_STOP_WAIT (seconds a capture gets to end and fetch its file, default 420; one that fails
+# says so itself sooner).
 #
 # Steps: gen_scenario prints the run's arguments of each scenario; wake both hosts (python3 sends
 # the magic packets), wait for ssh, refuse unless the bench host is free; copy tools/sender/ to the
@@ -57,7 +59,9 @@
 # file out of the A port, unless the scenario swaps the ports. A `t0` line later than 5 s fails the
 # scenario: its ssh is killed, what it started on the sender ended, and the capture left to end.
 # Then the txs logs are fetched. A port that failed or dropped frames during the capture fails the
-# scenario too. After the last scenario, on a failure and on Ctrl-C (also when the reader of the
+# scenario too; but the port that is sent a frame planned with a wrong FCS has to have a drop, for the
+# capture recorder counts that frame so. How many is not judged: a further loss on that port is found
+# by the bench check alone, which compares the frames. After the last scenario, on a failure and on Ctrl-C (also when the reader of the
 # output is gone), a capture still running is stopped (the agent would end it by itself within
 # about a minute after its client is gone, but nobody would fetch its file; a file that cannot be
 # fetched stays there), the txs still sending are ended, `setup.sh stop` undoes this run's set-up on
@@ -77,7 +81,6 @@ catalogue=$root/tests/data/scenarios.toml
 # This run's name on the sender: the owner of its set-up and the folder of its files.
 run=$(date +%Y%m%d-%H%M%S)-$$
 remote_dir=work/scope-sender/$run
-filter='ether[0:4] = 0x03000000'
 t0_wait=5
 
 # Run on the sender as root in bash: DIR TAI_OFFSET IF1 FILE1 LOG1 IF2 FILE2 LOG2. T0 is now plus
@@ -203,12 +206,20 @@ finish() {
     return "$status"
 }
 
+# capture_end SECONDS: waits up to SECONDS for the end of the capture and returns its exit status.
+# One that has to be ended has not fetched its file, which is said.
+capture_end() {
+    local status=0
+    finish capture_pid "$1" || status=$?
+    [ "$status" -ne 124 ] || say "the capture did not end within $1 s and was ended: its file was" \
+        "not fetched and stays with the agent, in captures/ of its data folder"
+    return "$status"
+}
+
 # Ends the capture: SIGINT lets `capture` stop it in the agent, fetch its file and close its tunnel.
-# 40 s are enough for an agent that answers, and for giving up one that does not.
 end_capture() {
     kill -INT "$capture_pid" 2>/dev/null || true
-    gone "$capture_pid" 40 || true
-    finish capture_pid 0 || true
+    capture_end "$stop_wait" || true
 }
 
 # Ends the ssh that plays a scenario, and what it started on the sender: without a terminal the
@@ -248,13 +259,13 @@ interrupted() {
     exit 130
 }
 
-# run_args ID: prints `VERSION PERIODS SWAP_PORTS` of a scenario the bench can play; exits 1
+# run_args ID: prints `VERSION PERIODS SWAP_PORTS BAD_FCS` of a scenario the bench can play; exits 1
 # for any other, after gen_scenario's own message.
 run_args() {
-    local line form='^version=([0-9]+) periods=([0-9]+) swap_ports=([01])$'
+    local line form='^version=([0-9]+) periods=([0-9]+) swap_ports=([01]) bad_fcs=(-|A|B|AB)$'
     line=$(gen --bench-args "$catalogue" "$1") || die "cannot play $1"
     [[ $line =~ $form ]] || die "gen_scenario --bench-args printed for $1: $line"
-    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"
 }
 
 # wait_link ERR: waits until both ports of the sender have a link, at most $link_wait seconds;
@@ -277,8 +288,35 @@ wait_link() {
 # fault TEXT: adds TEXT to the reason the scenario failed.
 fault() { reason="${reason:+$reason; }$1"; }
 
-# check_capture DIR FILE: reports the frames and drops of the capture FILE; a port that failed
-# while it ran (a line `agent: ...` in DIR/capture.err), a drop or no readable file is a fault.
+# check_drops LINE PORTS: judges LINE, the `drops:` line of `info`. Each port in PORTS (A, B, AB, or -
+# for none) got a damaged frame, which the capture recorder counts as dropped, once or more often: it
+# has to have 1 or more. Any other port has to have 0. A count that is not there is a fault.
+check_drops() {
+    local rest=${1#drops: } ports=$2 one name
+    if ! [[ $1 =~ ^drops:\ [^\ ]+\ [0-9]+(,\ [^\ ]+\ [0-9]+)*$ ]]; then
+        fault "capture $1"
+        return
+    fi
+    while [ -n "$rest" ]; do
+        one=${rest%%, *} rest=${rest#"${rest%%, *}"}
+        rest=${rest#, } name=${one% *}
+        if [[ $name =~ ^[AB]$ ]] && [[ $ports == *"$name"* ]]; then
+            ports=${ports/"$name"/}
+            [ "${one##* }" != 0 ] ||
+                fault "capture $1: none on $name, the port that was sent a frame with a wrong FCS"
+        elif [ "${one##* }" != 0 ]; then
+            fault "capture $1"
+            return
+        fi
+    done
+    ports=${ports#-}
+    [ -z "$ports" ] ||
+        fault "capture $1: no count for $ports, the port that was sent a frame with a wrong FCS"
+}
+
+# check_capture DIR FILE PORTS: reports the frames and drops of the capture FILE; a port that failed
+# while it ran (a line `agent: ...` in DIR/capture.err), drops other than planned (PORTS, as in
+# check_drops) or no readable file is a fault.
 check_capture() {
     local line
     if line=$(grep -m 1 '^agent: ' "$1/capture.err"); then fault "capture: $line"; fi
@@ -289,13 +327,14 @@ check_capture() {
     while IFS= read -r line; do report "capture: $line"; done \
         < <(grep -E '^(channel |drops:)' "$1/info.out")
     line=$(grep '^drops: ' "$1/info.out") || line="drops: not recorded"
-    [[ $line =~ ^drops:\ [^\ ]+\ 0(,\ [^\ ]+\ 0)*$ ]] || fault "capture $line"
+    check_drops "$line" "$3"
 }
 
-# play ID VERSION PERIODS SWAP_PORTS: plays one scenario into OUT_DIR/ID; on a failure sets
-# $reason and returns 1.
+# play ID VERSION PERIODS SWAP_PORTS BAD_FCS: plays one scenario into OUT_DIR/ID; on a failure sets
+# $reason and returns 1. BAD_FCS are the networks with a frame that has a wrong FCS; with the ports
+# swapped it reaches the port set as the other network, by which `info` names the drops.
 play() {
-    local id=$1 dir=$out_dir/$1 version=$2 periods=$3 swap=$4
+    local id=$1 dir=$out_dir/$1 version=$2 periods=$3 swap=$4 bad_fcs=$5
     local swapped='' planned load seconds cap tx_a tx_b status
     reason=
     if ! mkdir "$dir"; then
@@ -303,7 +342,10 @@ play() {
         return 1
     fi
     echo "$version" >"$dir/version"
-    [ "$swap" == 0 ] || swapped=", ports swapped"
+    if [ "$swap" == 1 ]; then
+        swapped=", ports swapped"
+        case $bad_fcs in A) bad_fcs=B ;; B) bad_fcs=A ;; esac
+    fi
     report "== $id v$version: $periods periods$swapped"
     if ! planned=$(gen "$catalogue" "$id" "$dir"); then
         reason="gen_scenario"
@@ -327,7 +369,7 @@ play() {
         exec "$bin" capture --host "$capture_host" --end-system="$end_system" \
             --channel A --channel B \
             --table "$dir/$id.table.bin" --periods "$periods" \
-            --filter "$filter" --seconds "$seconds" -o "$cap"
+            --seconds "$seconds" -o "$cap"
     ) >"$dir/capture.out" 2>"$dir/capture.err" &
     capture_pid=$!
     if ! wait_line "$dir/capture.err" '^started ' "$start_wait" "$capture_pid"; then
@@ -360,11 +402,11 @@ play() {
     grep '^txs ' "$dir/sender.out" | tee -a "$out_dir/run.log" || true
 
     status=0
-    finish capture_pid $((seconds + 300)) || status=$?
+    capture_end $((seconds + stop_wait)) || status=$?
     if [ "$status" -ne 0 ]; then
         fault "capture exit $status (capture.err)"
     else
-        check_capture "$dir" "$cap"
+        check_capture "$dir" "$cap" "$bad_fcs"
     fi
     if grep -q '^t0 ' "$dir/sender.out" &&
         ! copy "$sender:$remote_dir/play/$id.A.txs.log" "$sender:$remote_dir/play/$id.B.txs.log" \
@@ -407,6 +449,8 @@ scp_cmd=${SCOPE_SCP:-scp}
 wake_wait=${SCOPE_WAKE_WAIT:-180}
 start_wait=${SCOPE_START_WAIT:-60}
 link_wait=${SCOPE_LINK_WAIT:-10}
+# Longer than `capture` waits for the answer to its stop (360 s): then it says itself what failed.
+stop_wait=${SCOPE_STOP_WAIT:-420}
 bin=${SCOPE_BIN:-$root/target/release/softes664-scope}
 [ -x "$bin" ] ||
     die "no softes664-scope binary at $bin: build it (cargo build --release) or set SCOPE_BIN"

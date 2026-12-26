@@ -133,7 +133,6 @@ fn cancel_of_a_kept_files_copy_says_both() {
         ("stop", line(&Event::error("stop", "a card"))),
         status(None, Some((FILE, failed(true)))),
         released(),
-        files(&[FILE]),
         half(),
     ]);
     let expected = names(&script);
@@ -155,7 +154,7 @@ fn cancel_of_a_kept_files_copy_says_both() {
     }
     cancel.store(true, Ordering::SeqCst);
     until_ended(&w, &mut m);
-    let lines = [&[words::COPY_CANCELLED][..], &CARD_LEFT].concat();
+    let lines = [&CARD_LEFT[..], &[words::COPY_CANCELLED]].concat();
     assert_eq!(told(&m), lines);
     assert_eq!((m.take_opened(), &m.phase), (None, &Phase::Idle));
     assert_eq!(m.back().own, None, "given up");

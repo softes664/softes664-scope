@@ -37,8 +37,14 @@ use reveal::{Reveal, Tween};
 
 /// Space right of the timeline, px.
 const RIGHT_MARGIN: f32 = 10.0;
+/// Height of the line egui draws between two panels, px: part of the height of the inner one.
+const PANEL_LINE_H: f32 = 1.0;
 /// Height of the minimap bar, px.
 const MINIMAP_H: f32 = 22.0;
+/// Space above the minimap bar, px.
+const MINIMAP_TOP: i8 = 10;
+/// Height of the minimap's panel: the bar, the space above it and the panel's line, px.
+const MINIMAP_PANEL_H: f32 = MINIMAP_H + MINIMAP_TOP as f32 + PANEL_LINE_H;
 /// Narrowest drawn view window on the minimap, px.
 const MINIMAP_MIN_PX: f32 = 3.0;
 /// Space between the key and the value of a summary item, px.
@@ -535,33 +541,38 @@ impl eframe::App for App {
                     .show(ui, |ui| self.search_bar(ui));
             }
             if self.details_open {
+                let most = panel::most_height(ui.available_height());
                 egui::Panel::bottom("details")
                     .resizable(true)
-                    .default_size(240.0)
-                    .min_size(120.0)
+                    .default_size(panel::FIRST_H)
+                    .min_size(panel::LEAST_H)
+                    // last: the two before it raise the greatest height to theirs
+                    .max_size(most)
                     .frame(
                         egui::Frame::new()
                             .fill(pal::PANEL)
-                            .inner_margin(Margin::symmetric(16, 8))
-                            .stroke(Stroke::new(1.0, pal::BORDER_STRONG)),
+                            .inner_margin(Margin::symmetric(16, panel::PAD_Y))
+                            .stroke(Stroke::new(panel::OUTLINE, pal::BORDER_STRONG)),
                     )
                     .show(ui, |ui| self.details_panel(ui));
             }
         }
         let on_legend = egui::Panel::bottom("legend")
+            .exact_size(legend::PANEL_H)
             .frame(
                 egui::Frame::new()
                     .fill(pal::BG)
-                    .inner_margin(Margin::symmetric(10, 10)),
+                    .inner_margin(Margin::symmetric(10, legend::LINE_PAD)),
             )
             .show(ui, |ui| self.legend_line(ui))
             .inner;
         if self.doc.is_some() {
             egui::Panel::bottom("minimap")
+                .exact_size(MINIMAP_PANEL_H)
                 .frame(egui::Frame::new().fill(pal::BG).inner_margin(Margin {
                     left: 10,
                     right: 10,
-                    top: 10,
+                    top: MINIMAP_TOP,
                     bottom: 0,
                 }))
                 .show(ui, |ui| self.minimap(ui));

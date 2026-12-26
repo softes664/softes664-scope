@@ -5,4 +5,5 @@
 # local bench configuration (see the bench/*.example.toml files)
 /bench/bench.toml
 /bench/agent.toml
+/bench/card-check.toml
 /bench/leak-extra.txt

@@ -54,8 +54,8 @@ fn a_symlink_at_the_socket_path_is_refused() {
 fn the_place_is_held_and_only_the_own_socket_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("s");
-    let (place, _listener) = Place::take(&socket, dir.path()).unwrap();
-    let why = Place::take(&socket, dir.path()).unwrap_err();
+    let (place, _listener) = Place::take(&socket, lock_data(dir.path()).unwrap()).unwrap();
+    let why = lock_data(dir.path()).unwrap_err();
     assert!(
         why.contains("another agent serves the data folder"),
         "{why}"
@@ -73,7 +73,7 @@ fn the_place_is_held_and_only_the_own_socket_is_removed() {
 fn a_missing_data_folder_is_named() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("none");
-    let why = Place::take(&dir.path().join("s"), &data).unwrap_err();
+    let why = lock_data(&data).unwrap_err();
     assert!(why.contains(&data.display().to_string()), "{why}");
     assert!(!data.exists());
 }

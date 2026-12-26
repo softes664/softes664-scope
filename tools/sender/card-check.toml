@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# Schedules for the check of a network card that is to record: sent from a port that stamps what it
+# sends, recorded by the capture recorder and compared by the example card_check of scope-file. The
+# form of the file is that of docs/fault-scenarios.md; no scenario here is one of the catalogue.
+#
+# Every period of 128 ms carries 56 frames on each network, at least 1 ms from start to start. A
+# burst follows a frame of VL 17 back to back, in a gap of the schedule: 100 frames at 100 Mb/s and
+# 10 at 10 Mb/s take the same 1.05 ms. The bursts are 468 periods apart, just under a minute.
+
+[defaults]
+table = "synth:tx_100_ab"
+
+[[scenario]]
+id = "CC-100"
+version = 1
+title = "5 minutes at 100 Mb/s, 100 frames back to back once a minute"
+clause = "-"
+es_counter = "none"
+periods = 2350
+faults = [
+    { kind = "burst", net = "both", vl = 17, after_nth = 3745, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 11233, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 18721, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 26209, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 33697, count = 100 },
+]
+# No frame of a burst has a slot.
+scope = { unmatched = 1000 }
+
+[[scenario]]
+id = "CC-10"
+version = 1
+title = "5 minutes at 10 Mb/s, 10 frames back to back once a minute"
+clause = "-"
+es_counter = "none"
+speed = 10
+periods = 2350
+faults = [
+    { kind = "burst", net = "both", vl = 17, after_nth = 3745, count = 10 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 11233, count = 10 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 18721, count = 10 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 26209, count = 10 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 33697, count = 10 },
+]
+# No frame of a burst has a slot.
+scope = { unmatched = 100 }
+
+[[scenario]]
+id = "CC-S"
+version = 1
+title = "12.8 s at 100 Mb/s, for the single cases"
+clause = "-"
+es_counter = "none"
+periods = 100
+scope = {}
+
+[[scenario]]
+id = "CC-LONG"
+version = 1
+title = "30 minutes at 100 Mb/s in one piece, 100 frames back to back once a minute"
+clause = "-"
+es_counter = "none"
+periods = 14100
+faults = [
+    { kind = "burst", net = "both", vl = 17, after_nth = 3745, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 11233, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 18721, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 26209, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 33697, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 41185, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 48673, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 56161, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 63649, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 71137, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 78625, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 86113, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 93601, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 101089, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 108577, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 116065, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 123553, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 131041, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 138529, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 146017, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 153505, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 160993, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 168481, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 175969, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 183457, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 190945, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 198433, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 205921, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 213409, count = 100 },
+    { kind = "burst", net = "both", vl = 17, after_nth = 220897, count = 100 },
+]
+# No frame of a burst has a slot.
+scope = { unmatched = 6000 }

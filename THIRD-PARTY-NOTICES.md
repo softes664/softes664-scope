@@ -13,14 +13,21 @@ standards is included.
 
 ## 2. What a release archive bundles
 
-The binary `softes664-scope` is built from the project's crates and the Rust crates
-they depend on, as `Cargo.lock` pins them for the release. Those crates are released under these
-licences, several of them as a choice between two or three:
+An archive holds two or three programs:
+
+- `softes664-scope`, in every archive, is built from the project's crates and the Rust crates they
+  depend on, as `Cargo.lock` pins them for the release;
+- `softes664-capture-agent`, the capture recorder, in the archive for static Linux (musl) alone, is
+  built from one crate of the project and the crate `libc`, pinned in the same file;
+- `scope-analyze`, the capture analyzer, in every archive, holds no crate but the project's own.
+
+The crates that are not the project's own are released under these licences, several of them as a
+choice between two or three:
 
 - Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, BSL-1.0 and Unicode-3.0;
 - OFL-1.1 and the Ubuntu Font Licence 1.0, for the fonts that the viewer's GUI library (egui,
-  through its crate `epaint_default_fonts`) embeds in the binary. The agent archive for static
-  Linux (musl) is built without the viewer and carries no fonts.
+  through its crate `epaint_default_fonts`) embeds in the binary. In the archive for static
+  Linux (musl) `softes664-scope` is built without the viewer and carries no fonts.
 
 Many of these licences ask for their text and the authors' copyright notices to travel with the
 binary. Every archive therefore carries `THIRD-PARTY-LICENSES.html`, generated from the crates

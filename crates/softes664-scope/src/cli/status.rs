@@ -3,8 +3,9 @@
 // softes664-scope: capture and visualization tool of softes664
 //! `status`: whether the agent captures anything or holds a reservation, for people and for the
 //! tools that switch the capture machine off. One line per capture and per reservation, or `free`.
-//! Exit status 0: free; 3: something is captured or reserved; 1: the agent was not reached. Only 0
-//! means free. A copy that is being fetched does not count: cut, it leaves the agent's file whole.
+//! Exit status 0: free; 3: something is captured, reserved or not put back yet; 1: the agent was
+//! not reached. Only 0 means free. A copy that is being fetched does not count: cut, it leaves the
+//! agent's file whole.
 
 // They panic when the output is gone.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -19,7 +20,7 @@ use crate::remote::client::{Session, Status, Timeouts};
 /// The address of the agent on this machine, where `status` and `reserve` run by default.
 pub const DEFAULT_HOST: &str = "unix:///run/softes664-scope/agent.sock";
 
-/// Exit status when something is captured or reserved.
+/// Exit status when something is captured, reserved or not put back yet.
 const BUSY: u8 = 3;
 
 /// Arguments of `status`.
@@ -59,7 +60,7 @@ pub fn run(a: &Args) -> ExitCode {
 
 /// A line per capture (`es-1: capture FILE, 12 s`) and per reservation (`es-1, es-2: reserved by
 /// WHO: WHY (ID, 61 s)`, with `, connection lost` when its holder is gone and may come back), the
-/// captures first.
+/// captures first; last one per End System whose cards are not put back yet, which is not free either.
 fn lines(status: &Status) -> Vec<String> {
     let captures = status.captures.iter().map(|c| {
         let secs = c.elapsed_ms / 1000;
@@ -72,14 +73,16 @@ fn lines(status: &Status) -> Vec<String> {
         let lost = if r.lost { ", connection lost" } else { "" };
         format!("{end_systems}: reserved by {who}: {why} ({id}, {secs} s{lost})")
     });
-    captures.chain(reservations).collect()
+    let owed = status.owed.iter();
+    let owed = owed.map(|o| format!("{}: {}", o.end_system, o.why));
+    captures.chain(reservations).chain(owed).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote::address::DEFAULT_SOCKET;
-    use crate::remote::proto::{Reservation, Running};
+    use crate::remote::proto::{Owed, Reservation, Running};
 
     #[test]
     fn the_default_host_is_the_agents_socket() {
@@ -95,6 +98,7 @@ mod tests {
             captures: Vec::new(),
             last: Vec::new(),
             reservations: Vec::new(),
+            owed: Vec::new(),
         };
         assert_eq!(lines(&empty), Vec::<String>::new());
         let status = Status {
@@ -125,6 +129,10 @@ mod tests {
                     lost: true,
                 },
             ],
+            owed: vec![Owed {
+                end_system: "es-4".into(),
+                why: "its cards are not put back yet".into(),
+            }],
             ..empty
         };
         assert_eq!(
@@ -133,6 +141,7 @@ mod tests {
                 "es-1: capture x.scope.pcapng, 12 s",
                 "es-1, es-2: reserved by deploy: new agent version (5f3a91c2-1, 61 s)",
                 "es-3: reserved by alice@laptop: board test (5f3a91c2-2, 5 s, connection lost)",
+                "es-4: its cards are not put back yet",
             ]
         );
     }

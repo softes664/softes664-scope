@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Drops, refused streams, write failures, commands during a start, and a second agent.
+//! Drops, write failures, commands during a start, and a second agent.
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 
 use super::*;
@@ -19,50 +20,8 @@ fn drops_of_both_ports_reach_the_answer_and_the_file() {
 }
 
 #[test]
-fn streams_other_than_ns_ethernet_are_refused() {
-    for (mode, why) in [
-        ("us_magic", "us time stamps"),
-        ("linktype:113", "link type 113"),
-    ] {
-        let env = Env::new(&format!("cap0={mode}"));
-        let (_server, mut a) = env.client();
-        let msg = error_msg(a.cmd(&start_line(&["cap0"])), "start");
-        assert!(
-            msg.contains("port cap0") && msg.contains(why),
-            "{mode}: {msg}"
-        );
-        assert!(env.files().is_empty(), "{mode}: {:?}", env.files());
-    }
-}
-
-#[test]
-fn stream_cut_inside_a_record_is_an_error_of_the_capture() {
-    let env = Env::new("cap0=cut_record");
-    let (_server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["cap0"])));
-    let msg = a.error();
-    assert!(
-        msg.contains("port cap0") && msg.contains("ended inside a record"),
-        "{msg}"
-    );
-    let proto::Totals { frames, drops, .. } = a.stop(&file).totals;
-    assert_eq!((frames["cap0"], drops["cap0"]), (0, None));
-    assert!(scope_file::open(&env.captures().join(&file)).is_ok());
-}
-
-/// A header just before the 3 s deadline, without a `listening on` line: the port still gets its
-/// 500 ms wait for that line, and the start succeeds.
-#[test]
-fn late_header_gets_its_listening_wait() {
-    let env = Env::new("cap0=idle,quiet,header_delay:2500");
-    let (_server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["cap0"])));
-    a.stop(&file);
-}
-
-#[test]
 fn commands_sent_during_a_start_are_answered_after_it() {
-    let env = Env::new("cap0=idle,header_delay:300");
+    let env = Env::new("cap0=idle,setup_ms:300");
     let (_server, mut a) = env.client();
     a.send(&start_line(&["cap0"]));
     a.send(r#"{"cmd":"hello"}"#);
@@ -81,16 +40,17 @@ fn captures_dir_that_is_a_file_refuses_the_start() {
     error_msg(a.cmd(&stop_line(OTHER)), "stop");
 }
 
-/// Starts `cmd` with files of at most `bytes`: a write beyond that fails, as on a full disk.
+/// Starts `cmd` with files of at most `bytes`: a write beyond that fails, as on a full disk. A child
+/// may lift the limit for itself.
 #[expect(
     unsafe_code,
     reason = "pre_exec and libc FFI (signal, setrlimit), each block with its SAFETY comment"
 )]
-fn with_file_limit(cmd: &mut Command, bytes: libc::rlim_t) {
+pub(super) fn with_file_limit(cmd: &mut Command, bytes: libc::rlim_t) {
     let set = move || {
         let limit = libc::rlimit {
             rlim_cur: bytes,
-            rlim_max: bytes,
+            rlim_max: libc::RLIM_INFINITY,
         };
         // SAFETY: signal(2) with SIG_IGN, which installs no handler, and setrlimit(2) on a valid
         // rlimit.
@@ -107,6 +67,16 @@ fn with_file_limit(cmd: &mut Command, bytes: libc::rlim_t) {
     // SAFETY: between fork and exec `set` only calls signal(2) and setrlimit(2), system calls that
     // take no lock and no memory.
     unsafe { cmd.pre_exec(set) };
+}
+
+/// Gives `env` the stand-in without the limit of [`with_file_limit`]: only the agent's writes fail.
+pub(super) fn unlimited_recorder(env: &Env) {
+    let script = format!(
+        "#!/bin/sh\nulimit -f unlimited\nexec '{}' \"$@\"\n",
+        example("fake_recorder").display()
+    );
+    fs::write(env.recorder_path(), script).unwrap();
+    fs::set_permissions(env.recorder_path(), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A full disk: the running capture says so at once, and its stop fails and puts the card back.
@@ -128,6 +98,7 @@ fn full_disk(card_fails: bool) {
     let gate = env.dir.path().join("gate");
     env.fake_modes = format!("cap0=nopace,from:{}", gate.display());
     env.set_sys("cap0", "card", AUTO);
+    unlimited_recorder(&env);
     let socket = env.socket();
     let mut cmd = env.server_command(&socket);
     with_file_limit(&mut cmd, 256 << 10);
@@ -145,23 +116,33 @@ fn full_disk(card_fails: bool) {
     }
     let error = error_msg(a.cmd(&stop_line(&file)), "stop");
     let aside = format!("{file}.failed");
-    assert!(error.contains(&aside), "{error}");
+    let recording = file.replace(".scope.pcapng", "-A.pcapng");
+    assert!(
+        error.contains(&aside) && error.contains(&recording),
+        "{error}"
+    );
     assert_eq!(error.contains("not back"), card_fails, "{error}");
     let last = proto::Finished {
         file,
         end_system: "es-1".into(),
-        outcome: proto::Outcome::Failed { error, kept: false },
+        outcome: proto::Outcome::Failed {
+            error,
+            kept: None,
+            recorded: None,
+        },
     };
     let status = Event::Status {
         captures: Vec::new(),
         last: vec![last],
         reservations: Vec::new(),
+        owed: Vec::new(),
     };
     assert_eq!(a.cmd(STATUS), status);
     if !card_fails {
         assert_eq!(env.card("cap0"), AUTO);
     }
-    assert_eq!(env.files(), [aside]);
+    // the frames that the disk did not take are in the recorder's file
+    assert_eq!(env.files(), [recording, aside]);
 }
 
 /// The data folder of a running capture takes no second agent. Its clients neither see the file
@@ -177,7 +158,7 @@ fn a_second_agent_is_refused_beside_a_capture_and_clients_wait_for_its_file() {
     let mut second = Server::spawn(env.server_command(&socket), &socket);
     let why = second.serves().unwrap_err();
     assert!(
-        why.contains("another agent serves the data folder"),
+        why.contains("another agent serves the data folder") && !why.contains("waiting"),
         "{why}"
     );
 

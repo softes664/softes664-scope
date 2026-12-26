@@ -46,7 +46,7 @@ fn a_start_of_a_reserved_end_system_needs_its_id() {
     let id_3 = reserve(&mut other, &["spare-1"]);
     let msg = error_msg(other.cmd(&start_in(&["pa", "pb"], &id_3)), "start");
     assert_eq!(msg, format!("the reservation {id_3} does not hold es-2"));
-    assert_eq!(env.files().len(), 2);
+    assert_eq!(env.shown_files().len(), 2);
     assert!(matches!(
         holder.cmd(&stop_in(&file, &id)),
         Event::Stopped(_)
@@ -235,7 +235,7 @@ fn release_ends_the_capture_started_in_the_reservation() {
 fn a_port_that_ends_while_its_reservation_ends_is_not_lost() {
     let mut env = Env::new("");
     let go = env.dir.path().join("go");
-    // The guard of `cap0` waits 5 s before it kills its tcpdump; `pa` ends after 5 frames once
+    // The guard of `cap0` waits 5 s before it kills its recorder; `pa` ends after 5 frames once
     // `go` exists.
     env.fake_modes = format!(
         "cap0=idle,ignore_int;pa=from:{},exit_after:5;pb=idle",
@@ -388,14 +388,14 @@ fn a_refused_start_leaves_the_cards_alone() {
 #[test]
 fn a_holder_whose_command_waits_is_not_silent() {
     let env = Env::new("cap0=idle;pa=idle,ignore_int;pb=idle");
-    let server = env.serve_with_silence(1000);
+    let mut server = env.serve_with_silence(1000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve(&mut holder, &["es-1"]);
     let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
     let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
-    // The guard of `pa` waits 5 s before it kills its tcpdump.
+    // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
-    thread::sleep(Duration::from_millis(300));
+    server.is_stopping(&two);
     holder.send(STATUS);
     assert!(matches!(other.ev(), Event::Stopped(_)));
     match holder.ev() {

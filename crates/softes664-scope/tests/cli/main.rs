@@ -29,7 +29,7 @@ mod test_group;
 #[path = "../../src/test_data.rs"]
 mod test_data;
 
-use test_data::{AUTO, fixed, stamped_by_the_computer, table_of};
+use test_data::{AUTO, fixed, recordable_card, recorder_keys, stamped_by_the_computer, table_of};
 use test_group::{ENDING, Group, start_with};
 
 fn scope() -> Command {
@@ -143,15 +143,17 @@ impl CaptureEnv {
         }
         fs::write(p.join("sys/class/net/cap0/operstate"), "up\n").unwrap();
         fs::write(p.join("sys/class/net/cap0/card"), fixed(100)).unwrap();
-        // The fake tcpdump and the binary through links in the temp dir: every guard, fake and
+        recordable_card(&p.join("sys/class/net/cap0"));
+        // The stand-in recorder and the binary through links in the temp dir: every guard, fake and
         // server then shows the temp dir in `ps` (see `leftovers`).
-        std::os::unix::fs::symlink(Self::built("fake_tcpdump"), p.join("tcpdump")).unwrap();
+        std::os::unix::fs::symlink(Self::built("fake_recorder"), p.join("recorder")).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_softes664-scope"), p.join("scope")).unwrap();
         let config = format!(
-            "socket = '{0}/agent.sock'\ndata_dir = '{0}/home'\ntcpdump = '{0}/tcpdump'\n\
-             sysfs = '{0}/sys'\n[[port]]\nname = \"cap0\"\nend_system = \"es-1\"\n\
+            "socket = '{0}/agent.sock'\ndata_dir = '{0}/home'\n\
+             sysfs = '{0}/sys'\n{1}[[port]]\nname = \"cap0\"\nend_system = \"es-1\"\n\
              network = \"A\"\n",
-            p.display()
+            p.display(),
+            recorder_keys(p, &p.join("recorder")),
         );
         fs::write(p.join("agent.toml"), config).unwrap();
         Self { dir }
@@ -167,6 +169,7 @@ impl CaptureEnv {
             fs::create_dir_all(&sys).unwrap();
             fs::write(sys.join("operstate"), "up\n").unwrap();
             fs::write(sys.join("card"), fixed(100)).unwrap();
+            recordable_card(&sys);
             writeln!(
                 config,
                 "[[port]]\nname = \"{port}\"\nend_system = \"es-2\"\n\
@@ -178,12 +181,13 @@ impl CaptureEnv {
         env
     }
 
-    /// A server whose fake tcpdump has the modes `fake` (`SCOPE_FAKE`), once it serves.
+    /// A server whose stand-in recorder has the modes `fake` (`SCOPE_FAKE`), once it serves.
     fn serve(&self, fake: &str) -> Job {
         let mut cmd = std::process::Command::new(self.path("scope"));
         cmd.args(["agent", "--config"])
             .arg(self.path("agent.toml"))
-            .env("SCOPE_FAKE", fake);
+            .env("SCOPE_FAKE", fake)
+            .env("SCOPE_TEST_KILL_MS", "5000");
         let mut server = Job::spawn(cmd);
         server.until("agent: serving on ");
         server

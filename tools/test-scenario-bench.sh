@@ -24,8 +24,10 @@
 #   a line ssh prints on stderr beside their state does not count, but is in the failure's reason;
 # - a scenario that fails alone, with its reason, while the next one is played and setup.sh stop
 #   still runs: no link, a t0 line later than 5 s, a capture
-#   that never starts, that fails, or that lost a
-#   port or frames, either txs failing, txs logs not fetched;
+#   that never starts, that fails, that does not end when it is stopped, or that lost a
+#   port or frames (a frame planned with a wrong FCS has to be a drop on the port it was sent to, with
+#   swapped ports too, and there alone), either txs failing, txs logs not fetched;
+# - setup.sh itself with a sender's port that has recorded, and one that does not get its queues;
 # - setup.sh start or stop failing; a sender another run has set up, which is left alone; SIGINT to
 #   the script's process group, also when the reader of its output ends with it, and SIGHUP the same
 #   way: the txs are ended, then setup.sh stop runs over a fresh ssh;
@@ -78,7 +80,8 @@ cat >"$tmp/bin/python3" <<'STANDIN'
 echo "python3 ${*: -2}" >>"$SCOPE_TEST_LOG"
 [ -z "${SCOPE_TEST_REAL_PYTHON:-}" ] || exec "$SCOPE_TEST_REAL_PYTHON" "$@"
 STANDIN
-# cargo: gen_scenario's three forms; FS-14 swaps the ports. The real one, on this checkout, when
+# cargo: gen_scenario's three forms; FS-14 swaps the ports, and every scenario sends a frame with a
+# wrong FCS on the networks SCOPE_TEST_BAD_FCS (default none). The real one, on this checkout, when
 # SCOPE_TEST_REAL_CARGO names it.
 cat >"$tmp/bin/cargo" <<'STANDIN'
 #!/usr/bin/env bash
@@ -106,7 +109,7 @@ case $1 in
     esac
     swap=0
     [ "$3" != FS-14 ] || swap=1
-    echo "version=1 periods=4 swap_ports=$swap"
+    echo "version=1 periods=4 swap_ports=$swap bad_fcs=${SCOPE_TEST_BAD_FCS:--}"
     ;;
 *)
     mkdir -p "$3"
@@ -187,8 +190,9 @@ done
 STANDIN
 # softes664-scope: capture (never starts for the scenario SCOPE_TEST_NO_START; runs
 # SCOPE_TEST_CAPTURE_TIME s, default 1; then fails for SCOPE_TEST_CAPTURE_FAIL, and has lost a port
-# for SCOPE_TEST_PORT_FAIL) and info (drops of SCOPE_TEST_DROPS, default none). Like the real one,
-# the capture ends at SIGINT, also when it was started with SIGINT ignored; it records that.
+# for SCOPE_TEST_PORT_FAIL) and info (drops of SCOPE_TEST_DROPS, default none; for the scenario
+# SCOPE_TEST_DROPS_OF alone when that is set); with SCOPE_TEST_STUCK the capture does not end when it
+# is told to. Like the real one, the capture ends at SIGINT, also when it was started with SIGINT ignored; it records that.
 cat >"$tmp/bin/fake-scope" <<'STANDIN'
 #!/usr/bin/env bash
 if [ "$1" == capture ] && [ -z "${FAKE_SCOPE_INT:-}" ]; then
@@ -212,6 +216,12 @@ capture)
     fi
     echo "agent ssh://tester@bench-host: softes664-scope 0.0.0" >&2
     echo "started capture.scope.pcapng; stopping after N s (Ctrl-C stops earlier)" >&2
+    if [ -n "${SCOPE_TEST_STUCK:-}" ]; then
+        # As the real one: a SIGTERM after the SIGINT changes nothing.
+        trap '' TERM
+        trap 'echo "scope stopped by SIGINT" >>"$SCOPE_TEST_LOG"' INT
+        while :; do sleep 0.2; done
+    fi
     sleep "${SCOPE_TEST_CAPTURE_TIME:-1}" &
     wait $!
     if [[ $out == */"${SCOPE_TEST_PORT_FAIL:-none}".bench.scope.pcapng ]]; then
@@ -223,21 +233,28 @@ capture)
     ;;
 info)
     echo "file: $2"
-    echo "drops: ${SCOPE_TEST_DROPS:-A 0, B 0}"
+    drops=${SCOPE_TEST_DROPS:-A 0, B 0}
+    [ -z "${SCOPE_TEST_DROPS_OF:-}" ] || [[ $2 == */"$SCOPE_TEST_DROPS_OF".bench.* ]] ||
+        drops="A 0, B 0"
+    [ "$drops" == - ] || echo "drops: $drops"
     echo "channel A (capa): 10 frames"
     echo "channel B (capb): 9 frames"
     ;;
 esac
 STANDIN
 # On the sender: sudo runs its command (setup.sh only recorded; its SCOPE_TEST_SETUP_FAIL, start or
-# stop, fails with SCOPE_TEST_SETUP_EXIT, default 1), timeout runs its command, cc builds the txs
+# stop, fails with SCOPE_TEST_SETUP_EXIT, default 1; with SCOPE_TEST_SETUP_RUNS, a folder of
+# programs, it runs with these), timeout runs its command, cc builds the txs
 # stand-in, date +%s%N gives a fixed time.
 cat >"$tmp/bin/sudo" <<'STANDIN'
 #!/usr/bin/env bash
 [ "$1" != -n ] || shift
 echo "sudo $*" >>"$SCOPE_TEST_LOG"
 [[ " $* " != *" setup.sh ${SCOPE_TEST_SETUP_FAIL:-none} "* ]] || exit "${SCOPE_TEST_SETUP_EXIT:-1}"
-[[ " $* " != *" setup.sh "* ]] || exit 0
+if [[ " $* " == *" setup.sh "* ]]; then
+    [ -n "${SCOPE_TEST_SETUP_RUNS:-}" ] || exit 0
+    PATH=$SCOPE_TEST_SETUP_RUNS:$PATH
+fi
 exec "$@"
 STANDIN
 cat >"$tmp/bin/timeout" <<'STANDIN'
@@ -363,8 +380,7 @@ run_bench "$out_dir" FS-01
 sender='^ssh tester@sender-host'
 remote=tester@sender-host:$dir_re
 capture='^scope capture --host ssh://tester@bench-host --end-system=es-1 --channel A --channel B --table .*/FS-01/FS-01\.table\.bin'
-capture+=' --periods 4 --filter ether\[0:4\] = 0x03000000'
-capture+=' --seconds 26 -o .*/FS-01/FS-01\.bench\.scope\.pcapng$'
+capture+=' --periods 4 --seconds 26 -o .*/FS-01/FS-01\.bench\.scope\.pcapng$'
 if [ "$status" -eq 0 ] && in_order \
     '^cargo .*--bench-args .* FS-01$' '^python3 00:00:5e:00:53:02 192\.0\.2\.255:9$' '^python3 00:00:5e:00:53:01 ' \
     "$sender true$" '^ssh tester@bench-host true$' '^ssh tester@bench-host busy-check$' \
@@ -480,13 +496,13 @@ fi
 # and skipped by --all (which finds FS-38's folder in the way, not FS-25's)
 use_case real
 export SCOPE_TEST_REAL_CARGO=$real_cargo
-run_bench "$out_dir" FS-20 FS-26
+SCOPE_TEST_DROPS_OF=FS-26 SCOPE_TEST_DROPS="A 1, B 0" run_bench "$out_dir" FS-20 FS-26
 if [ "$status" -eq 0 ] &&
     [ "$(cat "$out_dir/FS-20/version" "$out_dir/FS-26/version")" == $'2\n2' ] &&
-    grep -q '^scope capture .*/FS-20\.table\.bin --periods 17 .* --seconds 28 ' "$log" &&
-    grep -q '^scope capture .*/FS-26\.table\.bin --periods 4 .* --seconds 26 ' "$log" &&
+    grep -q '^scope capture .*/FS-20\.table\.bin --periods 17 --seconds 28 ' "$log" &&
+    grep -q '^scope capture .*/FS-26\.table\.bin --periods 4 --seconds 26 ' "$log" &&
     grep -qx 'planned: A 952 frames, B 952 frames' "$out_dir/run.log"; then
-    pass "the real gen_scenario: version, periods and length of each scenario reach the capture"
+    pass "the real gen_scenario: version, periods and length reach the capture, FS-26's drop is planned"
 else
     fail "real gen_scenario: $(show)"
 fi
@@ -712,6 +728,18 @@ else
     fail "no link: $(show)"$'\n'"run.log: $summary"
 fi
 
+# 8a1. the capture that is stopped then does not end: it is ended after SCOPE_STOP_WAIT, and the
+# output says where its file is
+use_case stuck
+SCOPE_LINK_WAIT=2 SCOPE_STOP_WAIT=2 SCOPE_TEST_NO_LINK=FS-01 SCOPE_TEST_STUCK=1 \
+    run_bench "$out_dir" FS-01
+if [ "$status" -eq 1 ] && [[ $out == *"the capture did not end within 2 s"*"stays with the agent"* ]] &&
+    stopped_last && [ "$(grep -c '^scope stopped by SIGINT' "$log")" -eq 1 ] && [ "$took" -lt 30 ]; then
+    pass "a capture that does not end when it is stopped: ended after its time, its file named"
+else
+    fail "a capture that does not end: $(show)"
+fi
+
 # 8a2. ssh prints a line of its own on stderr: both links are seen all the same; without a link the
 # line is in the reason
 use_case sshsays
@@ -760,6 +788,35 @@ if [ "$status" -eq 1 ] && grep -qx 'FS-01: FAILED: capture drops: A 0, B 30' "$o
 else
     fail "capture drops: $(show)"
 fi
+# A frame with a wrong FCS is a drop on the port it was sent to, and only there. drops_of LABEL ID
+# BAD_FCS DROPS REASON: REASON is `ok` or what follows `FAILED: capture ` in the summary.
+drops_of() {
+    local want="$2: ok" code=0
+    [ "$5" == ok ] || { want="$2: FAILED: capture $5" code=1; }
+    use_case "$1"
+    SCOPE_TEST_BAD_FCS=$3 SCOPE_TEST_DROPS=$4 run_bench "$out_dir" "$2"
+    if [ "$status" -eq "$code" ] && grep -qxF "$want" "$out_dir/run.log"; then
+        pass "drops $4 with a damaged frame on $3 ($2): ${want#*: }"
+    else
+        fail "drops $4 with a damaged frame on $3 ($2): $(show)"
+    fi
+}
+sent="the port that was sent a frame with a wrong FCS"
+drops_of damaged-1 FS-01 A "A 1, B 0" ok
+drops_of damaged-2 FS-01 A "A 0, B 0" "drops: A 0, B 0: none on A, $sent"
+drops_of damaged-3 FS-01 A "A 0, B 1" \
+    "drops: A 0, B 1: none on A, $sent; capture drops: A 0, B 1"
+drops_of damaged-4 FS-01 A "A 2, B 1" "drops: A 2, B 1"
+drops_of damaged-5 FS-01 AB "A 1, B 12" ok
+drops_of damaged-6 FS-01 AB "A 1, B 0" "drops: A 1, B 0: none on B, $sent"
+drops_of damaged-7 FS-01 A "unknown" "drops: unknown"
+drops_of damaged-8 FS-01 A - "drops: not recorded"
+drops_of damaged-9 FS-01 A "B 0" "drops: B 0: no count for A, $sent"
+drops_of damaged-10 FS-01 - "unknown" "drops: unknown"
+drops_of damaged-11 FS-14 A "A 0, B 1" ok
+drops_of damaged-12 FS-14 A "A 1, B 0" \
+    "drops: A 1, B 0"
+drops_of damaged-13 FS-14 B "A 1, B 0" ok
 use_case fetch
 SCOPE_TEST_FETCH_FAIL=1 run_bench "$out_dir" FS-01
 if [ "$status" -eq 1 ] && grep -qx 'FS-01: FAILED: fetch of the txs logs' "$out_dir/run.log" &&
@@ -804,6 +861,90 @@ if [ "$status" -eq 1 ] && grep -qx 'FS-01: ok' "$out_dir/run.log" &&
     pass "setup.sh stop fails: exit 1 although every scenario was played, setup.sh kept there"
 else
     fail "setup.sh stop fails: $(show)"
+fi
+
+# 8d. setup.sh itself, on a sender whose port txa has recorded and has one queue: it gets its queues
+# back, which the output says, and the run goes on; without them it ends before any scenario. The
+# file queues has the number; tc refuses mqprio for a port with one.
+mkdir "$tmp/setup-bin"
+for tool in ethtool ip tc sysctl systemctl phc2sys; do
+    cat >"$tmp/setup-bin/$tool" <<'STANDIN'
+#!/usr/bin/env bash
+name=${0##*/}
+now=4
+case "$name $2 ${4:-}" in
+"ethtool txa "* | "tc "*" txa") now=$(cat "$SCOPE_TEST_HOME/queues") ;;
+esac
+qdiscs=$SCOPE_TEST_HOME/qdiscs-${4:-}
+case "$name $1 ${2:-}" in
+"tc qdisc show") exec cat "$qdiscs" ;;
+esac
+case "$name $1" in
+"ethtool -l")
+    printf 'Pre-set maximums:\nCombined:\t4\nCurrent hardware settings:\nCombined:\t%s\n' "$now"
+    exit
+    ;;
+"ethtool -k") exit ;;
+"sysctl -n") echo 0 && exit ;;
+esac
+echo "$name $*" >>"$SCOPE_TEST_LOG"
+case "$name $*" in
+"ethtool -L txa "*)
+    [ -z "${SCOPE_TEST_NO_QUEUES:-}" ] || exit 1
+    echo "$4" >"$SCOPE_TEST_HOME/queues"
+    ;;
+"tc qdisc "*mqprio*)
+    if [ "$now" -lt 2 ]; then
+        echo "Error: sch_mqprio_lib: Queues 1:1 for TC 1 exceed the 1 TX queues available." >&2
+        exit 2
+    fi
+    echo "qdisc mqprio 100: root tc 2 map 1 1 1 0" >"$qdiscs"
+    ;;
+"tc qdisc del "*) echo "qdisc mq 0: root" >"$qdiscs" ;;
+phc2sys*)
+    echo "$$" >>"$SCOPE_TEST_PIDS"
+    for ((i = 0; i < 600; i++)); do
+        echo "phc2sys[2.000]: CLOCK_REALTIME phc offset 12 s2 freq +100 delay 500"
+        sleep 0.1
+    done
+    ;;
+esac
+exit 0
+STANDIN
+done
+chmod +x "$tmp/setup-bin"/*
+# recorded_sender NAME: a case whose sender has a port that has recorded.
+recorded_sender() {
+    local port
+    use_case "$1"
+    echo 1 >"$SCOPE_TEST_HOME/queues"
+    for port in txa txb; do
+        echo "qdisc mq 0: root" >"$SCOPE_TEST_HOME/qdiscs-$port"
+        mkdir -p "$tmp/$1/sys/class/net/$port/queues/tx-0/byte_queue_limits"
+        echo 0 >"$tmp/$1/sys/class/net/$port/queues/tx-0/byte_queue_limits/limit_min"
+        echo 0x1003 >"$tmp/$1/sys/class/net/$port/flags"
+    done
+}
+recorded_sender recorded
+SCOPE_SYS_ROOT=$tmp/recorded/sys SCOPE_RUN_DIR=$tmp/recorded/run \
+    SCOPE_TEST_SETUP_RUNS=$tmp/setup-bin run_bench "$out_dir" FS-01
+if [ "$status" -eq 0 ] && [[ $out == *"queues of txa: 1 "*"; now 4 "*"which stays"* ]] &&
+    in_order '^ethtool -L txa combined 4$' '^tc .* txa .*mqprio' '^phc2sys ' '^txs txa ' \
+        '^tc qdisc del dev txa root$' && ! grep -q '^ethtool -[LK] txb' "$log" &&
+    [ "$(cat "$SCOPE_TEST_HOME/queues")" == 4 ]; then
+    pass "a port of the sender that has recorded: its queues given back and said, the run passes"
+else
+    fail "a port of the sender that has recorded: $(show)"
+fi
+recorded_sender noqueues
+SCOPE_SYS_ROOT=$tmp/noqueues/sys SCOPE_RUN_DIR=$tmp/noqueues/run SCOPE_TEST_NO_QUEUES=1 \
+    SCOPE_TEST_SETUP_RUNS=$tmp/setup-bin run_bench "$out_dir" FS-01
+if [ "$status" -eq 1 ] && [[ $out == *"port txa has 1 transmit queue and needs 2 to send"* ]] &&
+    [[ $out == *"setup.sh start failed"* ]] && stopped_last &&
+    ! grep -qE '^(scope |txs |phc2sys )' "$log"; then
+    pass "a port of the sender that does not get its queues: named, nothing played, stop ran"
+else
+    fail "a port of the sender without its queues: $(show)"
 fi
 
 # 9. SIGINT to the script's process group while the txs send: the capture is stopped (also when the

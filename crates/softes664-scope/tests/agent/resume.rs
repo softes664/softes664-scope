@@ -215,16 +215,16 @@ fn a_start_and_a_stop_with_its_id_do_not_take_a_lost_reservation_over() {
 #[test]
 fn a_resume_that_waits_in_the_agent_is_in_time() {
     let env = Env::new("cap0=idle;pa=idle,ignore_int;pb=idle");
-    let server = env.serve_with_silence(3000);
+    let mut server = env.serve_with_silence(3000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let mut back = server.connect();
     let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
     let id = reserve_resumable(&mut holder, &["es-1"]);
     let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
-    // The guard of `pa` waits 5 s before it kills its tcpdump.
+    // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
-    thread::sleep(Duration::from_millis(300));
+    server.is_stopping(&two);
     back.send(&resume_line(&id));
     assert!(matches!(other.ev(), Event::Stopped(_)));
     assert_eq!(back.ev(), Event::Reserved { id: id.clone() });
@@ -245,7 +245,7 @@ fn a_resume_that_comes_too_late_to_a_busy_agent_is_refused() {
     let id = reserve_resumable(&mut holder, &["es-1"]);
     let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
-    // The guard of `pa` waits 5 s before it kills its tcpdump.
+    // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
     thread::sleep(silence + Duration::from_millis(100));
     back.send(&resume_line(&id));

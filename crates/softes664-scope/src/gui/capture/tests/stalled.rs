@@ -21,8 +21,8 @@ use crate::remote::fake_ssh::FakeSsh;
 use crate::remote::proto::{self, Event};
 
 /// The longest the end of a session may take here: more than the 5 s that a quit waits at most,
-/// also on a busy machine, and well before the 30 s and 300 s of the parts of a file and the
-/// answers that do not come.
+/// also on a busy machine, and well before the times that the parts of a file and the
+/// answers that do not come are waited for.
 const SOON: Duration = Duration::from_secs(15);
 
 /// The file of the capture.
@@ -94,6 +94,7 @@ fn answer_to(cmd: &str, had: Had) -> Vec<u8> {
             captures: Vec::new(),
             last: Vec::new(),
             reservations: Vec::new(),
+            owed: Vec::new(),
         }),
         "fetch" => {
             let size = BYTES.len() as u64;

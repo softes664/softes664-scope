@@ -62,6 +62,10 @@ with those on the synthetic one (see "Playing a scenario on the bench").
   the table's link speed) must not pass the start of the next frame, and no frame may start
   before T0. A scenario that breaks this is an error of the file.
 
+Another file of this form is `tools/sender/card-check.toml`: schedules without a fault but bursts,
+for the check of a network card that is to record (`tools/card-check.sh`).
+They are no part of the catalogue.
+
 The table `synth:tx_100_ab` is `tx_100`'s table (`tests/data`) with every VL on A and B. Per
 period it sends 16 frames of VL 17, 8 of VL 18 and 32 of VL 19; a VL 19 message is two
 fragments, so message `k` is frames `2k` and `2k + 1`.
@@ -93,6 +97,7 @@ scope = { copy_missing = 1 }
 | `clause` | required: Part 7 clause numbers, `-` for none |
 | `es_counter` | required: the receiving End System's health counter label |
 | `table`, `periods` | required, from the scenario or from `[defaults]` (the scenario's own value wins); `periods` 1 or more |
+| `speed` | the link speed in Mb/s, 10, 100 or 1000 (the table's own when left out): it is put into the table before the schedule is made, so times on the wire, bursts and the check for overlap follow it, and the table file written holds it |
 | `faults` | the faults, applied in this order (optional: none) |
 | `scope` | the warnings scope shows: warning keys of `info-json.md` with their counts; `{}` for none; a count of 0 is the same as the key left out |
 | `gap` | what scope does not check of this fault (`scope` then holds what it shows today) |
@@ -102,10 +107,10 @@ scope = { copy_missing = 1 }
 
 - Reading the file refuses an unknown key (in a scenario, in `[defaults]` or at the top), an
   unknown fault kind or field, a missing required key, an empty ID or one with other characters,
-  a duplicate ID, version 0, periods 0, an unknown warning key, a table that cannot be read, a
-  scenario without `scope` and without `pending_bench` or `bench`, an empty `bench`, and `bench`
-  together with `pending_bench`. The error names the scenario (its ID, or `scenario[i]` when it has
-  none) and, for a fault, its place in the list (`faults[2]`).
+  a duplicate ID, version 0, periods 0, a speed no table has, an unknown warning key, a table that
+  cannot be read, a scenario without `scope` and without `pending_bench` or `bench`, an empty
+  `bench`, and `bench` together with `pending_bench`. The error names the scenario (its ID, or
+  `scenario[i]` when it has none) and, for a fault, its place in the list (`faults[2]`).
 - Building the frames refuses a table without a link speed, a fault that names a VL the table
   does not have, a frame the network does not carry (dropped by an earlier fault, or past the
   last period), a field out of range (the cases are under "Fault kinds"), and frames that start
@@ -221,8 +226,9 @@ It prints the frames per network (`FS-02 v1: A 224 frames, B 223 frames -> out`)
 cargo run -p scope-file --example gen_scenario -- --bench-args tests/data/scenarios.toml FS-14
 ```
 
-prints the one line a bench run of the scenario needs, its version, periods and whether it
-swaps the ports: `version=1 periods=4 swap_ports=1`. A scenario with `bench` has no
+prints the one line a bench run of the scenario needs, its version, periods, whether it swaps the
+ports, and the networks on which it sends a frame with a wrong FCS (`A`, `B`, `AB` or `-`):
+`version=1 periods=4 swap_ports=1 bad_fcs=-`. A scenario with `bench` has no
 such line: it ends with exit code 1 and the reason.
 
 A wrong argument list ends with exit code 2, an error of the file or the scenario with exit code 1
@@ -439,13 +445,14 @@ period, over which scope phases one network's channels against the other's by SN
 
 A bench run sends the schedule files of a scenario from a real machine, captures them on another,
 and compares what scope shows on that capture with what it shows on the synthetic one. It needs
-two machines:
+two machines; `tools/scenario-bench.sh` is not made for one machine in both roles:
 
 - the **sender**: Linux with two Ethernet ports that send a frame at a hardware launch time and
   stamp sent frames (the tools were written for the Intel I210, driver `igb`), chrony keeping its
   clock and its TAI offset, a C compiler, `ethtool`, `tc`, `phc2sys` (linuxptp), and `sudo` without
   a password;
-- the **bench host**: the capture host with the capture agent, deployed from the same version of
+- the **bench host**: the capture host with the capture agent and network cards that it can record with
+  ([agent-service.md](agent-service.md#the-cards), "The cards"), the agent deployed from the same version of
   the source as the `softes664-scope` used with `tools/deploy-agent.sh` (an agent that does not
   know `periods` refuses the capture), one capture port cabled to each of the sender's ports.
 
@@ -460,6 +467,7 @@ its toolchain, `python3` (it sends the magic packets) and a release build of `so
 | `tools/sender/txs.c` | the sender program: sends one schedule file out of one port, each frame at its launch time, and logs the hardware stamp of each |
 | `tools/sender/sch.c`, `sch.h` | the schedule file reader `txs` uses |
 | `tools/sender/setup.sh` | sets up the sender's two ports and clocks for `txs` (`start`) and gives them back (`stop`) |
+| `tools/sender/clocks.c` | reads the clocks of ports against the system clock; for `setup.sh start --shared` and the card check, not for this run |
 | `tools/sender/sch_check.c` | prints what a schedule file holds; used by the tests only |
 
 The run script copies `txs` and `setup.sh` to a folder of its own on the sender, builds `txs` there
@@ -501,6 +509,7 @@ These have a default and no key:
 | `SCOPE_WAKE_WAIT` | 180 | seconds to wait for each host to answer ssh, and for the sender's TAI offset |
 | `SCOPE_START_WAIT` | 60 | seconds to wait for a capture to start |
 | `SCOPE_LINK_WAIT` | 10 | seconds to wait after that for the link of the sender's ports; each capture is longer by it |
+| `SCOPE_STOP_WAIT` | 420 | seconds a capture gets to end and to fetch its file |
 | `SCOPE_SSH`, `SCOPE_SCP` | `ssh`, `scp` | the programs to use |
 
 The run first refuses an unknown ID and a synthetic only one. It wakes both hosts, refuses unless
@@ -514,7 +523,17 @@ scenario that fails is reported and the run goes on with the next one. At the en
 failure, Ctrl-C or a closed terminal, a capture that still runs is stopped, what still sends is
 ended and `setup.sh stop` gives the sender's ports and clocks back, except the port settings it made
 with `ethtool`: 100 Mb/s full duplex (the link speed of the catalogue's table), no pause, no EEE, a
-longer TX ring. The run leaves both hosts powered on.
+longer TX ring. The run leaves both hosts powered on. A capture that is stopped gets 7 minutes to end
+and to fetch its file, more than it needs to give up by itself; one that is ended then leaves its file
+with the agent, in `captures/` of the agent's data folder, and the run says so.
+
+A port of the sender that the capture recorder has used before has one queue, and the sender needs two.
+`setup.sh start` then gives it all its queues, GRO and `rxvlan` back first, as after power-on, and says
+so (`queues of PORT: ...`); that stays too. If the port cannot have two queues, the run ends there with
+the port, the queues it has and those it needs. It ends there too when somebody has set a queueing
+discipline on a port of the sender (`tc qdisc show dev PORT`: one whose handle is not `0:`), since
+the set-up would replace it; `stop` removes only what `start` has set. IPv6 and ARP, which `start`
+switches off on both ports, come back as they were before.
 
 One run has the sender at a time: `setup.sh start` refuses while the sender is set up, and the
 refused run leaves that set-up alone. A set-up whose run could not end it (the computer it was
@@ -539,6 +558,15 @@ and dropped ones, and the load of the bench host. An `OUT_DIR/ID` that exists is
 scenario again into a new `OUT_DIR`. The exit code is 0 when every scenario was played without a
 sender or capture failure (a capture port that failed or dropped frames is one); it says nothing
 about the warnings, which the bench check compares.
+
+The capture recorder counts a damaged frame as a dropped one. So a port that is sent a frame planned
+with a wrong FCS (`fcs_bad`, as in FS-26) has to have 1 drop or more, and 0 there is a failure; every
+other port, and every port of any other scenario, has to have 0. An unknown count is a failure
+everywhere. With `swap_ports` the frame reaches the port set as the other network, and `drops:` names
+that port. How many drops one damaged frame gives is not judged, for the card may count it in more than
+one counter. So these counts do not tell whether another frame was lost on the same port: the bench
+check does, which finds every planned frame missing from the capture. Nothing finds a lost frame of
+other traffic there. FS-26 has not been played with the recorder yet.
 
 Frames closer together than about 0.5 ms may have no stamp in the log: the card stamps one frame
 at a time. They are sent on time all the same.
@@ -573,7 +601,9 @@ For each scenario with a bench capture:
    that offset fails;
 5. the warnings must be those of the synthetic capture: the same kinds on the same planned frames
    and slots. A warning about a pair of copies may sit on either of the two. A bench capture without
-   counts of lost frames differs by its `drops_unknown`.
+   counts of lost frames differs by its `drops_unknown`. One difference is expected: `drops` on the
+   port that carries a network with a frame planned with a wrong FCS. Without a drop there the check
+   fails.
 
 A difference fails the check and is printed with the side it was found on. A capture fails it too
 when its ID is not in the catalogue or its `version` file is missing, and so does a check that
@@ -592,9 +622,8 @@ What it does not reach:
 - frames the sending card changes, as the I210 pads a frame shorter than 60 bytes: the capture
   fails at step 2, and its warnings are not compared. Such a scenario is made synthetic only
   (`bench`);
-- traffic other than VL frames: the capture filter keeps only frames whose destination MAC starts
-  with `03:00:00:00`, the constant field of the catalogue's table, and drops the rest on the bench
-  host;
+- traffic other than VL frames: the check leaves out the frames whose destination MAC does not start
+  with `03:00:00:00`, the constant field of the catalogue's table;
 - the text and the measured values of a warning: only its kind and what it names are compared.
 
 ## Schedule file, format version 1

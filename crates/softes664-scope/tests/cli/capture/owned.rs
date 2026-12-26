@@ -132,7 +132,10 @@ fn a_capture_whose_reservation_was_released_is_fetched() {
     assert_eq!(fetched_frames(&env), 2240);
     let running = other.running();
     assert_eq!(running["file"], started["file"], "{running}");
-    assert_eq!(env.host_files(), [started["file"].as_str().unwrap()]);
+    let mut left = env.host_files();
+    // the recorder's file of the running capture
+    left.retain(|f| !f.starts_with('.'));
+    assert_eq!(left, [started["file"].as_str().unwrap()]);
     drop(server);
     env.assert_no_leftovers();
 }
@@ -160,7 +163,7 @@ fn a_refused_reservation_starts_nothing() {
 #[test]
 fn a_refused_start_leaves_the_end_system_free() {
     let env = CaptureEnv::new();
-    let _server = env.serve("cap0=fail_start");
+    let _server = env.serve("cap0=refuse:busy");
     let r = Job::spawn(testers(&env)).end();
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(r.stderr.contains("agent refused `start`: "), "{}", r.stderr);

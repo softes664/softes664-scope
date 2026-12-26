@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The offsets of the port clocks: read once every channel has had a frame, and again after the
-//! streams have ended. The clocks are the readings of `SCOPE_FAKE_PHC`.
+//! recordings have ended. The clocks are the readings of `SCOPE_FAKE_PHC`.
 
 use scope_core::model::{CopySkew, Run, WarningKind};
 use scope_file::blocks::{ClockOffsets, Stats};
@@ -87,13 +87,16 @@ fn unreadable_port_clocks_do_not_fail_the_capture() {
         (None, "pa=0,0;pb=2 ms", false, ["pb=2 ms", "SCOPE_FAKE_PHC"]),
     ] {
         let env = Env::with_clocks("pb=net:B", phc);
-        if let Some(device) = device {
-            for port in ["pa", "pb"] {
-                let net = env.dir.path().join("sys/class/net");
-                fs::create_dir_all(net.join(port).join("device/ptp").join(device)).unwrap();
+        let (mut server, mut a) = env.client();
+        // Without a good clock the agent would not have started.
+        for port in ["pa", "pb"] {
+            let net = env.dir.path().join("sys/class/net");
+            let clocks = net.join(port).join("device/ptp");
+            fs::remove_dir_all(&clocks).unwrap();
+            if let Some(device) = device {
+                fs::create_dir_all(clocks.join(device)).unwrap();
             }
         }
-        let (mut server, mut a) = env.client();
         let file = started_file(a.cmd(&start_line(&["pa", "pb"])));
         a.frames_reach(&[("pa", 2240), ("pb", 2240)]);
         a.stop(&file);
@@ -140,7 +143,7 @@ fn a_capture_ended_by_a_signal_writes_the_clock_offsets() {
 
 #[test]
 fn a_refused_start_leaves_no_clock_reading_behind() {
-    let env = Env::with_clocks("pb=fail_start", "pa=0,0;pb=2000000,2000400");
+    let env = Env::with_clocks("pb=refuse:busy", "pa=0,0;pb=2000000,2000400");
     let (mut server, mut a) = env.client();
     error_msg(a.cmd(&start_line(&["pa", "pb"])), "start");
     let file = started_file(a.cmd(&start_line(&["pa"])));
@@ -173,10 +176,10 @@ fn until_frames(c: &mut Client, ports: &[&str], n: u64) {
     });
 }
 
-/// No reading before the last channel has its first frame; the second one after every stream has
-/// ended (tcpdump's summary is its last output).
+/// No reading before the last channel has its first frame; the second one after every recording
+/// has ended.
 #[test]
-fn the_clocks_are_read_after_the_first_frames_and_after_the_streams() {
+fn the_clocks_are_read_after_the_first_frames_and_after_the_recordings() {
     let env = streaming(",from:GATE", "");
     let mut server = env.serve();
     let mut c = server.connect();
@@ -201,9 +204,9 @@ fn the_clocks_are_read_after_the_first_frames_and_after_the_streams() {
         assert_in_order(
             &log,
             &[
-                &format!("{port}: tcpdump: listening on"),
+                &format!("port {port}: records"),
                 CLOCKS_FIRST,
-                &format!("{port}: 0 packets dropped by kernel"),
+                &format!("port {port}: the end of its recording"),
                 CLOCKS_LAST,
             ],
         );

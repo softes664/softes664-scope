@@ -130,8 +130,8 @@ pub fn end_button(m: &Machine) -> Option<EndButton> {
         Phase::Idle | Phase::Connecting => return None,
         Phase::Ready => {
             m.table.as_ref()?;
-            // grey while somebody else uses the End System
-            let ground = if m.taken().is_some() {
+            // grey while somebody else uses the End System or the choice holds a refused port
+            let ground = if m.taken().is_some() || m.holds_refused() {
                 pal::DIALOG_BUTTON
             } else {
                 pal::CAPTURE_START
@@ -569,9 +569,6 @@ impl<'a> Form<'a> {
         let ground = ui.painter().add(egui::Shape::Noop);
         let outer = ui.available_rect_before_wrap();
         let inner = egui::Frame::new().inner_margin(16.0).show(ui, |ui| {
-            let help = "A capture filter, for example: ether src 02:00:00:00:00:20";
-            option(ui, "Record only", "all frames", &mut self.m.filter, help);
-            ui.add_space(12.0);
             let help = "Your comment, saved in the file.";
             option(ui, "Note", "empty", &mut self.m.note, help);
         });

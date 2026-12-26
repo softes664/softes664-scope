@@ -9,9 +9,9 @@
 #    the file, before any cargo step;
 # 2. with every tools/test-*.sh listed, the guard passes and the first cargo step runs;
 # 3. an unknown flag is a usage error, status 2;
-# 4. with a stub cargo that succeeds and stand-ins for the scripts it calls, a script in
-#    tools/verify.d/ finds VERIFY_CARGO_TEST=1 and `cargo test` runs; with --no-cargo-test the script
-#    finds it set and empty and `cargo test` does not run;
+# 4. with a stub cargo that succeeds and stand-ins for the scripts it calls, tools/analyzer-steps.sh
+#    runs once and it and a script in tools/verify.d/ find VERIFY_CARGO_TEST=1, and `cargo test`
+#    runs; with --no-cargo-test both find it set and empty and `cargo test` does not run;
 # 5. a script in tools/verify.d/ that fails stops it before `cargo test`.
 # What it does not reach: what the steps check, and the open copy step, which needs a git checkout.
 set -euo pipefail
@@ -75,24 +75,27 @@ stand_in() {
     chmod +x "$1"
 }
 stand_in "$tmp/bin/cargo" "echo \"cargo \$*\" >>'$log'"
-for t in "$fake"/tools/test-*.sh "$fake/tools/module-size.sh"; do stand_in "$t" 'exit 0'; done
+for t in "$fake"/tools/test-*.sh "$fake"/tools/{module-size,recorder-check}.sh; do stand_in "$t" 'exit 0'; done
 seen=$tmp/seen
 stand_in "$fake/tools/verify.d/record.sh" "echo \"\${VERIFY_CARGO_TEST-unset}\" >'$seen'"
+stand_in "$fake/tools/analyzer-steps.sh" "echo \"\${VERIFY_CARGO_TEST-unset}\" >>'$seen-analyzer'"
 # No git checkout above the temp root counts.
 export GIT_CEILING_DIRECTORIES=$tmp
-# hands_over VALUE TESTS FLAG...: verify.sh with the flags passes, the script in verify.d found VALUE,
-# and `cargo test` ran TESTS times.
+# hands_over VALUE TESTS FLAG...: verify.sh with the flags passes, the analyzer's steps, run once, and
+# the script in verify.d found VALUE, and `cargo test` ran TESTS times.
 hands_over() {
-    local value=$1 tests=$2 found ran
+    local value=$1 tests=$2 found analyzer ran
     shift 2
-    rm -f "$seen"
+    rm -f "$seen" "$seen-analyzer"
     run "$@"
     found=$(cat "$seen" 2>/dev/null || echo "no run")
+    analyzer=$(cat "$seen-analyzer" 2>/dev/null || echo "no run")
     ran=$(grep -c '^cargo test' "$log" || true)
-    if [ "$status" -eq 0 ] && [ "$found" = "$value" ] && [ "$ran" -eq "$tests" ]; then
-        pass "VERIFY_CARGO_TEST is '$value' for tools/verify.d/ with flags '$*'"
+    if [ "$status" -eq 0 ] && [ "$found" = "$value" ] && [ "$analyzer" = "$value" ] &&
+        [ "$ran" -eq "$tests" ]; then
+        pass "VERIFY_CARGO_TEST is '$value' for the analyzer and tools/verify.d/ with flags '$*'"
     else
-        fail "flags '$*': status $status, VERIFY_CARGO_TEST '$found', cargo: $(cat "$log"), output: $out"
+        fail "flags '$*': status $status, VERIFY_CARGO_TEST '$found', analyzer '$analyzer', cargo: $(cat "$log"), output: $out"
     fi
 }
 hands_over 1 1

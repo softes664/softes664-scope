@@ -13,11 +13,12 @@ use super::machine::{Asked, Channel, EndSystem, Line, Tone};
 use super::own::{Found, Own, Taken};
 use super::steady::Steady;
 use super::*;
-use crate::agent::tcpdump::test_bins;
+use crate::agent::test_bins;
 use crate::remote::address::Address;
 use crate::remote::client::{self, CaptureTable, Request};
 use crate::remote::proto::{
-    self, Event, FileInfo, Finished, Network, Outcome, PortInfo, Running, Start, TableInfo,
+    self, Event, FileInfo, Finished, Network, Outcome, PortInfo, RefusedPort, Running, Start,
+    TableInfo, Totals,
 };
 use crate::test_data::table_of;
 
@@ -28,6 +29,7 @@ mod live;
 mod machine;
 mod origin;
 mod own;
+mod refused;
 mod stalled;
 pub(in crate::gui) mod states;
 mod table_list;
@@ -159,6 +161,26 @@ fn running(elapsed_ms: u64, frames: u64, errors: &[&str]) -> Running {
     }
 }
 
+/// A finished capture with `frames` of `eth1`, and the ports that failed, each with its cause.
+fn totals(frames: u64, failed: &[(&str, &str)]) -> Totals {
+    let failed = failed.iter();
+    Totals {
+        frames: [("eth1".to_owned(), frames)].into(),
+        failed: failed
+            .map(|&(p, why)| (p.to_owned(), why.to_owned()))
+            .collect(),
+        ..Totals::default()
+    }
+}
+
+/// [`totals`] whose ports `at_stop` failed only at the stop.
+fn totals_at_stop(frames: u64, failed: &[(&str, &str)], at_stop: &[&str]) -> Totals {
+    Totals {
+        failed_at_stop: at_stop.iter().map(|&p| p.to_owned()).collect(),
+        ..totals(frames, failed)
+    }
+}
+
 /// The own capture that a former run of the viewer started, taken up.
 fn resumed() -> Machine {
     let mut m = connecting();
@@ -172,6 +194,28 @@ fn start_job(m: &mut Machine) -> Asked {
         Some(Job::Start(asked)) => *asked,
         job => panic!("{job:?}"),
     }
+}
+
+/// Why the recorder refused a port, in its own words.
+const CLOCK_DENIED: &str = "start read failed: open of the clock of the card \"/dev/ptp1\": \
+                            Permission denied (os error 13)";
+
+/// The agent refused the start because its recorder refused `port`: `cause`.
+fn recorder_refused(port: &str, cause: &str) -> Report {
+    let why = format!("port {port}: the recorder refused: {cause}");
+    port_refused(port, false, why)
+}
+
+/// The agent refused the start because `port` is not on the machine.
+fn port_gone(port: &str) -> Report {
+    let why = format!("port {port} is not present on the host");
+    port_refused(port, true, why)
+}
+
+fn port_refused(port: &str, gone: bool, why: String) -> Report {
+    let port = port.to_owned();
+    let refused = RefusedPort { port, gone };
+    Report::PortRefused { refused, why }
 }
 
 /// The agent has reserved `es-1` as `id`.

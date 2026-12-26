@@ -9,6 +9,6 @@ abstract: "A desktop viewer for captures of an ARINC 664 Part 7 End System again
 authors:
   - family-names: Tarandevich
     given-names: Konstantin
-version: 0.1.0
+version: 0.2.0
 license: Apache-2.0
 repository-code: "https://github.com/softes664/softes664-scope"

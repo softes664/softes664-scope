@@ -1,0 +1,357 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The jobs of tools/test-card-check.sh in the order of their output, a line JOB<TAB>CHECK for every
+# check a job makes. `+`: a long job, started first.
+side-by-side	side by side: two at once, the long one first, the output in the order given
+side-by-side	side by side: one after the other with 1
+side-by-side	side by side: a job that early: named, the others made
+side-by-side	side by side: a job that fails: named, the others made
+side-by-side	side by side: a job that silent: named, the others made
+side-by-side	side by side: a job that hangs: named, the others made
+side-by-side	side by side: no process and no folder is left of a job
+side-by-side	side by side: TERM ends every job
+pack	pack: all programs, with a list that sha256sum accepts
+pack	pack: nobody else may write in it, whatever the umask
+pack	pack: a folder that exists, a ports file that does not: refused
+pack	pack: a folder that exists, a ports file that does not: refused
+misuse	wrong use '': exit 2
+misuse	wrong use '4': exit 2
+misuse	wrong use 'rate': exit 2
+misuse	wrong use 'rate 2': exit 2
+misuse	wrong use 'rate x': exit 2
+misuse	wrong use '1 2': exit 2
+misuse	wrong use 'restore 1': exit 2
+misuse	wrong use 'conf': exit 2
+misuse	wrong use '--data data 1': exit 2
+misuse	wrong use '--other 1': exit 2
+misuse	wrong use 'first 2': exit 2
+misuse	wrong use 'first x': exit 2
+misuse	wrong use 'first 3 1': exit 2
+misuse	wrong use 'agent 1': exit 2
+misuse	wrong use '--again agent': exit 2
+refused	refused: no rate
+refused	refused: a card that rate did not measure
+refused	refused: a port with an address
+refused	refused: a port with a route
+refused	refused: the port of the default route, the free one
+refused	refused: a port with an IPv6 route and no address but its own
+refused	refused: a port with an IPv6 route in a table of its own
+refused	refused: a port with a route in a table of its own
+refused	refused: a port with a share of a route
+refused	refused: routes that cannot be read
+refused	refused: the ssh connection
+refused	refused: virtual functions of cap1 in use
+refused	refused: virtual functions of tx1 in use
+refused	refused: 1, a sending port with a qdisc of somebody
+refused	refused: agent, a sending port with a qdisc of somebody
+refused	refused: another driver
+refused	refused: a port that is not there
+refused	refused: a port of a bridge
+refused	refused: a capture agent that is not free
+refused	refused: a clock program that runs
+refused	refused: too little memory for the long schedule
+refused	refused: rate without a synchronised clock
+refused	refused: a wrong password
+refused	refused: a file that is not the packed one
+refused	refused: a port on the list never
+refused	refused: first, whose rate would leave out a card of state 1
+refused	no reservation: exit 1, nothing changed
+recorded-port	refused: a port on which another program records
+recorded-port	refused: agent, a port on which another program records
+recorded-port	refused: rate, a port on which another program records
+recorded-port	a packet socket on no port or on another one is no reason
+recorded-port	another program records from the last moment on: ended before a change, named
+folder	refused: a folder of others for the results
+folder	a folder of others for the results: nothing is put into it
+folder	refused: a folder with a link for the results
+folder	a folder with a link for the results: nothing is put into it
+folder	a folder of results without the mark of the check: taken, and marked
+shared-folder	refused: a folder of the results in which a group may write
+shared-folder	a folder of the results in which the user's own group may write: taken
+shared-folder	refused: a folder of the results in one that is everybody's
+shared-folder	a folder of the results in one like /tmp: taken
+shared-folder	refused: a new folder of the results in one that is everybody's
+shared-folder	a new folder of the results in one that is everybody's: not made
+shared-folder	refused: programs in a folder that is everybody's
+shared-files	refused: a file of the pack in which a group may write
+shared-files	refused: a folder of the pack in which a group may write
+shared-files	refused: a folder of a state in which a group may write
+shared-files	refused: a result in which everybody may write
+shared-files	refused: a link among the results of a state
+shared-files	files in which the user's own group may write: taken
+shared-files	nobody else may write in what the check makes, whatever the umask
+shared-files	what the check makes is taken by its next command
+owner	the caller gets what the check made
+owner	no other file in the folder of the results gets another owner, and nothing by a link
++again-ended	--again without a reservation: the old results stay where they are
++again-ended	--again, Ctrl-C in the probe: the old results are back, those of this try beside them
++again-ended	--again, killed in the probe: restore brings the old results back
++again-ended	--again, a run that fails: the new results stay, the old ones beside them
+again-path	--again, ended in the probe, in a folder called probe-1: the old results are back
+rate-ended	TERM while the rate is measured anew: the old one is there and counts
+rate-ended	a new rate that fails: the old one is there and counts
+rate-ended	a new rate that was not yet in its place: restore puts it there
++rate-service	refused: rate with a time service whose offsets it cannot read
++rate-service	rate with chrony whose unit is called chronyd: passed, its offsets read
++rate-service	first, no time from the server after the probe: no hour is measured, state 1 made
+rate-unread	rate, a clock without a reading: failed, the clock named
++rate-hours	rate 8, of which three hours count: exit 1, said, the rate over three is kept
++rate-hours	first 8 after it: the rate is measured again, and state 1 made
++rate-hours	first 8, of which five hours count: said, exit 1, state 1 has its line
++rate-void	a void rate and a new one that fails: no line is made with the void one
+line-steady	a repeat 2000 ns above the line: steady, no more repeats, the line has the larger
+line-steady	a repeat further above the line: both runs are repeated
+line-aside	the line: the largest figure of the card in all runs that passed, old ones too
++states	state 1: passed
++states	state 1: the first line says how long
++states	state 1: the last line says what comes next
++states	state 1: everything as before, no violation
++states	state 1: no other port touched
++states	state 1: the password first, then the reservation
++states	state 1: the recorder has its two rights and no more
++states	state 1: the first recorder starts before a clock is steered
++states	state 1: transmit stamps on before the first frames
++states	state 1: the time service is started again after the last recorder
++states	state 1: the free port was changed twenty times
++states	state 1: the line of the card, one for both ports
++states	state 1: the summary has every step and its result
++states	state 1 once more: only the probe is made, and its time said
++states	state 2: a repeat above the line raises it, the next is within
++states	conf with a state missing: exit 1, says so
++states	state 3: one cable, between two sending cards
++states	conf: a line per card, the worst value of the model that was in two states
++states	the real card_check takes every command line
++link-cut	the link cut and closed: both cases pass, everything as before
++link-cut	the link cut and closed: no port is switched off for it
++link-cut	the link cut and closed: the sending clock at TAI and followed before more is sent
++link-cut	the two cases come straight after the probe
+link-bounces	contacts that bounce: every loss that was counted is wanted in the mark
++losses-judged	a link that bounces as it comes up: the losses of the kernel are wanted
++losses-judged	a recorder that hides a loss of the link in the probe: failed
++losses-judged	agent, links that bounce: the losses of the kernel are wanted, up to the stop
++losses-judged	agent, a recorder that hides a loss of the link: failed
+link-fails=before	before_cut fails: its last words, no recorder started, undone
+link-fails=cut	cut_link fails half way: its last words, closed again
+link-fails=nothing	cut_link works, but no loss is counted: a fault of the cut, in both cases
+link-fails=away	the link does not come back after close_link: said, what closes it is kept
+link-fails=away	the link does not come back after close_link: restore closes it
++link-close-fails	close_link fails: said at the end with the command, exit 1, the note kept
++link-close-fails	close_link fails: the next case names it
++link-close-fails	close_link fails: restore closes the link
++link-close-fails	after_cut fails: said at the end with the command, exit 1
++link-close-fails	after_cut fails: restore does it
+link-signal	INT while the link is cut: closed, put back
+link-signal	INT while the link is awaited: closed, put back
+link-killed	killed while the link is cut: restore closes it, by the commands of that run
++link-no-keys	refused: the state of the single cases without the commands that cut a link
++link-no-keys	without single_cases and these commands: the state passes and has its line
+link-down-cause	a recorder that gives up for the late loss, not for the absent carrier: failed
++link-not-passed	case-link-lost fails: its cause is named
++link-not-passed	case-link-lost fails: the other port is not judged, and has not passed
++link-not-passed	the same command again: both are made and pass
++other-port=late	another port changed at the loss, all give up: passed, said, no NOTE
++other-port=mixed	another port changed at the loss, some give up: passed, both ways counted
++other-port=wrong	another port changed at the loss, one gives up for another cause: failed
++other-port=mark	another port changed at the loss, a mark at the wrong frame: failed
+rate-proof	refused: a rate by another reader of the clocks
+rate-proof	refused: a rate judged by another program
+rate-proof	refused: a rate that was taken in another way
+rate-proof	refused: a rate of another card
+rate-proof	refused: a rate under another kernel
+rate-proof	a rate that does not count: first says why it is measured again
+rate-proof	refused: a rate that does not say what it was measured with
+rate-proof	refused: a rate of other ports
+rate-proof	refused: the password alone, with another script and another text in the ports file
++rate	rate: passed, its time in the first line
++rate	rate: a line per port, the log of the time service in its form
++rate	rate: no link and no speed changed, the time service left alone
++rate	rate: the real card_check takes its command line
++comma	a locale with a comma, state 3: every program runs in the C locale, passed, put back
++comma	a locale with a comma, rate: the offsets of both time services are whole
+rest-late	rate, a link that changes its speed late: measured after its clock's step, passed
+rest-late	rate: the step in the wait is noted, with its size and the changes of the link
+rest-never	rate, a link that never rests: noted, measured all the same
+rest-step	rate, a clock that steps in the measurement: failed, the step noted
+rest-signal	TERM while the links come to rest: ended, put back, nothing measured
+rest-signal	the reservation lost while the links come to rest: ended, put back
+rest-steps	rate: the steps of a clock are counted by the rule of card_check
++first	first: both parts pass, everything as before
++first	first: the time of both parts in the first line
++first	first: a line for each part, then only the cable to move
++first	first: one password, one root part, one reservation
++first	first: the cables are looked at before the rate, and again after it
++first	first: the time service runs again before the rate
++first	first, both passed before: says so, no password, nothing touched
++first	conf: the rate that was measured
++first	first with more hours than were measured: the rate, then the line alone
++first	conf after another rate: no line that was made with the old one, says what to do
++first	a state after another rate: the probe and the line alone
++first-again	--again first: all is to be made
++first-again	TERM in the rate: both parts end, put back
++first-again	TERM in the rate: the old rate and the old results of the state count as before
++first-again	--again first to the end: rate and state are new, the old ones beside them
++first-rate-fails	first, the rate fails: the runs of state 1 are made and pass, exit 1
++first-rate-fails	first, the rate fails: no line, the runs marked as made with a provisional value
++first-rate-fails	a case that this machine does not allow is noted
++first-rate-fails	conf takes nothing from it
++first-rate-fails	first again: the rate, the probe and the line, nothing else
++first-run-fails	first, a run of state 1 fails: the rate stands, exit 1
++first-run-fails	first again: no rate, what failed alone
++first-not-back	first, not all put back after the rate: state 1 does not start
++first-not-back	restore after it
++first-unreserved	the reservation lost in the rate: both parts end, put back
+first-between	INT while it puts back between two parts: both end, put back
+first-cable	first with a wrong cable: ended before the rate, the cable named
+no-tmux	outside tmux and screen: said once, after the time (outside)
+no-tmux	outside tmux and screen: said once, after the time (TMUX=x)
+no-tmux	outside tmux and screen: said once, after the time (STY=x)
+pty	sudo with a terminal of its own: nothing is stopped by it, passed, put back
+pty-int	the same, Ctrl-C: put back
+pty-hup	the same, the terminal gone, every write to it fails: put back whole
+pty-killed=0.1	the sudo killed, what it started 0.1 s later: put back all the same
+pty-killed=2	the sudo killed, what it started 2 s later: put back all the same
++run-fails	a run that fails: exit 1, named, the others made, no line
++run-fails	the digests of a step agree with its files, in one that failed and in one that passed
++run-fails	the same command again: CC-10 is kept, the state passes
++error-rises	an error that rises in every repeat: failed after two raises
++late	frames late at the sender once: the run is repeated, the state passes
++late	frames late at the sender always: failed, by the sender
+cable	a cable in the wrong port: ended at once, the port named
+silent	a port without a frame: ended at once, the port named
+clock-stuck	a sending clock at UTC: phc2sys is never started, all put back
+unsettled	a system clock that does not settle: ended by the limit of setup.sh, put back
+half-start	a start that fails half way: put back
+queues	sending queues that go when the port is switched on: passed, put back
+queues	limits kept of queues that are gone: restore puts back the rest, nothing is left
+sends-state	state 2 after state 3, whose recording port sends now: passed, put back
+sends-state	state 2 after state 3: its queues and offloads come back once, and stay
+sends-state	state 2 after state 3: its queues before any clock
+sends-state	state 2 after state 3: the sending port that has its queues is not touched
+sends-state	state 2 after state 3: the summary has the values before and after
+sends-state	the summary asks no program for what it does not have
++sends-first	first, both sending ports have recorded: rate, state 1 and its cases pass, put back
++sends-first	first: they have their queues before the rate begins, and are not touched again
+sends-agent	agent, a sending port has recorded: passed, put back
+sends-ended	state 3 fails, its sending port had recorded: put back but for the queues, said
+sends-ended	Ctrl-C while a port sends that had recorded: put back but for the queues
+no-queues	refused: 1, a sending port whose card has one queue
+no-queues	refused: 2, a sending port whose card has one queue
+no-queues	refused: 3, a sending port whose card has one queue
+no-queues	refused: agent, a sending port whose card has one queue
+no-queues	refused: first, a sending port whose card has one queue
+no-queues	refused: first, a sending port whose queues cannot be read
+queues-refused	first, ethtool refuses the queues: ended before the rate, the port named, put back
+queues-refused	3, still one queue after ethtool: ended at once, the port named, put back
+clock-leaves-tai	the clock that is followed leaves TAI: let go at once, put back
+clock-leaves-tai	why a run ended is in its own log too
+clock-unread	the clocks are not read any more (TERM): the system clock is let go, put back
+clock-unread	the clocks are not read any more (STOP): the system clock is let go, put back
+other-process	a number that another process has got: not signalled, not waited for
+other-process	a number that another process gets while its end is awaited: not killed
+unkillable	a process that SIGKILL does not end: not waited for for ever, the run ends
+clock-jumped	a system clock that jumped: said, exit 1
+signal=sending=HUP	HUP while sending: exit 1, put back
+signal=settling=HUP	HUP while settling: exit 1, put back
+signal=ready=HUP	HUP while ports are made ready: exit 1, put back
+signal=sending=INT	INT while sending: exit 1, put back
+signal=settling=INT	INT while settling: exit 1, put back
+signal=ready=INT	INT while ports are made ready: exit 1, put back
+signal=sending=TERM	TERM while sending: exit 1, put back
+signal=settling=TERM	TERM while settling: exit 1, put back
+signal=ready=TERM	TERM while ports are made ready: exit 1, put back
+signal=sending=PIPE	PIPE while sending: exit 1, put back
+signal=settling=PIPE	PIPE while settling: exit 1, put back
+signal=ready=PIPE	PIPE while ports are made ready: exit 1, put back
+in-spawn=INT	INT to everything in the terminal while txs starts: said at once, put back
+in-spawn=HUP	HUP to everything in the terminal while txs starts: said at once, put back
+in-spawn=TERM	TERM to everything in the terminal while txs starts: said at once, put back
+between=start	setup.sh killed in the middle of its files (start): put back, the right time service
+between=start	the next start after it (start): passed, put back
+between=service	setup.sh killed in the middle of its files (service): put back, the right time service
+between=service	the next start after it (service): passed, put back
+between=lock	setup.sh killed in the middle of its files (lock): put back, the right time service
+between=lock	the next start after it (lock): passed, put back
+left	a process of the run is left at the end: said, exit 1
+left	a process of the run is left at the end: restore ends it
+first-process-killed	the process that takes the signals killed: put back
+ctrl-z	Ctrl-Z to everything in the terminal: nothing stops, passed, put back
+ignored	started with SIGHUP and SIGPIPE ignored: the test passes a case of SIGPIPE
+two-signals	signals while it puts back: it goes on
+group=INT	INT to everything in the terminal: put back
+group=HUP	HUP to everything in the terminal: put back
+locked	another card check runs: exit 1, nothing changed
+unreserved	the reservation lost: ended, put back
++unanswered	an agent that does not answer for less than the limit: the run goes on
++unanswered	an agent that does not answer any more: ended after the limit, put back
+script-killed	the script killed: the root part ends by itself, put back
+step-not-back	a step of the putting back fails: the others are done, exit 1, said
+step-not-back	restore puts back the rest
+root-killed	the root part killed: the last line names restore
+root-killed	the root part killed: the recorder and phc2sys still run
+root-killed	the next start puts back first, then passes
+root-killed-other	the root part killed, then another's phc2sys: put back, refused, that one left alone
+root-killed-other	restore beside another's phc2sys: nothing to do, that one left alone
+root-killed-other	refused: the next start beside another's phc2sys
+root-killed-other	restore after it: everything as before
+rate-not-back	the system clock's rate is not put back: exit 1, said, the rest done
+rate-not-back	restore puts back the rate too
++password	the schedules take longer than sudo remembers: nothing refreshes it afterwards
++password	the schedules take longer than sudo remembers: one password, the state passes
+password-signal=HUP	HUP while the schedules are made: ended, nothing changed, no process left
+password-signal=INT	INT while the schedules are made: ended, nothing changed, no process left
+password-signal=TERM	TERM while the schedules are made: ended, nothing changed, no process left
+password-signal=PIPE	PIPE while the schedules are made: ended, nothing changed, no process left
+password-signal=KILL	KILL while the schedules are made: ended, nothing changed, no process left
+password-alone	the script alone killed while the schedules are made: sudo is not refreshed on
+schedules	speeds and lengths of the schedules
+schedules	the names of the schedule files are gen_scenario's
+schedules	no `return` without its status in the programs
+agent	agent: passed
+agent	agent: the first line has the time, the cables and what Ctrl-C does
+agent	agent: everything as before, no violation
+agent	agent: no other port touched
+agent	agent: one reservation of the installed agent around it
+agent	agent: agent, recorder and configuration file of the pack
+agent	agent: it has the two rights and no more, its client none
+agent	agent: 100 and 10 Mb/s, then a stop with the link cut
+agent	agent: no clock is followed while the agent sets its cards
+agent	agent: both recordings compared, the times too
+agent	agent: recording, viewer file and pcap hold the same frames
+agent	agent: the rights of the recorder and the times are noted
+agent	agent: the clock that is followed is watched, also with the link cut
+agent	agent: the stop with the link cut: its cause named, the frames kept
+agent	agent: the summary has every step and its result
+agent	agent: the results of the earlier pack are untouched
+agent	conf with a new pack: the lines of the states of the earlier one
+agent	agent: a frame that the viewer file lacks: failed, named, put back
+agent-statistics	agent: a viewer file without its statistics: failed, named
+agent-statistics	agent: a viewer file with drops: failed, the numbers named
+agent-statistics	agent: the link cut, and no word that drops are not known: failed
+agent-rights	agent: a recorder with a right more: failed, the rights named
+agent-rights	agent: a recorder that is not found among the processes: failed, counted
+agent-fails	agent: one that does not start: its words, put back
+agent-fails	agent: cards it did not put back: failed, put back all the same
+agent-fails	agent: a wrong cable: ended at once, the agent not started
+agent-signal	agent, INT in the probe: ended, put back
+agent-signal	agent, Ctrl-C while it captures: ended, all put back
+agent-signal	agent, the root part killed while it captures: the last line names restore
+agent-signal	agent, the root part killed: restore puts all back
+agent-refused	refused: agent without the commands that cut a link
+agent-refused	refused: agent, a card without a line in the packed file
+agent-refused	refused: agent, a clock that the user may not read
+agent-refused	refused: agent, a port on the list never
+agent-files	agent: the frames of a file: number and sum, by interface
+agent-files	agent: a file that differs in byte 28 has another sum
+agent-files	agent: a file that differs in byte 40 has another sum
+agent-files	agent: a file of another kind is refused
+agent-files	agent: a file that is cut (-A.pcap, 3 bytes): refused, the reason said
+agent-files	agent: a file that is cut (-A.pcapng, 4 bytes): refused, the reason said
+agent-files	agent: a file that is cut (-B.pcap, 25 bytes): refused, the reason said
+agent-files	agent: the recording of a recorder that gave up may end within a block
+agent-files	agent: the statistics of a viewer file (0 0)
+agent-files	agent: the statistics of a viewer file (3 0)
+agent-files	agent: the statistics of a viewer file (drops not known)
+agent-files	agent: the statistics of a viewer file (none)
+agent-files	agent: a pcap has no statistics
+agent-files	agent: three files that cannot be read do not hold the same frames

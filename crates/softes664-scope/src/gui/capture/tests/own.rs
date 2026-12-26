@@ -41,7 +41,7 @@ fn started() -> Machine {
 fn later() -> Running {
     Running {
         ports: vec!["eth1".into()],
-        ..running(90_000, 500, &["port eth1: tcpdump ended"])
+        ..running(90_000, 500, &["port eth1: the recorder stopped: no link"])
     }
 }
 
@@ -72,7 +72,10 @@ fn a_connect_takes_the_own_capture_up_with_its_choice() {
     let elapsed = Duration::from_secs(90);
     assert_eq!(m.phase, Phase::Running { elapsed });
     assert_eq!((m.frames["eth1"], m.bytes), (500, 50_000));
-    assert_eq!(m.channel_lines, [Line::error("Port eth1: tcpdump ended.")]);
+    assert_eq!(
+        m.channel_lines,
+        [Line::error("Port eth1: the recorder stopped: no link.")]
+    );
     assert_eq!(m.end_system.as_deref(), Some("es-1"));
     let ticked: Vec<bool> = m.channels().iter().map(|c| c.ticked).collect();
     assert_eq!(ticked, [true, false]);
@@ -160,7 +163,7 @@ fn a_capture_taken_up_under_another_spelling_moves_there() {
 fn a_disconnect_between_the_end_and_the_copy_does_not_lose_the_file() {
     let mut m = started();
     m.on(Report::Ended);
-    m.on(Report::Stopped([("eth1".to_owned(), 7)].into()));
+    m.on(Report::Stopped(totals(7, &[])));
     assert!(m.disconnect());
     assert_eq!(told(&m), ["Capture stopped. Connect to get its file."]);
     assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(FILE))));
@@ -269,7 +272,7 @@ fn a_capture_that_ended_away_is_copied_under_its_sentence() {
             line: Line::good(words::ENDED_AWAY),
             size: 5000,
             dest: "/out/a".into(),
-            frames: frames.map(|n| [("eth1".to_owned(), n)].into()),
+            totals: frames.map(|n| totals(n, &[])),
         };
         answer(&mut m, found);
         m
@@ -348,6 +351,7 @@ fn who_uses_an_end_system_comes_from_the_status() {
             reserved("r-1", &["es-1", "es-2"]),
             reserved("r-2", &["es-4"]),
         ],
+        owed: Vec::new(),
     };
     let only_captured = |end_system: &str| Taken {
         end_system: end_system.into(),

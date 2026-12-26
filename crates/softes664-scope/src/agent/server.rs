@@ -12,7 +12,7 @@
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, BufWriter};
 use std::net::Shutdown;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 
 use signal_hook::iterator::Signals;
 
-use super::config::FileConfig;
-use super::{Agent, Config, Input, MAX_LINE, Msg, Out, PIPE_BUF, hello, read_lines, store};
+use super::config::Loaded;
+use super::{
+    Agent, Config, Input, MAX_LINE, Msg, Out, PIPE_BUF, hello, port_lock, read_lines, store,
+};
 use crate::remote::proto::{self, Command, Event};
 use crate::signals;
 
@@ -50,18 +52,22 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Mode of the socket: its owner and group may connect.
 const SOCKET_MODE: u32 = 0o660;
 
-/// Serves with the configuration `file` until a signal of [`signals::ending`].
+/// Serves with the configuration `file` until a [`Msg::Shutdown`] comes from `rx`, whose sender is
+/// `tx` ([`watch_signals`]).
 ///
 /// # Errors
 /// Why the start is refused.
-pub fn run(file: FileConfig) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    // Before the socket exists: whoever sees it can also end the agent cleanly.
-    watch_signals(&tx)?;
-    let (socket, data_dir) = (file.socket.clone(), file.data_dir.clone());
-    let cfg = Config::new(file)?;
+pub fn run(read: Loaded, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<(), String> {
+    let (socket, data_dir) = (read.file.socket.clone(), read.file.data_dir.clone());
+    let cfg = Config::new(read)?;
     let timeout = crate::remote::test_ms(WRITE_TIMEOUT_ENV, WRITE_TIMEOUT);
-    let (place, listener) = Place::take(&socket, &data_dir)?;
+    let data = lock_data(&data_dir)?;
+    // Only now: another agent on this folder would be the one whose recorders run.
+    if !port_lock::wait_for_former(&data_dir, &rx)? {
+        return Ok(());
+    }
+    let cut = store::take_over(&cfg.captures());
+    let (place, listener) = Place::take(&socket, data)?;
     let open = Arc::new(AtomicUsize::new(0));
     let accepting = {
         let (open, tx) = (Arc::clone(&open), tx.clone());
@@ -73,6 +79,7 @@ pub fn run(file: FileConfig) -> Result<(), String> {
     }
     elog!("agent: serving on {}", socket.display());
     let mut agent = Agent::new(cfg, tx, rx);
+    agent.captures.cut_before(cut);
     agent.serve();
     place.leave();
     // Without their senders the writers write what is queued, then close.
@@ -84,8 +91,12 @@ pub fn run(file: FileConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends [`Msg::Shutdown`] at every signal that ends the agent.
-fn watch_signals(tx: &Sender<Msg>) -> Result<(), String> {
+/// Sends [`Msg::Shutdown`] at every signal that ends the agent ([`signals::ending`]). To be called
+/// before the socket exists: whoever sees it can also end the agent cleanly.
+///
+/// # Errors
+/// The signals cannot be taken.
+pub fn watch_signals(tx: &Sender<Msg>) -> Result<(), String> {
     let mut signals =
         Signals::new(signals::ending()).map_err(|e| format!("signal handler: {e}"))?;
     let tx = tx.clone();
@@ -108,16 +119,12 @@ struct Place {
 }
 
 impl Place {
-    /// Locks `data_dir` and the path `socket`, removes a socket that an ended agent left there,
-    /// and listens on a new one.
+    /// Locks the path `socket`, removes a socket that an ended agent left there, and listens on a
+    /// new one; `data` is the lock of the data folder.
     ///
     /// # Errors
-    /// A message when another agent has one of the two, or the path cannot be taken.
-    fn take(socket: &Path, data_dir: &Path) -> Result<(Self, UnixListener), String> {
-        let data = lock_file(
-            &data_dir.join("agent.lock"),
-            &format!("the data folder {}", data_dir.display()),
-        )?;
+    /// A message when another agent has the socket, or the path cannot be taken.
+    fn take(socket: &Path, data: File) -> Result<(Self, UnixListener), String> {
         let shown = socket.display();
         let mut beside = socket.as_os_str().to_owned();
         beside.push(".lock");
@@ -153,18 +160,18 @@ fn file_id(path: &Path) -> io::Result<(u64, u64)> {
     fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
 }
 
+/// Locks the data folder `data_dir` for this agent.
+fn lock_data(data_dir: &Path) -> Result<File, String> {
+    lock_file(
+        &data_dir.join("agent.lock"),
+        &format!("the data folder {}", data_dir.display()),
+    )
+}
+
 /// Opens (creates) the lock file `path` and locks it; `what` names what the lock stands for.
 fn lock_file(path: &Path, what: &str) -> Result<File, String> {
     let shown = path.display();
-    let f = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("lock file {shown}: {e}"))?;
+    let f = port_lock::open(path).map_err(|e| format!("lock file {shown}: {e}"))?;
     match store::try_lock(&f, true) {
         Ok(true) => Ok(f),
         Ok(false) => Err(format!("another agent serves {what} ({shown} is locked)")),
