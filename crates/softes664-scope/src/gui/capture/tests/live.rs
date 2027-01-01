@@ -20,7 +20,7 @@ use super::*;
 use crate::gui::capture::form::Action;
 use crate::gui::capture::words;
 use crate::gui::chooser::tests::StandIn;
-use crate::remote::proto::PROTO;
+use crate::remote::proto::{PROTO, no_such_file, note_name};
 
 /// The dialog, and the file it gave to the main view.
 pub(super) struct Live {
@@ -91,25 +91,17 @@ fn connect(h: &mut Harness<'_, Live>) {
     until(h, "connected", |h| machine(h).connected());
 }
 
-/// Chooses the table of the capture machine in `dir` and waits until it is read.
-fn read_table(h: &mut Harness<'_, Live>, dir: &Path) {
-    let table = dir.join("home/tables/t100.bin");
-    act(h, Action::Table(table.display().to_string()));
-    until(h, "the table", |h| machine(h).speed_mbps() == Some(100));
-}
-
-/// A test server in `dir` that has a table.
-fn serve_with_table(dir: &Path) -> test_bins::Kid {
-    let tables = dir.join("home/tables");
-    fs::create_dir_all(&tables).unwrap();
-    fs::write(tables.join("t100.bin"), table_of(100)).unwrap();
-    serve(dir, "")
+/// Chooses a table of this computer and starts the capture.
+fn start(h: &mut Harness<'_, Live>) {
+    let table = ChosenTable::here(&data("tx_100.table.bin"));
+    h.state_mut().d.m.set_table(table);
+    click(h, "Start capture");
 }
 
 #[test]
 fn the_walk_from_connect_to_the_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let _server = serve_with_table(tmp.path());
+    let _server = serve(tmp.path(), "");
     let mut h = live(tmp.path());
     connect(&mut h);
     let shows = |label| move |h: &Harness<'_, Live>| h.query_by_label(label).is_some();
@@ -126,17 +118,16 @@ fn the_walk_from_connect_to_the_file() {
         "the pulled cable",
         shows("Channel A, port cap0, no link"),
     );
-    read_table(&mut h, tmp.path());
-    click(&mut h, "Start capture");
+    start(&mut h);
     until(&mut h, "frames", |h| {
-        machine(h).frames.get("cap0").is_some_and(|n| *n > 0)
+        machine(h).frames.get("cap0").is_some_and(|n| *n > Some(0))
     });
     click(&mut h, "Stop capture");
     until(&mut h, "the file", |h| h.state().opened.is_some());
     let file = h.state().opened.clone().unwrap();
     assert!(file.starts_with(tmp.path().join("mac")), "{file:?}");
     let run = scope_file::open(&file).unwrap();
-    let told = machine(&h).frames["cap0"];
+    let told = machine(&h).frames["cap0"].unwrap();
     assert_eq!(run.channels[0].frames.len() as u64, told);
     assert!(!h.state().d.open, "the window makes room for the file");
 }
@@ -157,12 +148,13 @@ fn cancel_ends_a_connect_without_an_answer() {
 #[test]
 fn a_late_cancel_does_not_touch_the_next_job() {
     let tmp = tempfile::tempdir().unwrap();
-    let _server = serve_with_table(tmp.path());
+    let _server = serve(tmp.path(), "");
     let mut h = live(tmp.path());
     connect(&mut h);
     act(&mut h, Action::Cancel);
-    read_table(&mut h, tmp.path());
-    assert!(machine(&h).connected());
+    start(&mut h);
+    click(&mut h, "Stop capture");
+    until(&mut h, "the file", |h| h.state().opened.is_some());
 }
 
 /// A fault that ends the thread without a report.
@@ -178,6 +170,7 @@ fn a_thread_that_ends_without_a_word_is_a_lost_connection() {
         d.m.back(),
         Arc::default(),
         Box::new(|| {}),
+        Arc::clone(&d.commands),
     ));
     until(&mut h, "the end", |h| machine(h).phase == Phase::Idle);
     assert_eq!(said(machine(&h)), words::CONNECTION_LOST);
@@ -187,13 +180,12 @@ fn a_thread_that_ends_without_a_word_is_a_lost_connection() {
 #[test]
 fn a_connect_after_the_minute_brings_the_file_of_the_disconnected_capture() {
     let tmp = tempfile::tempdir().unwrap();
-    let _server = serve_with_table(tmp.path());
+    let _server = serve(tmp.path(), "");
     let mut h = live(tmp.path());
     connect(&mut h);
-    read_table(&mut h, tmp.path());
-    click(&mut h, "Start capture");
+    start(&mut h);
     until(&mut h, "all frames", |h| {
-        machine(h).frames.get("cap0") == Some(&2240)
+        machine(h).frames.get("cap0") == Some(&Some(2240))
     });
     click(&mut h, "Disconnect");
     assert_eq!(machine(&h).phase, Phase::Idle);
@@ -226,6 +218,7 @@ fn a_late_word_of_a_former_session_does_not_touch_the_next_one() {
         // cancelled or not, the thread ends with a word
         Arc::default(),
         Box::new(move || told.send(()).unwrap()),
+        Arc::clone(&h.state().d.commands),
     );
     h.state_mut().d.worker = Some(late);
     click(&mut h, "Disconnect");
@@ -252,7 +245,7 @@ fn cut_off(dir: &Path) -> mpsc::Receiver<UnixStream> {
         let lines = BufReader::new(stream.try_clone().unwrap()).lines();
         for text in lines.map_while(Result::ok) {
             let cmd: serde_json::Value = serde_json::from_str(&text).unwrap();
-            let _ = stream.write_all(&reply(cmd["cmd"].as_str().unwrap()));
+            let _ = stream.write_all(&reply(&cmd));
         }
     });
     connection
@@ -296,7 +289,7 @@ fn a_loss_during_the_copy_opens_the_closed_window() {
     assert_eq!(h.state().opened, None);
 }
 
-/// An agent in `dir` on which [`FILE`] runs until its stop, lost by a former run of the viewer, and
+/// An agent in `dir` on which [`CAPTURE`] runs until its stop, lost by a former run of the viewer, and
 /// whose `fetch` stops halfway. It takes `connections`, one after the other, and gives the commands
 /// of each once the client has closed it.
 fn stalling(dir: &Path, connections: usize) -> JoinHandle<Vec<Vec<String>>> {
@@ -309,10 +302,9 @@ fn stalling(dir: &Path, connections: usize) -> JoinHandle<Vec<Vec<String>>> {
             let mut got = Vec::new();
             for text in lines {
                 let cmd: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
-                let name = cmd["cmd"].as_str().unwrap().to_owned();
                 // the client may have gone
-                let _ = stream.write_all(&reply(&name));
-                got.push(name);
+                let _ = stream.write_all(&reply(&cmd));
+                got.push(cmd["cmd"].as_str().unwrap().to_owned());
             }
             got
         };
@@ -323,9 +315,12 @@ fn stalling(dir: &Path, connections: usize) -> JoinHandle<Vec<Vec<String>>> {
 /// The bytes a stalled `fetch` gives, of twice as many.
 const HALF: usize = 1000;
 
-pub(super) fn reply(cmd: &str) -> Vec<u8> {
+/// The answer to `cmd` of an agent that has no note, and the recording of [`CAPTURE`], of which it gives
+/// half.
+pub(super) fn reply(cmd: &serde_json::Value) -> Vec<u8> {
     let size = 2 * HALF as u64;
-    line(&match cmd {
+    let note = note_name(CAPTURE);
+    line(&match cmd["cmd"].as_str().unwrap() {
         "hello" => Event::Hello {
             version: "0.1.0".into(),
             proto: PROTO,
@@ -333,34 +328,63 @@ pub(super) fn reply(cmd: &str) -> Vec<u8> {
         "list" => Event::Ports {
             ports: vec![port("cap0", "es-1", Network::A, true)],
         },
-        "tables" => Event::Tables { tables: Vec::new() },
         "status" => Event::Status {
             captures: vec![cap0_running(10, 7, &[])],
             last: Vec::new(),
             reservations: vec![dialogs_reservation(true)],
+            max_capture_mb: 2000,
             owed: Vec::new(),
         },
         "reserve" | "resume" => Event::Reserved { id: "r-1".into() },
         "release" => Event::Released { id: "r-1".into() },
-        "start" => Event::Started { file: FILE.into() },
+        "start" => Event::Started {
+            capture: CAPTURE.into(),
+        },
         "files" => Event::Files {
             files: vec![FileInfo {
-                name: FILE.into(),
+                name: RECORDING.into(),
                 size,
             }],
         },
         "stop" => return stopped(size).1,
+        "fetch" if cmd["file"] == note => Event::error("fetch", no_such_file(&note)),
         "fetch" => return [line(&Event::Data { size }), vec![7; HALF]].concat(),
-        "delete" => Event::Deleted { file: FILE.into() },
+        "delete" => Event::Deleted {
+            file: RECORDING.into(),
+        },
         cmd => Event::error(cmd, "not in this test"),
     })
 }
 
-/// The sizes of the files in the folder of the copies.
+/// The files of captures in `dir/mac`, each in the folder of its capture.
+fn files_here(dir: &Path) -> Vec<PathBuf> {
+    let list = |dir: &Path| {
+        let entries = fs::read_dir(dir).into_iter().flatten();
+        entries.map(|e| e.unwrap().path()).collect::<Vec<_>>()
+    };
+    let folders = list(&dir.join("mac"));
+    folders.iter().flat_map(|folder| list(folder)).collect()
+}
+
+/// The ends of the names of [`files_here`], after that of the capture, in order.
+pub(super) fn here(dir: &Path) -> Vec<String> {
+    let end = |file: &PathBuf| {
+        let stem = file.parent().unwrap().file_name().unwrap().to_str();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        name.strip_prefix(stem.unwrap()).unwrap_or(name).to_owned()
+    };
+    let mut ends: Vec<String> = files_here(dir).iter().map(end).collect();
+    ends.sort();
+    ends
+}
+
+/// The sizes of the recordings that are in `dir/mac` or are being copied there.
 pub(super) fn copies(dir: &Path) -> Vec<u64> {
-    let files = fs::read_dir(dir.join("mac")).into_iter().flatten();
-    files
-        .map(|f| f.unwrap().metadata().unwrap().len())
+    let files = files_here(dir).into_iter();
+    let recordings = files.filter(|f| f.to_str().unwrap().contains(".pcapng"));
+    // one may get its name meanwhile
+    recordings
+        .filter_map(|f| Some(f.metadata().ok()?.len()))
         .collect()
 }
 
@@ -395,7 +419,7 @@ fn cancel_ends_a_stalled_copy_and_connect_works_again() {
     click(&mut h, "Cancel");
     until(&mut h, "the end", |h| machine(h).phase == Phase::Idle);
     assert_eq!(said(machine(&h)), words::COPY_CANCELLED);
-    assert_eq!(copies(tmp.path()), [0; 0], "nothing half copied stays");
+    assert_eq!(here(tmp.path()), [""; 0], "nothing half copied stays");
     assert_eq!(h.state().opened, None);
     connect(&mut h);
     drop(h);
@@ -414,7 +438,7 @@ fn the_end_of_the_dialog_gives_up_the_copy() {
     let mut h = live(tmp.path());
     stall_the_copy(&mut h, tmp.path());
     drop(h);
-    assert_eq!(copies(tmp.path()), [0; 0], "already when the drop returns");
+    assert_eq!(here(tmp.path()), [""; 0], "already when the drop returns");
     let commands = commands(peer);
     assert!(!has(&commands[0], "delete"), "{commands:?}");
 }
@@ -446,16 +470,16 @@ fn a_disconnect_from_a_running_capture_closes_the_session() {
 #[test]
 fn a_closed_window_keeps_the_running_capture() {
     let tmp = tempfile::tempdir().unwrap();
-    let _server = serve_with_table(tmp.path());
+    let _server = serve(tmp.path(), "");
     let mut h = live(tmp.path());
     connect(&mut h);
-    read_table(&mut h, tmp.path());
-    click(&mut h, "Start capture");
+    start(&mut h);
     // also when it was closed before the capture ran
     click(&mut h, "Close");
     let running = |h: &Harness<'_, Live>| matches!(machine(h).phase, Phase::Running { .. });
     until(&mut h, "running", running);
-    let frames = |n: u64| move |h: &Harness<'_, Live>| machine(h).frames.get("cap0") >= Some(&n);
+    let frames =
+        |n: u64| move |h: &Harness<'_, Live>| machine(h).frames.get("cap0") >= Some(&Some(n));
     until(&mut h, "the counts go on", frames(2240));
     assert!(!h.state().d.open);
     assert_eq!(h.state().d.button_label(), "Capture (running)…");

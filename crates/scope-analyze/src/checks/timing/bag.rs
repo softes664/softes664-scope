@@ -7,8 +7,6 @@
 //! The check reads the frames, the table, the limits and the set-up of the capture, never the
 //! placement, for which it is asked first (TOR-TXCAP-114).
 
-use std::collections::BTreeMap;
-
 use scope_decode::table::Table;
 
 use super::super::board::{Board, BoardFrame};
@@ -26,10 +24,9 @@ const UID_091: u16 = 91;
 /// Implements: TOR-TXCAP-091
 pub(in crate::checks) fn check_091(inputs: &Inputs<'_>) -> Outcome {
     let tolerances = Tolerances::of(&inputs.limits, &inputs.capture.setup);
-    Outcome {
-        failures: early_frames(&inputs.table, &inputs.board, &tolerances),
-        blocked_by: None,
-    }
+    let mut out = Outcome::of(inputs);
+    out.failures = early_frames(&inputs.table, &inputs.board, &tolerances);
+    out
 }
 
 /// The failures of the BAG in the frames of `board` against `table`, at most one per transmit VL.
@@ -41,14 +38,8 @@ pub(in crate::checks) fn early_frames(
     board: &Board<'_>,
     tolerances: &Tolerances,
 ) -> Vec<Failure> {
-    let mut of_vls: BTreeMap<usize, Vec<&BoardFrame<'_>>> = BTreeMap::new();
-    for frame in &board.frames {
-        if let Some(vl) = frame.vl {
-            of_vls.entry(vl).or_default().push(frame);
-        }
-    }
     let failure = |(vl, frames): (usize, Vec<_>)| early_frame(table, vl, &frames, tolerances);
-    of_vls.into_iter().filter_map(failure).collect()
+    board.by_vl().into_iter().filter_map(failure).collect()
 }
 
 /// The failure at the later frame of the first pair of `frames`, those of VL record `vl` of `table`
@@ -107,9 +98,8 @@ pub(crate) fn unnamed_early_frames() -> Failure {
 /// The indices (i, j) of the first two frames of a VL of the BAG `bag_ns` that are too close, the
 /// smallest j, then the smallest i; `stamps_ns` are the stamps of its frames in file order.
 ///
-/// The lead of frame k is its stamp widened by the tolerances less the shortest time k BAGs take.
-/// Frame j is too close to frame i before it when its lead is below that of i by more than the
-/// allowance, so the largest lead before j tells whether there is such a frame.
+/// Frame j is too close to frame i before it when its lead ([`leads_ns_e9`]) is below that of i by
+/// more than the allowance, so the largest lead before j tells whether there is such a frame.
 ///
 /// Implements: TOR-TXCAP-091
 pub(super) fn first_early_pair(
@@ -117,25 +107,34 @@ pub(super) fn first_early_pair(
     bag_ns: i64,
     tolerances: &Tolerances,
 ) -> Option<(usize, usize)> {
-    // Below 2^122 for the BAG of a table and any stamps and number of frames: no step saturates.
-    let lead_ns_e9 = |(k, &stamp_ns): (i128, &i64)| {
-        let due_ns = k.saturating_mul(i128::from(bag_ns));
-        let shortest_ns_e9 = tolerances.shortest_ns_e9(due_ns);
-        (tolerances.widened_ns_e9(stamp_ns)).saturating_sub(shortest_ns_e9)
-    };
-    let leads = || (0_i128..).zip(stamps_ns).map(lead_ns_e9);
     // Both leads hold the jitter and the errors of the stamps, so their difference is without
     // them; they are allowed here, once a pair.
     let allowance_ns_e9 = tolerances.widened_ns_e9(0);
-    let mut largest_ns_e9 = i128::MIN;
-    for (j, lead_ns_e9) in leads().enumerate() {
+    let mut leads = leads_ns_e9(stamps_ns, bag_ns, tolerances).enumerate();
+    let mut most_ns_e9 = i128::MIN;
+    let (j, least_ns_e9) = leads.find_map(|(j, lead_ns_e9)| {
         let least_ns_e9 = lead_ns_e9.saturating_add(allowance_ns_e9);
-        if largest_ns_e9 > least_ns_e9 {
-            // The largest lead is that of a frame before j: always found, and a pair in any case.
-            let i = leads().position(|earlier| earlier > least_ns_e9);
-            return Some((i.unwrap_or_default(), j));
-        }
-        largest_ns_e9 = largest_ns_e9.max(lead_ns_e9);
-    }
-    None
+        most_ns_e9 = most_ns_e9.max(lead_ns_e9);
+        (least_ns_e9 < most_ns_e9).then_some((j, least_ns_e9))
+    })?;
+    let i = leads_ns_e9(stamps_ns, bag_ns, tolerances).position(|lead| lead > least_ns_e9)?;
+    Some((i, j))
+}
+
+/// The lead of each frame of a VL of the BAG `bag_ns` with the stamps `stamps_ns`, in file order,
+/// in ns x 10^9: that of frame k is its stamp widened by the tolerances less the shortest time k
+/// BAGs take.
+///
+/// Implements: TOR-TXCAP-091, TOR-TXCAP-152, TOR-TXCAP-153
+pub(in crate::checks) fn leads_ns_e9(
+    stamps_ns: &[i64],
+    bag_ns: i64,
+    tolerances: &Tolerances,
+) -> impl Iterator<Item = i128> {
+    // Below 2^122 for the BAG of a table and any stamps and number of frames: no step saturates.
+    (0_i128..).zip(stamps_ns).map(move |(k, &stamp_ns)| {
+        let due_ns = k.saturating_mul(i128::from(bag_ns));
+        let shortest_ns_e9 = tolerances.shortest_ns_e9(due_ns);
+        (tolerances.widened_ns_e9(stamp_ns)).saturating_sub(shortest_ns_e9)
+    })
 }

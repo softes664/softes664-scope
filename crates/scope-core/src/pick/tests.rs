@@ -3,7 +3,7 @@
 // softes664-scope: capture and visualization tool of softes664
 use super::*;
 use crate::frame::{Frame, Proto};
-use crate::model::{Channel, CopySkew, Meta, VlRow};
+use crate::model::{Channel, Meta, VlRow};
 
 fn frame(t_ns: i64, vl: u16, kind: FrameKind) -> Frame {
     Frame {
@@ -22,11 +22,8 @@ fn frame(t_ns: i64, vl: u16, kind: FrameKind) -> Frame {
         frag_k: 0,
         frag_n: 0,
         udp: None,
-        slot: None,
-        late_ns: None,
-        twin: None,
-        copy_skew_ns: None,
         from_host: false,
+        record: 0,
     }
 }
 
@@ -45,22 +42,20 @@ fn channel(net: Net, frames: Vec<Frame>) -> Channel {
             Some(r) => r.frames.push(i),
             None => vls.push(VlRow {
                 vl_id: f.vl,
-                bag_ns: 0,
-                lmax: 0,
-                slots: Vec::new(),
+                bag_ns: None,
+                lmax: None,
                 frames: vec![i],
             }),
         }
     }
     Channel {
-        net,
+        net: Some(net),
         iface: net.name().to_lowercase(),
-        fit: None,
         frames,
         vls,
         data: Vec::new(),
-        twins: None,
-        ends: crate::model::Ends::default(),
+        link_losses: Vec::new(),
+        file: None,
     }
 }
 
@@ -69,12 +64,11 @@ fn run(channels: Vec<Channel>) -> Run {
         meta: Meta::default(),
         table: None,
         channels,
-        warnings: Vec::new(),
+        facts: Vec::new(),
+        aligned: None,
         stats: None,
         table_file: None,
-        origin_channel: None,
-        copy_skew: CopySkew::NotApplicable,
-        periods_used: false,
+        table_sha256: None,
     }
 }
 
@@ -223,9 +217,8 @@ fn a_vl_with_a_row_but_no_pickable_frame_is_known() {
     let mut r = two_nets();
     r.channels[0].vls.push(VlRow {
         vl_id: 20,
-        bag_ns: 4_000_000,
-        lmax: 64,
-        slots: Vec::new(),
+        bag_ns: Some(4_000_000),
+        lmax: Some(64),
         frames: Vec::new(),
     });
     let want = Err(PickError::NoMatchingFrames {

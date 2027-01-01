@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 # SPDX-License-Identifier: Apache-2.0
 # softes664-scope: capture and visualization tool of softes664
-# Jobs of tools/test-card-check.sh: the folder of the results, which of them are put aside and which
-# come back, which figures make the line of a state, what a rate has to have been measured with.
+# Jobs of tools/test-card-check.sh: the folder of the results, what is removed of them, which are
+# put aside and which come back, which figures make the line of a state, what a rate has to have
+# been measured with.
 # shellcheck shell=bash disable=SC2016,SC2034,SC2154 # sourced by job.sh; conditions of `check`
 
 job_folder() {
@@ -94,7 +95,7 @@ job_shared_files() {
     chmod 777 "$world/data/notes" && ln -s "$tmp/elsewhere" "$world/data/notes/link"
     ln -s "$tmp/elsewhere" "$here/link"
     umask 002
-    card_check 3
+    card_check --keep 3
     umask 022
     check "files in which the user's own group may write: taken" eval \
         '[ "$status" -eq 0 ] && put_back && [ "$(cat "$tmp/elsewhere")" == "of the user" ]'
@@ -131,7 +132,7 @@ job_owner() {
         '[ "$status" -eq 0 ] && given last-line state-3/passed state-3/CC-10/result.txt \
             state-3/line/state.conf && grep -q "^$world/data/logs/c.*/log.txt" "$world/chowned"'
     check "no other file in the folder of the results gets another owner, and nothing by a link" \
-        eval '! grep -E "others|/elsewhere|/data\$|/schedules|state-9" "$world/chowned" >&2'
+        eval '! grep -E "others|/elsewhere|/data\$|/data/schedules|state-9" "$world/chowned" >&2'
 }
 
 # kept_as NAME: notes what the folder NAME of the results has.
@@ -148,6 +149,76 @@ state_3_passed() {
     kept_as state-3
     kept_as rate
     : >"$world/log"
+}
+
+# large FOLDER...: the recordings and pcaps in these folders of the results.
+large() { (cd "$world/data" && find "$@" -name '*.pcap*'); }
+# summed FOLDER NAME...: the SHA256SUMS in FOLDER has these files.
+summed() {
+    local name folder=$1
+    shift
+    for name in "$@"; do
+        grep -q "^[0-9a-f]\{64\} .*/$name\$" "$world/data/$folder/SHA256SUMS" ||
+            { echo "no sum of $folder/$name" >&2 && return 1; }
+    done
+}
+
+job_clean() {
+    local folder=$world/data/state-3
+    new_world "tx0 tx1"
+    card_check 3
+    check "a state that passed: its recordings are gone, figures and SHA-256 are there" eval \
+        '[ "$status" -eq 0 ] && put_back && [ -z "$(large state-3)" ] &&
+            summed state-3/CC-10 tx1.pcapng && summed state-3/line 0/CC-100/tx1.pcapng &&
+            [ -s "$folder/CC-10/tx1.check" ] && [ -s "$folder/CC-10/tx0.run.txs.log" ]'
+    check "a state that passed: its schedules are gone, their SHA-256 are there" eval \
+        '[ ! -e "$world/data/schedules" ] && [ "$(wc -l <"$folder/schedules.sha256")" -eq 9 ]'
+    check "the last line says how much the results take" size_told
+    # As an earlier version left it.
+    echo "a recording" >"$folder/CC-100/tx1.pcapng"
+    echo "/CC-10/" >"$world/check-fails"
+    card_check --again 3
+    check "a run that failed keeps its recording, and the state its schedules" eval \
+        '[ "$status" -eq 1 ] && put_back && size_told && [ -s "$folder/CC-10/tx1.pcapng" ] &&
+            [ -s "$world/data/schedules/CC-10/CC-10.A.sch" ]'
+    check "a state that failed: what passed in it has no recording, nor has a result put aside" \
+        eval '[ "$(large .)" == "./state-3/CC-10/tx1.pcapng" ] &&
+            [ -f "$folder.1/CC-100/passed" ] && [ -f "$folder/CC-100/passed" ]'
+    rm "$world/check-fails"
+    # Of a long run that has passed with an earlier version.
+    mkdir -p "$world/data/state-1/CC-LONG" "$world/data/schedules/CC-LONG"
+    : >"$world/data/state-1/CC-LONG/passed"
+    echo long | tee "$world/data/schedules/CC-LONG/CC-LONG.A.sch" \
+        >"$world/data/schedules/CC-LONG/CC-LONG.table.bin"
+    card_check 3
+    check "the state then passes: the run that failed still has its recording, no other" eval \
+        '[ "$status" -eq 0 ] && put_back && [ "$(large .)" == "./state-3/CC-10.1/tx1.pcapng" ]'
+    check "the state then passes: no schedule stays, nor that of a long run that has passed" \
+        [ ! -e "$world/data/schedules" ]
+}
+
+job_clean_keep() {
+    local files
+    new_world "tx0 tx1"
+    card_check --keep 3
+    files=$(large state-3/CC-100 state-3/CC-10 state-3/line | sort)
+    check "--keep: a state that passed has its recordings and schedules" eval \
+        '[ "$status" -eq 0 ] && put_back && size_told && [ "$(wc -l <<<"$files")" -eq 4 ] &&
+            [ -s "$world/data/schedules/CC-10/CC-10.A.sch" ] &&
+            [ ! -e "$world/data/schedules/CC-10/CC-10-A.pcapng" ] &&
+            [ ! -e "$world/data/schedules/CC-10/CC-10-B.pcapng" ] &&
+            [ ! -e "$world/data/schedules/CC-10/CC-10.capture.json" ]'
+    card_check 3
+    check "without --keep after it: what was made with it stays, the new probe has no recording" \
+        eval '[ "$status" -eq 0 ] && put_back && [ -z "$(large state-3/probe)" ] &&
+            [ "$(large state-3/CC-100 state-3/CC-10 state-3/line | sort)" == "$files" ] &&
+            [ -s "$world/data/schedules/CC-10/CC-10.A.sch" ]'
+    new_world
+    card_check --keep agent
+    check "agent --keep: recordings, pcaps and schedules stay" eval \
+        '[ "$status" -eq 0 ] && put_back && [ -s "$world/data/agent/agent-10/capture-A.pcap" ] &&
+            [ -s "$world/data/agent/agent-10/cap0.pcapng" ] &&
+            [ -s "$world/data/schedules/CC-10/CC-10.table.bin" ]'
 }
 
 job_again_ended() {

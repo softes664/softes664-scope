@@ -11,8 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use scope_file::scenario::{self, Fault, Nets, Planned, write_schedule};
+use softes664_capture_agent::clock::Reading;
+use softes664_capture_agent::environment::BootId;
 use softes664_capture_agent::pcapng::{
-    Packet, Section, Totals, enhanced_packet, first_blocks, statistics,
+    ClockBlock, Packet, Section, Totals, clock_block, enhanced_packet, first_blocks, statistics,
 };
 use tempfile::TempDir;
 
@@ -36,6 +38,23 @@ const DELAY_NS: i64 = 640;
 const LINE: &str =
     "card=8086:1521 mode=adapter stamp_acc_ns=1000000 timebase_ppb=100000 evidence=T/1";
 const CARD: &str = "8086:1521";
+
+/// The recorder's block of a reading of the clock of the card.
+fn reading() -> Vec<u8> {
+    let boot = BootId::decode("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    let reading = Reading {
+        card_ns: 1,
+        read_ns: 8,
+        before_ns: 0,
+        after_ns: 2000,
+    };
+    clock_block(&ClockBlock {
+        reading,
+        link_down: false,
+        boot: &boot,
+    })
+    .unwrap()
+}
 
 /// A clock: how far it is ahead of the system clock `t` ns after the first launch.
 type Ahead = fn(t: i64) -> i64;

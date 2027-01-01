@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, ChildStdout, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +19,9 @@ mod capture;
 mod check;
 mod computer_stamps;
 mod pack_info;
+mod recording_info;
 mod reserve;
+mod send;
 mod smoke;
 
 // Shared with the unit tests of the binary crate, which has no library.
@@ -183,11 +185,16 @@ impl CaptureEnv {
 
     /// A server whose stand-in recorder has the modes `fake` (`SCOPE_FAKE`), once it serves.
     fn serve(&self, fake: &str) -> Job {
+        self.serve_killing(fake, 5000)
+    }
+
+    /// [`CaptureEnv::serve`], a recorder getting `ms` ms to end before it is killed.
+    fn serve_killing(&self, fake: &str, ms: u32) -> Job {
         let mut cmd = std::process::Command::new(self.path("scope"));
         cmd.args(["agent", "--config"])
             .arg(self.path("agent.toml"))
             .env("SCOPE_FAKE", fake)
-            .env("SCOPE_TEST_KILL_MS", "5000");
+            .env("SCOPE_TEST_KILL_MS", ms.to_string());
         let mut server = Job::spawn(cmd);
         server.until("agent: serving on ");
         server
@@ -274,6 +281,17 @@ impl CaptureEnv {
         text.lines().map(str::to_owned).collect()
     }
 
+    /// The files of the capture `out` on the client's side, by name.
+    fn outputs(&self) -> Vec<String> {
+        let files = fs::read_dir(self.path("")).unwrap();
+        let mut names: Vec<String> = files
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("out"))
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Capture files left on the "host".
     fn host_files(&self) -> Vec<String> {
         fs::read_dir(self.path("home/captures")).map_or_default(|rd| {
@@ -313,15 +331,30 @@ struct Ended {
 
 impl Job {
     fn spawn(cmd: std::process::Command) -> Self {
-        let (mut job, stdout, stderr) = Self::unread(cmd);
+        Self::reading(Self::unread(cmd))
+    }
+
+    /// The job of [`Job::unread`], whose output is read from now on.
+    fn reading((mut job, stdout, stderr): (Self, ChildStdout, ChildStderr)) -> Self {
         job.stdout = lines_of(stdout);
         job.stderr = lines_of(stderr);
         job
     }
 
+    /// A job with an input, with the writing end of it.
+    fn with_input(cmd: std::process::Command) -> (Self, ChildStdin) {
+        let mut job = Self::reading(Self::start(cmd, Stdio::piped()));
+        let input = job.child.stdin.take().unwrap();
+        (job, input)
+    }
+
     /// A job whose output nobody reads, with the reading ends of its stdout and stderr.
-    fn unread(mut cmd: std::process::Command) -> (Self, ChildStdout, ChildStderr) {
-        cmd.stdin(Stdio::null())
+    fn unread(cmd: std::process::Command) -> (Self, ChildStdout, ChildStderr) {
+        Self::start(cmd, Stdio::null())
+    }
+
+    fn start(mut cmd: std::process::Command, input: Stdio) -> (Self, ChildStdout, ChildStderr) {
+        cmd.stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let group = Group::new();

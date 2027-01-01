@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The agent's configuration file, `agent.toml`: the socket, the data folder, the table roots,
-//! the programs and the capture ports.
+//! The agent's configuration file, `agent.toml`: the socket, the data folder, the programs
+//! and the capture ports.
 
 use std::fs;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use softes664_traffic_sender::locks::RUN_FOLDER;
 use toml::Spanned;
 
 use super::access;
@@ -30,21 +32,26 @@ const DEFAULT_RECORDER_CONFIG: &str = "/etc/softes664-scope/capture-recorder.con
 /// The data folder when the file names none.
 const DEFAULT_DATA_DIR: &str = "/var/lib/softes664-scope";
 
+/// The maximum size of a capture, MB, when neither the file nor the `start` names one.
+const DEFAULT_MAX_CAPTURE_MB: NonZeroU32 = NonZeroU32::new(2000).unwrap();
+
 /// What an `agent.toml` says, with the defaults filled in; every path is absolute.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileConfig {
     /// The unix socket to listen on.
     pub socket: PathBuf,
-    /// The folder that holds `captures/` and `tables/`.
+    /// The folder that holds `captures/`.
     pub data_dir: PathBuf,
-    /// Globs of the table folders besides `tables/` of the data folder.
-    pub table_roots: Vec<String>,
     /// The capture recorder.
     pub recorder: PathBuf,
     /// The capture recorder's configuration file, a line per card that it can record with.
     pub recorder_config: PathBuf,
     /// The sysfs root.
     pub sysfs: PathBuf,
+    /// The folder in which the traffic sender marks the ports it sends on.
+    pub sender_run: PathBuf,
+    /// The maximum size of a capture whose `start` names none, MB (10^6 bytes).
+    pub max_capture_mb: NonZeroU32,
     /// The capture ports in file order, at least one.
     pub ports: Vec<Port>,
 }
@@ -65,11 +72,11 @@ impl FileConfig {
 struct RawConfig {
     socket: Option<String>,
     data_dir: Option<String>,
-    #[serde(default)]
-    table_roots: Vec<String>,
     recorder: Option<String>,
     recorder_config: Option<String>,
     sysfs: Option<String>,
+    sender_run: Option<String>,
+    max_capture_mb: Option<NonZeroU32>,
     #[serde(default)]
     port: Vec<RawPort>,
 }
@@ -87,21 +94,15 @@ struct RawPort {
 ///
 /// # Errors
 /// A message naming the key (or the line of a syntax error): an unknown key, a path that is not
-/// absolute, a socket path too long for the system, no port, or a port with a bad value.
+/// absolute, a socket path too long for the system, a maximum size that is no whole number of MB from 1
+/// on, no port, or a port with a bad value.
 pub fn parse(text: &str) -> Result<FileConfig, String> {
     let raw: RawConfig = toml::from_str(text).map_err(|e| e.to_string())?;
     let socket = absolute("socket", raw.socket, DEFAULT_SOCKET)?;
     check_socket_length(&socket).map_err(|e| format!("socket: {e}"))?;
-    for root in &raw.table_roots {
-        if root.is_empty() {
-            return Err("table_roots: an entry is empty".into());
-        }
-        check_absolute("table_roots", root)?;
-    }
     Ok(FileConfig {
         socket,
         data_dir: absolute("data_dir", raw.data_dir, DEFAULT_DATA_DIR)?,
-        table_roots: raw.table_roots,
         recorder: absolute("recorder", raw.recorder, DEFAULT_RECORDER)?,
         recorder_config: absolute(
             "recorder_config",
@@ -109,6 +110,8 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             DEFAULT_RECORDER_CONFIG,
         )?,
         sysfs: absolute("sysfs", raw.sysfs, ports::DEFAULT_SYSFS)?,
+        sender_run: absolute("sender_run", raw.sender_run, RUN_FOLDER)?,
+        max_capture_mb: raw.max_capture_mb.unwrap_or(DEFAULT_MAX_CAPTURE_MB),
         ports: checked_ports(text, raw.port)?,
     })
 }
@@ -217,13 +220,8 @@ fn notes(cfg: &FileConfig) -> Vec<String> {
 /// The path of `key`, or `default` when the file does not name it.
 fn absolute(key: &str, value: Option<String>, default: &str) -> Result<PathBuf, String> {
     let value = value.unwrap_or_else(|| default.into());
-    check_absolute(key, &value)?;
-    Ok(value.into())
-}
-
-fn check_absolute(key: &str, value: &str) -> Result<(), String> {
-    if Path::new(value).is_absolute() {
-        Ok(())
+    if Path::new(&value).is_absolute() {
+        Ok(value.into())
     } else {
         Err(format!("{key}: {value:?} is not an absolute path"))
     }

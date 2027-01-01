@@ -1,0 +1,257 @@
+softes664-reasons/1 version=3
+code	state	kind	requirement	description	place	fields	values	when	group	lines
+FILE-001	live	input-error	TOR-TXCAP-011	input file cannot be read	file	none	none	always	none	none
+TABLE-001	live	not-judged	TOR-TXCAP-098	no transmit VL of the table is sent on this network	run	none	none	always	10	fits-none
+TABLE-002	live	not-judged	TOR-TXCAP-098	spread limit reaches the distance of two TX entries of the VL	vl	none	limit:ns,distance:ns	always	10	fits-none
+TABLE-003	live	input-error	TOR-TXCAP-003	table shorter than its header	file	none	none	always	none	none
+TABLE-004	live	input-error	TOR-TXCAP-003	table does not begin with the magic number	file	none	none	always	none	none
+TABLE-005	live	input-error	TOR-TXCAP-003	format version of the table is not 6	file	none	none	always	none	none
+TABLE-006	live	input-error	TOR-TXCAP-003	header size of the table is not 64	file	none	none	always	none	none
+TABLE-007	live	input-error	TOR-TXCAP-003	total size in the table header differs from the file length	file	none	none	always	none	none
+TABLE-008	live	input-error	TOR-TXCAP-003	check sum (CRC-32) of the table wrong	file	none	none	always	none	none
+TABLE-009	live	input-error	TOR-TXCAP-003	total size of the table does not follow from its record counts	file	none	none	always	none	none
+TABLE-010	live	input-error	TOR-TXCAP-003	offset of the VL records wrong	file	none	none	always	none	none
+TABLE-011	live	input-error	TOR-TXCAP-003	offset of the port records wrong	file	none	none	always	none	none
+TABLE-012	live	input-error	TOR-TXCAP-003	header field late_reaction outside its set	file	none	none	always	none	none
+TABLE-013	live	input-error	TOR-TXCAP-003	header field late_m is 0	file	none	none	always	none	none
+TABLE-014	live	input-error	TOR-TXCAP-003	header field accident_limit is 0	file	none	none	always	none	none
+TABLE-015	live	input-error	TOR-TXCAP-003	reserved field of the table header is not 0	file	none	none	always	none	none
+TABLE-016	live	input-error	TOR-TXCAP-003	link speed of the table outside its set	file	none	none	always	none	none
+TABLE-017	live	input-error	TOR-TXCAP-003	group bit of the destination MAC constant clear	file	none	none	always	none	none
+TABLE-018	live	input-error	TOR-TXCAP-003	locally administered bit of the destination MAC constant clear	file	none	none	always	none	none
+TABLE-019	live	input-error	TOR-TXCAP-003	time to live of the table is 0	file	none	none	always	none	none
+TABLE-020	live	input-error	TOR-TXCAP-003	number of VL records outside 1 to 65534	file	none	none	always	none	none
+TABLE-021	live	input-error	TOR-TXCAP-003	number of schedule entries outside 1 to 65535	file	none	none	always	none	none
+TABLE-022	live	input-error	TOR-TXCAP-003	lmax of a VL outside 64 to 1518	file	none	none	always	none	none
+TABLE-023	live	input-error	TOR-TXCAP-003	reserved byte of a VL record is not 0	file	none	none	always	none	none
+TABLE-024	live	input-error	TOR-TXCAP-003	direction of a VL outside its set	file	none	none	always	none	none
+TABLE-025	live	input-error	TOR-TXCAP-003	BAG of a VL outside its set	file	none	none	always	none	none
+TABLE-026	live	input-error	TOR-TXCAP-003	networks of a VL outside its set	file	none	none	always	none	none
+TABLE-027	live	input-error	TOR-TXCAP-003	number of sub-VLs of a transmit VL outside 1 to 4	file	none	none	always	none	none
+TABLE-028	live	input-error	TOR-TXCAP-003	number of sub-VLs of a receive VL is not 0	file	none	none	always	none	none
+TABLE-029	live	input-error	TOR-TXCAP-003	source partition of a transmit VL above 31	file	none	none	always	none	none
+TABLE-030	live	input-error	TOR-TXCAP-003	source partition of a receive VL is not 0	file	none	none	always	none	none
+TABLE-031	live	input-error	TOR-TXCAP-003	reassembly slots of a receive VL outside 1 to 4	file	none	none	always	none	none
+TABLE-032	live	input-error	TOR-TXCAP-003	reassembly slots of a transmit VL are not 0	file	none	none	always	none	none
+TABLE-033	live	input-error	TOR-TXCAP-003	largest message of a sampling port is 0	file	none	none	always	none	none
+TABLE-034	live	input-error	TOR-TXCAP-003	largest message of a port that is not sampling outside 1 to 8192	file	none	none	always	none	none
+TABLE-035	live	input-error	TOR-TXCAP-003	queue depth of a sampling port is not 0	file	none	none	always	none	none
+TABLE-036	live	input-error	TOR-TXCAP-003	queue depth of a port that is not sampling is 0	file	none	none	always	none	none
+TABLE-037	live	input-error	TOR-TXCAP-003	UDP source port of a transmit port is 0	file	none	none	always	none	none
+TABLE-038	live	input-error	TOR-TXCAP-003	UDP source port of a receive port is not 0	file	none	none	always	none	none
+TABLE-039	live	input-error	TOR-TXCAP-003	UDP destination port of a transmit SAP port is not 0	file	none	none	always	none	none
+TABLE-040	live	input-error	TOR-TXCAP-003	UDP destination port of a port with a fixed destination is 0	file	none	none	always	none	none
+TABLE-041	live	input-error	TOR-TXCAP-003	destination ES of a multicast port is not 0	file	none	none	always	none	none
+TABLE-042	live	input-error	TOR-TXCAP-003	destination ES of a transmit SAP port is not 0	file	none	none	always	none	none
+TABLE-043	live	input-error	TOR-TXCAP-003	mode of a port outside its set	file	none	none	always	none	none
+TABLE-044	live	input-error	TOR-TXCAP-003	direction of a port outside its set	file	none	none	always	none	none
+TABLE-045	live	input-error	TOR-TXCAP-003	reserved byte of a port record is not 0	file	none	none	always	none	none
+TABLE-046	live	input-error	TOR-TXCAP-003	partition of a port above 31	file	none	none	always	none	none
+TABLE-047	live	input-error	TOR-TXCAP-003	sub-VL of a receive port is not 0	file	none	none	always	none	none
+TABLE-048	live	input-error	TOR-TXCAP-003	destination kind of a transmit SAP port is not 0	file	none	none	always	none	none
+TABLE-049	live	input-error	TOR-TXCAP-003	destination kind of a port with a fixed destination outside its set	file	none	none	always	none	none
+TABLE-050	live	input-error	TOR-TXCAP-003	destination partition of a unicast transmit port above 31	file	none	none	always	none	none
+TABLE-051	live	input-error	TOR-TXCAP-003	destination partition of a unicast receive port is not its own partition	file	none	none	always	none	none
+TABLE-052	live	input-error	TOR-TXCAP-003	destination partition of a multicast port is not 0	file	none	none	always	none	none
+TABLE-053	live	input-error	TOR-TXCAP-003	destination partition of a transmit SAP port is not 0	file	none	none	always	none	none
+TABLE-054	live	input-error	TOR-TXCAP-003	port name without an end inside its field	file	none	none	always	none	none
+TABLE-055	live	input-error	TOR-TXCAP-003	port name empty	file	none	none	always	none	none
+TABLE-056	live	input-error	TOR-TXCAP-003	port name with a character outside 0x21 to 0x7E	file	none	none	always	none	none
+TABLE-057	live	input-error	TOR-TXCAP-003	port name with bytes after its end	file	none	none	always	none	none
+TABLE-058	live	input-error	TOR-TXCAP-003	schedule entry without an action	file	none	none	always	none	none
+TABLE-059	live	input-error	TOR-TXCAP-003	schedule entry with an unknown action	file	none	none	always	none	none
+TABLE-060	live	input-error	TOR-TXCAP-003	reserved byte of a schedule entry is not 0	file	none	none	always	none	none
+TABLE-061	live	input-error	TOR-TXCAP-003	port names a VL that the table does not hold	file	none	none	always	none	none
+TABLE-062	live	input-error	TOR-TXCAP-003	TX entry names a VL that the table does not hold	file	none	none	always	none	none
+TABLE-063	live	input-error	TOR-TXCAP-003	entry without the TX action names a VL	file	none	none	always	none	none
+TABLE-064	live	input-error	TOR-TXCAP-096	two VL records with one VL identifier	file	none	none	always	none	none
+TABLE-065	live	input-error	TOR-TXCAP-096	port on a VL of the other direction	file	none	none	always	none	none
+TABLE-066	live	input-error	TOR-TXCAP-096	sampling message does not fit in one frame of its VL	file	none	none	always	none	none
+TABLE-067	live	input-error	TOR-TXCAP-096	partition of a transmit port differs from that of its VL	file	none	none	always	none	none
+TABLE-068	live	input-error	TOR-TXCAP-096	transmit port on a sub-VL its VL does not have	file	none	none	always	none	none
+TABLE-069	live	input-error	TOR-TXCAP-096	two transmit ports of a VL with the same addresses and UDP ports	file	none	none	always	none	none
+TABLE-070	live	input-error	TOR-TXCAP-096	transmit VL without a transmit port	file	none	none	always	none	none
+TABLE-071	live	input-error	TOR-TXCAP-096	transmit port of the kind SAP, whose addresses the table does not hold	file	none	none	always	none	none
+TABLE-072	live	input-error	TOR-TXCAP-097	time of a schedule entry outside the period	file	none	none	always	none	none
+TABLE-073	live	input-error	TOR-TXCAP-097	schedule entry not later than the one before it	file	none	none	always	none	none
+TABLE-074	live	input-error	TOR-TXCAP-097	TX entry of a receive VL	file	none	none	always	none	none
+TABLE-075	live	input-error	TOR-TXCAP-097	number of TX entries of a VL does not fit its BAG	file	none	none	always	none	none
+TABLE-076	live	input-error	TOR-TXCAP-097	two TX entries of a VL closer than its BAG	file	none	none	always	none	none
+TABLE-077	live	input-error	TOR-TXCAP-003	integrity setting of a receive VL outside its set	file	none	none	always	none	none
+TABLE-078	live	input-error	TOR-TXCAP-003	integrity setting of a transmit VL is not 0	file	none	none	always	none	none
+TABLE-079	live	input-error	TOR-TXCAP-003	redundancy setting of a receive VL outside its set	file	none	none	always	none	none
+TABLE-080	live	input-error	TOR-TXCAP-003	redundancy setting of a transmit VL is not 0	file	none	none	always	none	none
+TABLE-081	live	input-error	TOR-TXCAP-003	SkewMax of a receive VL with redundancy management is 0	file	none	none	always	none	none
+TABLE-082	live	input-error	TOR-TXCAP-003	SkewMax of a VL without redundancy management is not 0	file	none	none	always	none	none
+TABLE-083	live	input-error	TOR-TXCAP-003	receive network of a transmit port is not 0	file	none	none	always	none	none
+TABLE-084	live	input-error	TOR-TXCAP-003	receive network of a receive port outside its set	file	none	none	always	none	none
+CAP-001	live	input-error	TOR-TXCAP-004	capture does not begin with a Section Header Block	file	none	none	always	none	none
+CAP-002	live	input-error	TOR-TXCAP-004	second Section Header Block in the capture	file	none	none	always	none	none
+CAP-003	live	input-error	TOR-TXCAP-004	byte-order magic of the capture unknown	file	none	none	always	none	none
+CAP-004	live	input-error	TOR-TXCAP-004	version of the pcapng format is not 1.0	file	none	none	always	none	none
+CAP-005	live	input-error	TOR-TXCAP-004	section length of the capture wrong	file	none	none	always	none	none
+CAP-006	live	input-error	TOR-TXCAP-004	no Interface Description Block after the Section Header Block	file	none	none	always	none	none
+CAP-007	live	input-error	TOR-TXCAP-004	second Interface Description Block in the capture	file	none	none	always	none	none
+CAP-008	live	input-error	TOR-TXCAP-004	link type of the capture is not Ethernet	file	none	none	always	none	none
+CAP-009	live	input-error	TOR-TXCAP-004	reserved field of the Interface Description Block is not 0	file	none	none	always	none	none
+CAP-010	live	input-error	TOR-TXCAP-004	snap length of the capture may cut frames of the table	file	none	none	always	none	none
+CAP-011	live	input-error	TOR-TXCAP-004	packet block of another interface	file	none	none	always	none	none
+CAP-012	live	input-error	TOR-TXCAP-004	statistics block of another interface	file	none	none	always	none	none
+CAP-013	live	input-error	TOR-TXCAP-004	block of a type the capture does not have	file	none	none	always	none	none
+CAP-014	live	input-error	TOR-TXCAP-004	frame of the capture cut	file	none	none	always	none	none
+CAP-015	live	input-error	TOR-TXCAP-004	frame of the capture longer than its snap length	file	none	none	always	none	none
+CAP-016	live	input-error	TOR-TXCAP-004	capture without its closing statistics block	file	none	none	always	none	none
+CAP-017	live	input-error	TOR-TXCAP-102	the two lengths of a block of the capture differ	file	none	none	always	none	none
+CAP-018	live	input-error	TOR-TXCAP-102	length of a block of the capture is no multiple of 4	file	none	none	always	none	none
+CAP-019	live	input-error	TOR-TXCAP-102	block of the capture runs past the end of the file	file	none	none	always	none	none
+CAP-020	live	input-error	TOR-TXCAP-102	block of the capture too short for its fixed fields	file	none	none	always	none	none
+CAP-021	live	input-error	TOR-TXCAP-102	packet data do not fit in their block	file	none	none	always	none	none
+CAP-022	live	input-error	TOR-TXCAP-102	option of a block runs past the end of the block	file	none	none	always	none	none
+CAP-023	live	input-error	TOR-TXCAP-102	bytes after the end of the options of a block	file	none	none	always	none	none
+CAP-024	live	input-error	TOR-TXCAP-102	option given twice in a block	file	none	none	always	none	none
+CAP-025	live	input-error	TOR-TXCAP-102	option of a block with a wrong length	file	none	none	always	none	none
+CAP-026	live	input-error	TOR-TXCAP-103	capture without the name of its writer	file	none	none	always	none	none
+CAP-027	live	input-error	TOR-TXCAP-103	Section Header Block with an option the agent does not write	file	none	none	always	none	none
+CAP-028	live	input-error	TOR-TXCAP-103	writer of the capture is not the capture agent	file	none	none	always	none	none
+CAP-029	live	input-error	TOR-TXCAP-103	capture without the card	file	none	none	always	none	none
+CAP-030	live	input-error	TOR-TXCAP-103	capture without its set-up line	file	none	none	always	none	none
+CAP-031	live	input-error	TOR-TXCAP-103	Interface Description Block with an option the agent does not write	file	none	none	always	none	none
+CAP-032	live	input-error	TOR-TXCAP-103	time resolution of the capture outside its set	file	none	none	always	none	none
+CAP-033	live	input-error	TOR-TXCAP-103	time offset of the capture is not 0	file	none	none	always	none	none
+CAP-034	live	input-error	TOR-TXCAP-103	capture whose frames have an FCS	file	none	none	always	none	none
+CAP-035	live	input-error	TOR-TXCAP-104	packet block with an option the agent does not write	file	none	none	always	none	none
+CAP-036	live	input-error	TOR-TXCAP-104	frame marked as sent by the capture host	file	none	none	always	none	none
+CAP-037	live	input-error	TOR-TXCAP-104	frame marked as one with an FCS	file	none	none	always	none	none
+CAP-038	live	input-error	TOR-TXCAP-104	record marked as several frames	file	none	none	always	none	none
+CAP-039	live	input-error	TOR-TXCAP-104	frame marked with a link-layer error	file	none	none	always	none	none
+CAP-040	live	input-error	TOR-TXCAP-104	frames lost before a record	file	none	none	always	none	none
+CAP-041	live	input-error	TOR-TXCAP-104	closing block without the count of frames the card dropped	file	none	none	always	none	none
+CAP-042	live	input-error	TOR-TXCAP-104	closing block without the count of frames the host dropped	file	none	none	always	none	none
+CAP-043	live	input-error	TOR-TXCAP-104	closing block without the totals of the link losses	file	none	none	always	none	none
+CAP-044	live	input-error	TOR-TXCAP-104	card dropped frames of the capture	file	none	none	always	none	none
+CAP-045	live	input-error	TOR-TXCAP-104	host dropped frames of the capture	file	none	none	always	none	none
+CAP-046	live	input-error	TOR-TXCAP-104	closing block with an option the agent does not write	file	none	none	always	none	none
+CAP-047	live	input-error	TOR-TXCAP-106	stamp of a record above the range	file	none	none	always	none	none
+CAP-048	live	input-error	TOR-TXCAP-106	records of the capture out of the order of their stamps	file	none	none	always	none	none
+CAP-049	live	input-error	TOR-TXCAP-108	mark of a link loss of another form	file	none	none	always	none	none
+CAP-050	live	input-error	TOR-TXCAP-108	mark of a link loss that counts none	file	none	none	always	none	none
+CAP-051	live	input-error	TOR-TXCAP-108	losses of a mark above the range	file	none	none	always	none	none
+CAP-052	live	input-error	TOR-TXCAP-108	total of the link losses above the range	file	none	none	always	none	none
+CAP-053	live	input-error	TOR-TXCAP-108	total of the damaged frames above the range	file	none	none	always	none	none
+CAP-054	live	input-error	TOR-TXCAP-108	totals of the link losses of another form	file	none	none	always	none	none
+CAP-055	live	input-error	TOR-TXCAP-108	marks count more link losses than the total	file	none	none	always	none	none
+SETUP-001	live	input-error	TOR-TXCAP-105	set-up line of the capture of another form	file	none	none	always	none	none
+SETUP-002	live	input-error	TOR-TXCAP-105	card on the set-up line of another form	file	none	none	always	none	none
+SETUP-003	live	input-error	TOR-TXCAP-105	card on the set-up line differs from that of the capture	file	none	none	always	none	none
+SETUP-004	live	input-error	TOR-TXCAP-105	stamps of the capture not from the card	file	none	none	always	none	none
+SETUP-005	live	input-error	TOR-TXCAP-105	stamp accuracy of the set-up line no decimal number	file	none	none	always	none	none
+SETUP-006	live	input-error	TOR-TXCAP-105	clock accuracy of the set-up line no decimal number	file	none	none	always	none	none
+SETUP-007	live	input-error	TOR-TXCAP-105	stamp accuracy of the set-up line above its limit	file	none	none	always	none	none
+SETUP-008	live	input-error	TOR-TXCAP-105	clock accuracy of the set-up line above its limit	file	none	none	always	none	none
+SETUP-009	live	input-error	TOR-TXCAP-105	evidence on the set-up line of another form	file	none	none	always	none	none
+SETUP-010	live	input-error	TOR-TXCAP-105	agent version on the set-up line differs from that of the capture	file	none	none	always	none	none
+SETUP-011	live	input-error	TOR-TXCAP-105	check sum of the agent configuration of another form	file	none	none	always	none	none
+CLOCK-001	live	input-error	TOR-TXCAP-116	clock block without its reading	file	none	none	always	none	none
+CLOCK-002	live	input-error	TOR-TXCAP-116	clock block with an option the agent does not write	file	none	none	always	none	none
+CLOCK-003	live	input-error	TOR-TXCAP-116	reading of a clock block of another form	file	none	none	always	none	none
+CLOCK-004	live	input-error	TOR-TXCAP-116	host time before a reading no decimal number	file	none	none	always	none	none
+CLOCK-005	live	input-error	TOR-TXCAP-116	host time after a reading no decimal number	file	none	none	always	none	none
+CLOCK-006	live	input-error	TOR-TXCAP-116	host time runs back over a reading	file	none	none	always	none	none
+CLOCK-007	live	input-error	TOR-TXCAP-116	host needed too long for a reading	file	none	none	always	none	none
+CLOCK-008	live	input-error	TOR-TXCAP-116	host time of a reading above the range	file	none	none	always	none	none
+CLOCK-009	live	input-error	TOR-TXCAP-116	link state of a reading outside its set	file	none	none	always	none	none
+CLOCK-010	live	input-error	TOR-TXCAP-116	boot identifier of a reading of another form	file	none	none	always	none	none
+CLOCK-011	live	input-error	TOR-TXCAP-128	card clock ran faster between two readings than its accuracy allows	file	none	none	always	none	none
+CLOCK-012	live	input-error	TOR-TXCAP-128	card clock ran slower between two readings than its accuracy allows	file	none	none	always	none	none
+CLOCK-013	live	input-error	TOR-TXCAP-131	capture with clock blocks whose stamps are not in ns	file	none	none	always	none	none
+CLOCK-014	live	input-error	TOR-TXCAP-131	card time of a reading above the range	file	none	none	always	none	none
+CLOCK-015	live	input-error	TOR-TXCAP-131	card times of the readings do not rise	file	none	none	always	none	none
+CLOCK-016	live	input-error	TOR-TXCAP-131	readings of a capture from different boots of the host	file	none	none	always	none	none
+CLOCK-017	live	input-error	TOR-TXCAP-131	record after a clock block with a stamp before the reading	file	none	none	always	none	none
+ETH-001	live	failure	TOR-TXCAP-030	source MAC address of the other network	frame	eth.src	found:mac,expected:mac	always	none	none
+ETH-002	live	failure	TOR-TXCAP-031	frame ends before the end of its EtherType	frame	eth.type	length:number	always	none	none
+ETH-003	live	failure	TOR-TXCAP-031	constant part of the destination MAC address wrong	frame	eth.dst.const	found:hex8,expected:hex8	always	none	none
+ETH-004	live	failure	TOR-TXCAP-031	destination MAC address names no transmit VL of the table	frame	eth.dst.vl	found:hex4	always	none	none
+ETH-005	live	failure	TOR-TXCAP-031	VL of the frame is not sent on this network	frame	eth.dst.vl	found:hex4	always	none	none
+ETH-006	live	failure	TOR-TXCAP-031	EtherType is not that of IPv4	frame	eth.type	found:hex4	eth-type	none	none
+ETH-007	live	failure	TOR-TXCAP-032	frame ends before the end of the IPv4 total length field	frame	ip.len	length:number	always	none	none
+ETH-008	live	failure	TOR-TXCAP-032	frame length does not follow from the IPv4 total length	frame	ip.len	found:number,expected:number	ip-length	none	none
+ETH-009	live	failure	TOR-TXCAP-032	frame longer than the lmax of its VL	frame	none	found:number,limit:number	always	none	none
+ETH-010	live	failure	TOR-TXCAP-039	padding is not 0	frame	none	offset:number,found:hex2	ip-length	none	none
+ETH-011	live	not-judged	TOR-TXCAP-039	padding not judged, the IPv4 total length is not whole	frame	ip.len	none	always	none	none
+IPV4-001	live	failure	TOR-TXCAP-033	frame ends inside the IPv4 header	frame	none	length:number	always	none	none
+IPV4-002	live	failure	TOR-TXCAP-033	IP version is not 4	frame	ip.version	found:number	ip-header	none	none
+IPV4-003	live	failure	TOR-TXCAP-033	IPv4 header length is not 5 words	frame	ip.hdr_len	found:number	ip-header	none	none
+IPV4-004	live	failure	TOR-TXCAP-033	type of service is not that of the table	frame	ip.tos	found:hex2,expected:hex2	ip-header	none	none
+IPV4-005	live	failure	TOR-TXCAP-033	time to live is not that of the table	frame	ip.ttl	found:number,expected:number	ip-header	none	none
+IPV4-006	live	failure	TOR-TXCAP-033	IP protocol is not UDP	frame	ip.proto	found:number	ip-header	none	none
+IPV4-007	live	failure	TOR-TXCAP-033	reserved flag of the IPv4 header set	frame	ip.flags.rb	none	ip-header	none	none
+IPV4-008	live	failure	TOR-TXCAP-033	flag that forbids fragmentation (DF) set	frame	ip.flags.df	none	ip-header	none	none
+IPV4-009	live	failure	TOR-TXCAP-033	IPv4 total length outside 21 to 1499 bytes	frame	ip.len	found:number	ip-header	none	none
+IPV4-010	live	failure	TOR-TXCAP-033	IPv4 header checksum wrong	frame	ip.checksum	found:hex4,expected:hex4	ip-header	none	none
+IPV4-011	live	failure	TOR-TXCAP-034	IP source address wrong	frame	ip.src	found:ip,expected:ip	ip-header	none	none
+IPV4-012	live	failure	TOR-TXCAP-034	IP destination address is that of no transmit port of the VL	frame	ip.dst	found:ip	ip-header	none	none
+IPV4-013	live	not-judged	TOR-TXCAP-034	IP addresses not judged, the IPv4 header is not whole	frame	ip.src,ip.dst	none	always	none	none
+UDP-001	live	failure	TOR-TXCAP-035	no whole UDP header in the first fragment	frame	ip.len	bytes:number	placed	none	none
+UDP-002	live	failure	TOR-TXCAP-035	IP addresses and UDP ports together are those of no transmit port of the VL	frame	ip.src,ip.dst,udp.srcport,udp.dstport	srcport:number,dstport:number,src:ip,dst:ip	placed,udp-header	none	none
+UDP-003	live	failure	TOR-TXCAP-035	UDP length ends in the first fragment although more fragments follow	frame	udp.length,ip.flags.mf	found:number,bytes:number	placed,udp-header	none	none
+UDP-004	live	failure	TOR-TXCAP-035	UDP length differs from the payload of the complete datagram	frame	udp.length	found:number,expected:number	sure,udp-header	none	none
+UDP-005	live	failure	TOR-TXCAP-035	UDP checksum wrong	frame	udp.checksum	found:hex4,expected:hex4	sure,udp-header	none	none
+UDP-006	live	not-judged	TOR-TXCAP-035	UDP checksum not judged, the UDP length is wrong	frame	udp.checksum	none	sure,udp-header	none	none
+UDP-007	live	not-judged	TOR-TXCAP-035	UDP headers not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+MSG-001	live	failure	TOR-TXCAP-036	fragment begins before the end of the one before it	frame	ip.frag_offset	first:record,frames:number,before:record,found:number,end:number	sure	none	none
+MSG-002	live	failure	TOR-TXCAP-036	data length of a fragment that is not the last is no multiple of 8 above 0	frame	ip.len,ip.flags.mf	first:record,frames:number,found:number	sure	none	none
+MSG-003	live	failure	TOR-TXCAP-037	identification used again while a datagram with it is in progress	frame	ip.id	first:record,frames:number,found:hex4	sure	none	none
+MSG-004	live	failure	TOR-TXCAP-038	hole before a fragment of a datagram	frame	ip.frag_offset	first:record,frames:number,before:record,found:number,end:number	sure	none	none
+MSG-005	live	failure	TOR-TXCAP-038	frame of the sub-VL inside the unfinished datagram of another frame	frame	none	first:record,frames:number,before:record	sure	none	none
+MSG-006	live	failure	TOR-TXCAP-038	first part of a datagram missing	frame	ip.frag_offset	before:record,found:number	sure	none	none
+MSG-007	live	failure	TOR-TXCAP-043	no transmit port of the VL has the addresses and ports of the datagram, its size has no bound	frame	none	first:record,frames:number,size:number	sure	none	none
+MSG-008	live	failure	TOR-TXCAP-043	message larger than the largest its port allows	frame	none	first:record,frames:number,size:number,limit:number	sure	none	none
+MSG-009	live	failure	TOR-TXCAP-043	message of a port that is not queuing sent in fragments	frame	ip.flags.mf,ip.frag_offset	first:record,frames:number,size:number	sure	none	none
+MSG-010	live	not-judged	TOR-TXCAP-043	size of the message not judged, the UDP ports are not whole	frame	none	first:record,frames:number	sure	none	none
+MSG-011	live	not-judged	TOR-TXCAP-036	order of the fragments not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+MSG-012	live	not-judged	TOR-TXCAP-037	identifications of the datagrams not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+MSG-013	live	not-judged	TOR-TXCAP-038	holes in the datagrams not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+MSG-014	live	not-judged	TOR-TXCAP-043	sizes of the messages not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+SEQ-001	live	failure	TOR-TXCAP-040	sequence number is not the next of the VL	frame	seq	found:number,expected:number,before:record	always	none	none
+SEQ-002	live	failure	TOR-TXCAP-040	sequence number 0 after another frame of the VL: reset of the ES	frame	seq	expected:number,before:record	always	none	none
+SEQ-003	live	failure	TOR-TXCAP-077	sequence number after a pause does not match the TX entries of the pause	frame	seq	found:number,expected:number,before:record,entries:number	fitting	none	none
+SEQ-004	live	failure	TOR-TXCAP-077	sequence number 0 after a pause: reset of the ES	frame	seq	before:record	placed	none	none
+SEQ-005	live	failure	TOR-TXCAP-101	sub-VL out of its turn	frame	none	found:number,expected:number,before:record	sure	none	none
+SEQ-006	live	not-judged	TOR-TXCAP-077	sequence numbers across the pauses not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+SEQ-007	live	not-judged	TOR-TXCAP-101	turns of the sub-VLs not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+TIME-001	live	failure	TOR-TXCAP-050	no ES frame in the capture	run	none	none	always	none	none
+TIME-002	withdrawn	failure	TOR-TXCAP-050	no placement of the frames on the schedule fits, the wrong frames are not told in this version	run	none	none	placed	none	none
+TIME-003	withdrawn	failure	TOR-TXCAP-091	frame closer to an earlier one of the VL than its BAG allows	frame	none	other:record,distance:ns,least:ns	always	none	none
+TIME-004	live	not-judged	TOR-TXCAP-050	order of the frames in the schedule not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+TIME-005	live	not-judged	TOR-TXCAP-094	jitter of each VL not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+TIME-006	live	not-judged	TOR-TXCAP-095	jitter of the network not judged, frames closer than the BAG leave no placement	run	none	none	unplaced	none	none
+TIME-007	live	not-judged	TOR-TXCAP-110	stretch of frames between two pauses shorter than one period	frame	none	frames:number,least:number	bag-kept	20	fits-none
+TIME-008	live	not-judged	TOR-TXCAP-110	no stretch of frames without a pause covers two periods	run	none	frames:number,least:number	bag-kept	20	fits-none
+TIME-009	live	not-judged	TOR-TXCAP-112	pause longer than one hour	frame	none	before:record,step:ns	bag-kept	20	fits-none
+TIME-010	live	not-judged	TOR-TXCAP-099	size of the pause not certain, placements with different entries fit	frame	none	before:record	bag-kept	30	fits-several
+TIME-011	live	not-judged	TOR-TXCAP-109	step so long that a missing frame of the later VL could hide in the jitter	frame	none	before:record,step:ns,least:ns	fitting	40	fits-yes
+TIME-012	live	not-judged	TOR-TXCAP-109	step so long that a missing frame of the earlier VL could hide in the jitter	frame	none	before:record,step:ns,least:ns	fitting	40	fits-yes
+TIME-013	live	failure	TOR-TXCAP-050	no placement of the frames on the schedule fits	run	none	none	placed	none	none
+TIME-014	live	failure	TOR-TXCAP-151	frame out of range, before the moment of the entry named for it	frame	none	vl:vl,distance:ns	told	none	none
+TIME-015	live	failure	TOR-TXCAP-151	frame out of range, after the range of the entry named for it	frame	none	vl:vl,distance:ns	told	none	none
+TIME-016	live	failure	TOR-TXCAP-149	TX entry without a frame, no link loss marked there	entry	none	count:number,vl:vl,at:time	told	none	none
+TIME-017	live	failure	TOR-TXCAP-149	TX entry with more than one frame in its range	entry	none	count:number,vl:vl,at:time	told	none	none
+TIME-018	live	not-judged	TOR-TXCAP-150	first frame with which no placement of the schedule fits the recording up to it, the frames of TIME-020 left out	frame	none	none	untold	none	none
+TIME-019	live	not-judged	TOR-TXCAP-150	place of the schedule not determined, every frame before the first pause fits without those left out (TIME-020, one of the only TIME-021)	run	none	none	untold	none	none
+TIME-020	live	failure	TOR-TXCAP-152	frame too close to others of the VL, without it they keep the BAG	frame	none	other:record,distance:ns,least:ns	always	none	none
+TIME-021	live	failure	TOR-TXCAP-153	two frames of the VL closer than its BAG allows, which of them is out of place not determined	frame	none	other:record,distance:ns,least:ns	always	none	none
+DUAL-001	live	failure	TOR-TXCAP-121	copy missing, the frame is too short to hold a number	frame	none	length:number	always	none	none
+DUAL-002	live	failure	TOR-TXCAP-121	copy missing, the other capture holds no frame of the VL with the number near in time	frame	seq	number:number	always	none	none
+DUAL-003	live	failure	TOR-TXCAP-121	copy missing, the nearest frame with the number belongs to another frame	frame	seq	number:number,other:record,nearer:record	always	none	none
+DUAL-004	live	failure	TOR-TXCAP-121	copy missing, the only candidate lies outside the skew limits beside a link loss	frame	seq	number:number,other:record,low:ns,high:ns	always	none	none
+DUAL-005	live	failure	TOR-TXCAP-123	lengths of the two copies differ	frame	none	copy:record,length:number,copy_length:number	always	none	none
+DUAL-006	live	failure	TOR-TXCAP-123	content of the two copies differs	frame	none	copy:record,offset:number,bytes:number	always	none	none
+DUAL-007	live	failure	TOR-TXCAP-124	copy later than the skew allows	frame	none	copy:record,low:ns,high:ns	always	none	none
+DUAL-008	live	failure	TOR-TXCAP-124	copy earlier than the skew allows	frame	none	copy:record,low:ns,high:ns	always	none	none
+DUAL-009	live	not-judged	TOR-TXCAP-118	no clock block in the capture of network A	run	none	none	always	50	unjudged
+DUAL-010	live	not-judged	TOR-TXCAP-118	no clock block in the capture of network B	run	none	none	always	50	unjudged
+DUAL-011	live	not-judged	TOR-TXCAP-118	the two captures are from different boots of the host	run	none	none	always	50	unjudged
+DUAL-012	live	not-judged	TOR-TXCAP-118	no transmit VL of the table is sent on both networks	run	none	none	always	50	unjudged
+DUAL-013	live	not-judged	TOR-TXCAP-125	skew of the copies too near to the limit to tell	frame	none	copy:record,low:ns,high:ns	always	60	pairs
+DUAL-014	live	not-judged	TOR-TXCAP-127	no pair of copies judged on the VL	vl	none	none	always	60	pairs

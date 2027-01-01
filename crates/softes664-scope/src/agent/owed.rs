@@ -6,68 +6,50 @@
 //! that recorder. The agent looks before every command and at its own end and makes up for it.
 
 use super::Agent;
-use super::capture::Left;
+use super::capture::{Left, now_ns};
 use super::speed::Changed;
-use crate::remote::proto;
-
-/// Said of what is refused meanwhile.
-const AGAIN: &str = "try again when it has ended";
+use crate::remote::proto::{self, Finished, NOTE, utc_time};
 
 /// A capture with something left to do.
 pub(super) struct Owed {
-    pub end_system: String,
-    /// Its file; `None` for one that never started.
-    pub file: Option<String>,
-    /// Why its end failed.
-    pub why: String,
+    /// Its result as far as it is known; one that never started has only its End System.
+    pub finished: Finished,
     pub left: Left,
     pub cards: Changed,
 }
 
 impl Agent {
-    /// Keeps `owed` for later; gives the message of the end that failed.
-    pub(super) fn owe(&mut self, owed: Owed) -> String {
+    /// Does what is left to do for a capture that has ended and gives its result; keeps it for later while
+    /// a recorder of it may still run, as the result says then.
+    pub(super) fn settle_or_owe(&mut self, mut owed: Owed) -> Finished {
+        if owed.left.is_over() {
+            return owed.settle();
+        }
         let ports: Vec<&str> = owed.cards.ports().collect();
-        let mut said = format!(
-            "{}; the recorder of port {} may still run: until it has ended, the cards of the \
-             capture are not put back ({}) and its files stay as they are",
-            owed.why,
+        let waits = format!(
+            "the recorder of port {} may still run: until it has ended, the cards of the capture are \
+             not put back ({}) and its files stay as they are",
             owed.left.ports(),
             ports.join(", ")
         );
-        if let Some(names) = owed.left.names() {
-            said = format!("{said}; then they are kept as {names}");
-        }
-        elog!("agent: {said}");
+        elog!("agent: {waits}");
+        owed.finished.waits = Some(waits);
+        let finished = owed.finished.clone();
         self.owed.push(owed);
-        said
+        finished
     }
 
-    /// Makes up for what is owed where every recorder has ended by now. What became of a capture is
-    /// said on stderr and by its entry in `last`.
+    /// Makes up for what is owed where every recorder has ended by now; the entry of the capture in
+    /// `last` gets the rest of its result.
     pub(super) fn make_up(&mut self) {
         let owed = std::mem::take(&mut self.owed);
         let (over, still): (Vec<Owed>, Vec<Owed>) =
             owed.into_iter().partition(|o| o.left.is_over());
         self.owed = still;
         for owed in over {
-            let mut said = format!(
-                "the recorder of port {} has ended by now: ",
-                owed.left.ports()
-            );
-            let (files, recorded) = owed.left.settle();
-            said.push_str(&files);
-            let cards = owed.cards.put_back();
-            if let Err(cards) = &cards {
-                said = format!("{said}; {cards}");
-            }
-            elog!("agent: {said}");
-            if let Some(file) = &owed.file {
-                let error = format!("{}; {said}", owed.why);
-                let back = cards.is_ok();
-                self.captures
-                    .made_up(&owed.end_system, file, error, recorded, back);
-            }
+            let ports = owed.left.ports();
+            elog!("agent: the recorder of port {ports} has ended by now");
+            self.captures.made_up(owed.settle());
         }
     }
 
@@ -84,43 +66,46 @@ impl Agent {
             cards.leave();
         }
     }
-
-    /// Refuses a start on `port` as long as its card is still to be put back.
-    pub(super) fn port_not_owed(&self, port: &str) -> Result<(), String> {
-        let mut owed = self.owed.iter();
-        let owed = owed.find(|o| o.cards.ports().any(|p| p == port));
-        owed.map_or(Ok(()), |o| {
-            Err(format!(
-                "port {port}: its card is {}; {AGAIN}",
-                o.waits_for()
-            ))
-        })
-    }
 }
 
 impl Owed {
-    /// Why its cards are as they are, after "is" or "are".
-    fn waits_for(&self) -> String {
-        format!(
-            "not put back yet, as the recorder of port {} may still run",
-            self.left.ports()
-        )
+    /// Does what is left to do, every recorder being gone: the files are named, or removed when the
+    /// capture never started, then the cards put back and the note written. Gives the result.
+    fn settle(self) -> Finished {
+        let Self {
+            mut finished,
+            left,
+            cards,
+        } = self;
+        finished.waits = None;
+        let note = left.settle(&mut finished);
+        // Only now: the clocks were read for the last time, and a card that is set may reset its clock.
+        finished.cards = cards.put_back().err();
+        let back = finished.cards.is_none().then(|| utc_time(now_ns()));
+        if let Some(Err(why)) = note.map(|note| note.write(back)) {
+            finished.missing.insert(NOTE.into(), why);
+        }
+        finished
     }
 
     /// As `status` shows it.
     pub(super) fn told(&self) -> proto::Owed {
         proto::Owed {
-            end_system: self.end_system.clone(),
-            why: format!("its cards are {}", self.waits_for()),
+            end_system: self.finished.end_system.clone(),
+            why: format!(
+                "its cards are not put back yet, as the recorder of port {} may still run",
+                self.left.ports()
+            ),
         }
     }
 }
 
-/// Refuses a reservation of `end_system` as long as a capture of it is among the `owed`. No method of
+/// Refuses a start or a reservation of `end_system` as long as a capture of it is among the `owed`. No method of
 /// [`Agent`]: its reservations are borrowed meanwhile.
 pub(super) fn not_owed(owed: &[Owed], end_system: &str) -> Result<(), String> {
-    let owed = owed.iter().find(|o| o.end_system == end_system);
+    let owed = owed.iter().find(|o| o.finished.end_system == end_system);
     owed.map_or(Ok(()), |o| {
-        Err(format!("{end_system}: {}; {AGAIN}", o.told().why))
+        let why = o.told().why;
+        Err(format!("{end_system}: {why}; try again when it has ended"))
     })
 }

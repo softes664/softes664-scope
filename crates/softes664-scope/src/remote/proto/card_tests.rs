@@ -56,7 +56,7 @@ fn another_message_is_not_read() {
         &format!("{good}; "),
         &format!("{good}; the table was lost"),
         &format!("{good}; port eth2: its fan stands still: no"),
-        &format!("capture.scope.pcapng: {good}"),
+        &format!("capture: {good}"),
     ] {
         assert_eq!(read_cards_left(message), None, "{message:?}");
     }

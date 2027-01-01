@@ -1,27 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! `capture`: one capture through the agent at an address, from start to the verified local
-//! file. Ctrl-C (or `--seconds`) stops the capture; the file is fetched, its sha256 checked, and
-//! only then the agent's copy deleted. A second Ctrl-C aborts the fetch and keeps that copy.
-//! SIGTERM and SIGHUP count as a Ctrl-C does, and a SIGTERM after a SIGINT is the same stop.
-//! `--speed` captures without a configuration table.
+//! `capture`: one capture through the agent at an address, from start to the verified files here: the
+//! agent's note and the recording of each port, unchanged, and beside them the table and `--periods`,
+//! which are written as soon as the capture has started. Ctrl-C (or `--seconds`) stops the capture; its
+//! files are fetched, their sha256 checked, and only then the agent's copies deleted. A second Ctrl-C
+//! aborts the fetch and keeps those copies. SIGTERM and SIGHUP count as a Ctrl-C does, and a SIGTERM
+//! after a SIGINT is the same stop. `--speed` captures without a configuration table.
 //!
 //! The End System is reserved for this capture from before the start until the capture has ended,
 //! so that nobody else stops it; in a reservation (`SCOPE_RESERVATION`, as `reserve` sets it)
 //! nothing is taken or released. The id goes with the `start` and the `stop`. When the reservation
-//! ends first, the agent ends the capture, and its file is fetched all the same.
+//! ends first, the agent ends the capture, and its files are fetched all the same.
 //!
-//! `--pcap` fetches the pcap of each port as well, `--recording` the recorder's own file, and either
-//! then ends with status 1 when a port failed or its drops are unknown. A stop that kept the file whole
-//! but could not put back a card fetches the files as usual and then ends with status 1; so does one
-//! that lost the file, with `--recording`, for the files it asked for.
+//! The agent stops the capture by itself at its maximum size, that of `--max-size` or else its own.
+//!
+//! `--pcap` makes a pcap from each recording that is here. Whatever went wrong, the recordings there are
+//! are fetched; then the status is 1 when a port failed or its drops are unknown, when a card was not put
+//! back or a file is missing, and when the capture ended at the maximum size of the agent, which nobody
+//! asked for here.
+//!
+//! `--run-before` and `--run-after` run a command of the user's own before the capture and after it, in the
+//! order of [`crate::order::Order`]; the status is 0 only when they went well too.
 
 // They panic when the output is gone; `say!` does not.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,22 +36,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
+use scope_file::capture::User;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::remote::address::Address;
 use crate::remote::client::{
-    self, CaptureTable, Error, Followed, Request, STATUS_EVERY, Session, TableSource, Timeouts,
+    self, CaptureTable, Error, Fetched, Followed, Place, STATUS_EVERY, Session, Timeouts,
 };
-use crate::remote::proto::{Beside, FileInfo, Network, Outcome, PortInfo, Running, Start};
+use crate::remote::proto::{Finished, NOTE, Network, PortInfo, Running, Start, fmt_counts};
 use crate::signals;
 
-mod beside;
 mod ended;
 mod held;
+mod lines;
 
-use ended::Ended;
+use ended::record;
 use held::Held;
+use lines::Lines;
 
 /// Arguments of `capture`.
 #[derive(Debug, clap::Args)]
@@ -60,37 +69,43 @@ pub struct Args {
     /// Channel of the End System, its network (repeat for both; default: every channel it has).
     #[arg(long = "channel", value_name = "A|B", value_parser = network())]
     pub channels: Vec<Network>,
-    /// Configuration table on this machine (sent to the agent).
+    /// Configuration table: the capture runs at its speed, and a copy goes beside the recordings.
     #[arg(long, value_name = "FILE", group = "tbl")]
     pub table: Option<PathBuf>,
-    /// Configuration table on the host (under a table root).
-    #[arg(long, value_name = "PATH", group = "tbl")]
-    pub host_table: Option<String>,
-    /// Use the newest table the agent lists (by modification time).
-    #[arg(long, group = "tbl")]
-    pub newest_host_table: bool,
     /// No configuration table: the link speed to capture at, in Mb/s.
     #[arg(long, value_name = "MBPS", group = "tbl", value_parser = speed())]
     pub speed: Option<u32>,
-    /// Expected periods of the run (at least 1), written to the file.
+    /// Expected periods of the run (at least 1), written to `NAME.user.json`.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub periods: Option<u32>,
     /// Stop after N seconds (default: at Ctrl-C; a second Ctrl-C aborts the fetch). SIGTERM and
     /// SIGHUP count as a Ctrl-C; a SIGTERM after a Ctrl-C is the same stop.
     #[arg(long, value_name = "N")]
     pub seconds: Option<u64>,
-    /// Output file (default: `~/Documents/softes664-scope/captures/<name>`).
+    /// Run LINE with `sh` when the End System is reserved, and start the capture when LINE has ended with
+    /// 0. When it fails, or a signal ends it, no capture is made.
+    #[arg(long, value_name = "LINE", value_parser = command_line)]
+    pub run_before: Option<String>,
+    /// Run LINE with `sh` when the capture has ended, however it ended, beside the fetch of its files.
+    /// Without a capture it runs only when the command of --run-before has.
+    #[arg(long, value_name = "LINE", value_parser = command_line)]
+    pub run_after: Option<String>,
+    /// Maximum size of the capture in MB (10^6 bytes), at least 1, its recordings together: the agent
+    /// stops the capture there (default: the maximum of the capture machine; an end at that one gives
+    /// status 1).
+    #[arg(long, value_name = "MB")]
+    pub max_size: Option<NonZeroU32>,
+    /// Folder and name of the capture: `DIR/NAME`, or `DIR/NAME.scope.pcapng` for the same. Its files are
+    /// `NAME-A.pcapng` and `NAME-B.pcapng`, the recordings, with `.failed` after it when the recorder did
+    /// not end well, `NAME.capture.json`, the agent's note, and `NAME.table.bin`, the table; none of them
+    /// may exist, except for that very table (default: a new folder in
+    /// `~/Documents/softes664-scope/captures`, with the agent's name of the capture).
     #[arg(short = 'o', value_name = "OUT")]
     pub out: Option<PathBuf>,
-    /// Also fetch a pcap of each port, as `<stem>-A.pcap` and `<stem>-B.pcap`
-    /// beside OUT (the stem: OUT without `.scope.pcapng`); then status 1 when a port failed or its
-    /// drops are unknown, once every file is fetched.
+    /// Also make a pcap from each recording, `NAME-A.pcap` and `NAME-B.pcap`.
     #[arg(long)]
     pub pcap: bool,
-    /// Also fetch the recorder's own file of each port, unchanged, as `<stem>-A.pcapng` and
-    /// `<stem>-B.pcapng` beside OUT, with `.failed` after it when its recorder did not end well; print
-    /// the sha256 of the agent's configuration file and when each step was done; then status 1 as with
-    /// `--pcap`.
+    /// Changes nothing: the recordings always come. Accepted for scripts that give it.
     #[arg(long)]
     pub recording: bool,
 }
@@ -108,6 +123,14 @@ fn speed() -> impl TypedValueParser<Value = u32> {
     PossibleValuesParser::new(["10", "100"]).map(|mbps| if mbps == "10" { 10 } else { 100 })
 }
 
+/// Reads the line of a command: a blank one, as from a variable that is not set, is a mistake.
+fn command_line(line: &str) -> Result<String, String> {
+    if line.trim().is_empty() {
+        return Err("no command".into());
+    }
+    Ok(line.to_owned())
+}
+
 /// How often the progress line is printed while capturing.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
@@ -118,36 +141,45 @@ const STOP_CHECK: Duration = Duration::from_millis(100);
 /// when its terminal closes, GNU `timeout` its signal.
 const SAME_SIGNAL: Duration = Duration::from_secs(2);
 
-pub fn run(a: &Args) -> ExitCode {
-    match capture(a) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            elog!("softes664-scope capture: {e}");
-            ExitCode::FAILURE
-        }
-    }
+/// What the signals so far ask for.
+#[derive(Default)]
+struct Signalled {
+    /// The first one: the end of the capture.
+    stop: AtomicBool,
+    /// The second one: the end of the fetch.
+    abort: AtomicBool,
+    /// One was a SIGTERM, which reaches this process alone.
+    term: AtomicBool,
 }
 
-fn capture(a: &Args) -> Result<(), String> {
-    let home = client::home();
-    if let Some(out) = &a.out
-        && out.symlink_metadata().is_ok()
-    {
-        return Err(format!("{}: exists", out.display()));
+pub fn run(a: &Args) -> ExitCode {
+    let signalled = Arc::default();
+    let mut lines = Lines::new(a.run_before.as_deref(), a.run_after.as_deref());
+    let captured = capture(a, &signalled, &mut lines);
+    let mut why = lines.finish(&signalled);
+    why.extend(captured.err());
+    if !why.is_empty() {
+        elog!("softes664-scope capture: {}", why.join("; "));
     }
-    let table = table_arg(a)?;
+    ExitCode::from(u8::from(!why.is_empty()))
+}
+
+/// The capture from its start to its files, with its commands `lines`, of which one may still run at the end.
+fn capture(a: &Args, signalled: &Arc<Signalled>, lines: &mut Lines<'_>) -> Result<(), String> {
+    let (speed_mbps, table) = speed_of(a)?;
+    let table = table.as_ref().map(CaptureTable::bytes);
+    let mut place = place_of(a, table)?;
 
     // Before the capture has started a signal ends the connection, with its ssh and the
     // reservation (but see `start_in`); from then on it stops the capture, and a second one aborts
     // the fetch. (ssh runs in its own process group, so the terminal's signals reach only this
     // process.)
-    let stop = Arc::new(AtomicBool::new(false));
-    let abort = Arc::new(AtomicBool::new(false));
-    watch_signals(&stop, &abort)?;
+    watch_signals(signalled)?;
+    let Signalled { stop, abort, .. } = &**signalled;
 
-    let mut s = Session::open(&a.host, Timeouts::default(), &stop).map_err(|e| e.to_string())?;
+    let mut s = Session::open(&a.host, Timeouts::default(), stop).map_err(|e| e.to_string())?;
     elog!("agent {}: softes664-scope {}", a.host, s.version());
-    let listed = s.list(Some(&stop)).map_err(|e| e.to_string())?;
+    let listed = s.list(Some(stop)).map_err(|e| e.to_string())?;
     let chosen = choose(&listed, a.end_system.as_deref(), &a.channels)?;
     let channels: Vec<String> = chosen
         .iter()
@@ -158,83 +190,106 @@ fn capture(a: &Args) -> Result<(), String> {
         chosen[0].end_system,
         channels.join(", ")
     );
-    let nets: Vec<Network> = chosen.iter().map(|p| p.network).collect();
-    let beside = files_beside(a, &nets);
-    if let Some(taken) = a.out.as_ref().and_then(|out| client::taken(out, &beside)) {
-        return Err(format!("{}: exists", taken.display()));
+    let user = User {
+        periods: a.periods,
+        ..User::default()
+    };
+    place.hold(table, &user);
+    let held = Held::take(&mut s, &chosen[0].end_system, stop).map_err(|e| e.to_string())?;
+    if a.run_before.is_some() && !held.own {
+        // else only the start would tell, when the command has run
+        let wanted = [chosen[0].end_system.clone()];
+        super::reserve::inside(&mut s, &held.id, &wanted, stop)?;
     }
-    let ports = chosen.iter().map(|p| p.name.clone()).collect();
-    let start = start_of(&mut s, a, table, request(a, ports), &stop)?;
-    let held = Held::take(&mut s, &chosen[0].end_system, &stop).map_err(|e| e.to_string())?;
-    let file = start_in(&mut s, start, &held, &stop, &abort)?;
-    if let Some(n) = a.seconds {
-        elog!("started {file}; stopping after {n} s (Ctrl-C stops earlier)");
-    } else {
-        elog!("started {file}; Ctrl-C stops");
+    if let Err(why) = lines.prepare(&mut s, signalled) {
+        // Without an answer it ends with the connection.
+        let _ = held.release(&mut s, stop);
+        return Err(why);
+    }
+    let start = Start {
+        ports: chosen.iter().map(|p| p.name.clone()).collect(),
+        speed_mbps,
+        reservation: Some(held.id.clone()),
+        max_mb: a.max_size,
+    };
+    let capture = start_in(&mut s, start, &held, signalled, lines)?;
+    let ends = match a.seconds {
+        Some(n) => format!("stopping after {n} s (Ctrl-C stops earlier)"),
+        None => "Ctrl-C stops".to_owned(),
+    };
+    elog!("started {capture}; {ends}");
+    if let Err(e) = place.ready(&capture) {
+        elog!("softes664-scope capture: warning: {e}; the next try is before the fetch");
     }
     let limit = a.seconds.map(Duration::from_secs);
-    let (outcome, said) = run_to_end(&mut s, &file, limit, &stop, &held.id)
-        .map_err(|e| format!("{e}; {}", held.after_loss(&file)))?;
+    let ended = run_to_end(&mut s, &capture, limit, stop, &held.id);
+    let (finished, mut said) = ended.map_err(|e| format!("{e}; {}", held.after_loss(&capture)))?;
+    let waits = finished.as_ref().is_some_and(|f| f.waits.is_some());
+    if !waits {
+        lines.capture_over(signalled);
+    }
     // Before the fetch: the End System is free while a long file is copied.
-    let released = held.release(&mut s, &abort);
-    let ended = Ended {
-        file: &file,
-        outcome: outcome.as_ref(),
-        beside: &beside,
-    };
-    if let Some(error) = ended.without_file()
-        && !a.recording
-    {
-        // The message says what became of the file (set aside, not fetchable).
-        return Err(format!("the capture failed: {error}"));
+    let released = held.release(&mut s, abort);
+    ended::say(finished.as_ref(), &mut said);
+    released.map_err(|e| stays(&capture, &e))?;
+    if waits {
+        elog!("waiting for a recorder of {capture} to end");
     }
-    ended.say(&said);
-    for line in ended.record() {
-        // before the fetch, which may take long or fail
-        let _ = writeln!(io::stdout(), "{line}");
+    let settled = s.settled(finished, abort);
+    let finished = settled.map_err(|e| stays(&capture, &e))?;
+    if waits {
+        ended::say(finished.as_ref(), &mut said);
+        lines.capture_over(signalled);
     }
-    released.map_err(|e| format!("{e}; {file} stays on the agent"))?;
-    let dest = match &a.out {
-        Some(o) => o.clone(),
-        None => client::free_set(
-            &client::out_dir(home.as_deref()).map_err(|e| format!("{e}; give -o"))?,
-            &file,
-            &beside,
-        ),
-    };
-    fetch_all(s, &ended, &dest, &abort)
+    bring_home(s, &capture, finished.as_ref(), place, a, abort)
 }
 
-/// The files asked for beside the capture file, for the ports on the networks `nets`.
-fn files_beside(a: &Args, nets: &[Network]) -> Vec<(Beside, Network)> {
-    [(a.pcap, Beside::Pcap), (a.recording, Beside::Recording)]
-        .into_iter()
-        .filter(|&(asked, _)| asked)
-        .flat_map(|(_, kind)| nets.iter().map(move |&net| (kind, net)))
-        .collect()
+/// Why the capture `capture` did not come home although it has ended.
+fn stays(capture: &str, e: &Error) -> String {
+    format!("{e}; the files of {capture} stay on the agent")
 }
 
-/// Sends `start` in the reservation `held`, unless `stop` is set; gives the capture's file name. A
-/// refused start releases the reservation. A `stop` during the start ends the wait and so the
+/// Where the files go; an error when one that is there already is in the way, or could be taken for one
+/// of this capture. `table`: the bytes of `--table`, which may be there.
+fn place_of(a: &Args, table: Option<&[u8]>) -> Result<Place, String> {
+    let Some(out) = &a.out else {
+        let captures = client::out_dir(client::home().as_deref());
+        return Ok(Place::under(captures.map_err(|e| format!("{e}; give -o"))?));
+    };
+    let place = Place::at(out);
+    let channels = if a.channels.is_empty() {
+        &Network::ALL[..]
+    } else {
+        &a.channels
+    };
+    let pcaps = if a.pcap { channels } else { &[] };
+    let out = out.symlink_metadata().is_ok().then(|| out.clone());
+    match out.or_else(|| place.taken(pcaps, table)) {
+        Some(taken) => Err(format!("{}: exists", taken.display())),
+        None => Ok(place),
+    }
+}
+
+/// Sends `start` in the reservation `held`, unless a signal has come; gives the capture's name. A
+/// refused start releases the reservation. A signal during the start ends the wait and so the
 /// reservation, with a capture that starts all the same. In the reservation of `SCOPE_RESERVATION`
-/// that capture would go on: there only `abort` ends the wait, and the caller stops the capture.
+/// that capture would go on: there only a second signal ends the wait, and the caller stops the capture.
 fn start_in(
     s: &mut Session,
     start: Start,
     held: &Held,
-    stop: &AtomicBool,
-    abort: &AtomicBool,
+    signalled: &Signalled,
+    lines: &mut Lines<'_>,
 ) -> Result<String, String> {
+    let Signalled { stop, abort, .. } = signalled;
     if stop.load(Ordering::SeqCst) {
+        lines.no_capture();
         return Err(Error::Aborted.to_string());
     }
-    let start = Start {
-        reservation: Some(held.id.clone()),
-        ..start
-    };
     let ends = if held.own { stop } else { abort };
     s.start(start, Some(ends)).map_err(|e| match e {
         Error::Agent { .. } => {
+            lines.no_capture();
             // Without an answer it ends with the connection.
             let _ = held.release(s, stop);
             e.to_string()
@@ -243,60 +298,80 @@ fn start_in(
     })
 }
 
-/// Fetches the capture's file to `dest`, if it has one, and the files asked for beside it, each
-/// verified, deletes the agent's copies unless `abort` is set, and prints what was written.
-fn fetch_all(mut s: Session, e: &Ended, dest: &Path, abort: &AtomicBool) -> Result<(), String> {
-    let file = e.file;
-    // Known before the fetch: a file the agent named wrongly fetches nothing.
-    let places = beside::places(e, &stored(&mut s, e)?, dest)?;
-    let unfound = beside::unfound(e, &places);
-    // Taken by somebody else meanwhile: the others are fetched all the same.
-    let mut gone = Vec::new();
-    let mut fetched = None;
-    if e.without_file().is_none() {
-        elog!("fetching {file} (Ctrl-C aborts and keeps it on the agent)");
-        match s.fetch(file, dest, abort) {
-            Ok(f) => fetched = Some(f),
-            Err(Error::Gone(_)) => gone.push(file.to_owned()),
-            Err(e) => return Err(format!("{e}; {file} stays on the agent")),
+/// Brings the files of the capture `capture`, which has ended as `finished` says, to `place`, makes the
+/// pcaps when `--pcap` is among the arguments `a`, and prints the lines for the record of a run and what
+/// was written, the recordings last.
+///
+/// # Errors
+/// Why the capture is not good, or not here.
+fn bring_home(
+    mut s: Session,
+    capture: &str,
+    finished: Option<&Finished>,
+    mut place: Place,
+    a: &Args,
+    abort: &AtomicBool,
+) -> Result<(), String> {
+    let mut why = ended::verdict(finished, a.max_size.is_some());
+    elog!("fetching {capture} (Ctrl-C aborts and keeps it on the agent)");
+    let brought = s.bring(capture, finished, &mut place, &mut |_, _| (), abort);
+    let brought = match brought {
+        Ok(brought) => brought,
+        Err(gone @ Error::Gone(_)) => {
+            why.push(gone.to_string());
+            return Err(why.join("; "));
         }
+        Err(e) => return Err(stays(capture, &e)),
+    };
+    drop(s);
+    let note = brought.read_note();
+    for line in note.iter().flat_map(record) {
+        let _ = writeln!(io::stdout(), "{line}");
     }
-    let (others, others_gone) = beside::fetch(&mut s, places, abort)
-        .map_err(|e| format!("{e}; {file} and the files beside it stay on the agent"))?;
-    gone.extend(others_gone);
-    if abort.load(Ordering::SeqCst) {
-        elog!("softes664-scope capture: aborted after the fetch: {file} stays on the agent");
-    } else {
-        let main = fetched.is_some().then_some(file);
-        for name in main
-            .into_iter()
-            .chain(others.iter().map(|g| g.name.as_str()))
-        {
-            if let Err(e) = s.discard(name) {
-                elog!("softes664-scope capture: warning: deleting {name} on the agent: {e}");
+    for (name, e) in &brought.left {
+        elog!("softes664-scope capture: warning: deleting {name} on the agent: {e}");
+    }
+    let is_whole = note.as_ref().is_some_and(|n| brought.lacks(n).is_empty());
+    if !brought.recordings.is_empty() && !is_whole {
+        let missing = if note.is_some() {
+            "not every channel has a recording".to_owned()
+        } else {
+            let why = finished.and_then(|f| f.missing.get(NOTE));
+            let why = why.map_or_else(String::new, |why| format!(" ({why})"));
+            format!(
+                "the agent's note of {capture} is missing: the viewer cannot line up A and B{why}"
+            )
+        };
+        elog!("softes664-scope capture: warning: {missing}");
+    }
+    for f in place.written().iter().chain(&brought.note) {
+        wrote(f, None);
+    }
+    let mut frames = Vec::new();
+    for (net, recording) in &brought.recordings {
+        let mut in_pcap = None;
+        if a.pcap {
+            match client::make_pcap(&recording.path, &place.pcap(*net), abort) {
+                Ok((made, n, cut)) => {
+                    wrote(&made, Some(n));
+                    let path = made.path.display();
+                    why.extend(cut.map(|cut| format!("{path} ends early: {cut}")));
+                    in_pcap = Some(n);
+                }
+                Err(e) => why.push(format!("no pcap of channel {net}: {e}")),
             }
         }
+        frames.push(in_pcap.or_else(|| client::count_frames(&recording.path, abort)));
     }
-    drop(s);
-    let frames = e.totals().map_or(String::new(), |t| {
-        format!("{} frames, ", t.frames.values().sum::<u64>())
-    });
-    let mut out = io::stdout();
-    let main = fetched.as_ref().map(|f| (f, frames.as_str()));
-    for (f, frames) in main
-        .into_iter()
-        .chain(others.iter().map(|g| (&g.fetched, "")))
-    {
-        let path = f.path.display();
-        let _ = writeln!(
-            out,
-            "wrote {path}: {frames}{} bytes, sha256 {}",
-            f.size, f.sha256
-        );
+    for ((_, recording), frames) in brought.recordings.iter().zip(frames) {
+        wrote(recording, frames);
     }
-    let mut why = e.verdict();
-    why.extend(unfound);
-    why.extend(gone.into_iter().map(|name| Error::Gone(name).to_string()));
+    let told = finished.is_some_and(|f| f.without_recording().next().is_some());
+    if brought.recordings.is_empty() && !told {
+        why.push(format!("no recording of {capture} is on the agent"));
+    }
+    let missing = brought.missing.iter();
+    why.extend(missing.map(|net| format!("no recording of channel {net} is on the agent")));
     if why.is_empty() {
         Ok(())
     } else {
@@ -304,50 +379,29 @@ fn fetch_all(mut s: Session, e: &Ended, dest: &Path, abort: &AtomicBool) -> Resu
     }
 }
 
-/// The files on the agent when they are needed: for the recordings of a capture whose end is not known.
-fn stored(s: &mut Session, e: &Ended) -> Result<Vec<FileInfo>, String> {
-    if e.outcome.is_some() || !e.asked(Beside::Recording) {
-        return Ok(Vec::new());
-    }
-    let files = s.files();
-    files.map_err(|err| format!("{err}; the files of {} stay on the agent", e.file))
+/// Prints that the file `f` was written, with the number of its `frames` when it is known.
+fn wrote(f: &Fetched, frames: Option<u64>) {
+    let frames = frames.map_or(String::new(), |n| format!("{n} frames, "));
+    let _ = writeln!(
+        io::stdout(),
+        "wrote {}: {frames}{} bytes, sha256 {}",
+        f.path.display(),
+        f.size,
+        f.sha256
+    );
 }
 
-/// The table asked for (reads and checks `--table`); `None` for `--newest-host-table`, chosen from
-/// the agent's `tables` after connecting, and for `--speed`. (clap's group allows exactly one of
-/// the four.)
-fn table_arg(a: &Args) -> Result<Option<TableSource>, String> {
-    match (&a.table, &a.host_table) {
-        (Some(f), _) => CaptureTable::read(f)
-            .map(|t| Some(TableSource::Local(Box::new(t))))
-            .map_err(|e| e.to_string()),
-        (None, Some(p)) => Ok(Some(TableSource::Host(p.into()))),
-        (None, None) => Ok(None),
+/// The speed of the capture: `--speed`, or that of the table of `--table`, which is read, checked and given
+/// too. (clap's group allows exactly one of the two.)
+fn speed_of(a: &Args) -> Result<(u32, Option<CaptureTable>), String> {
+    match (a.speed, &a.table) {
+        (Some(mbps), _) => Ok((mbps, None)),
+        (None, Some(file)) => {
+            let table = CaptureTable::read(file).map_err(|e| e.to_string())?;
+            Ok((table.speed_mbps(), Some(table)))
+        }
+        (None, None) => Err("one of --table and --speed is needed".into()),
     }
-}
-
-/// The `start` of `request`: at `--speed` without a table, else with `table`, from the agent when
-/// it is there; `None` is the newest table the agent lists. `stop` aborts the table's transfer.
-fn start_of(
-    s: &mut Session,
-    a: &Args,
-    table: Option<TableSource>,
-    request: Request,
-    stop: &AtomicBool,
-) -> Result<Start, String> {
-    if let Some(mbps) = a.speed {
-        return Ok(request.at_speed(mbps));
-    }
-    let table = if let Some(t) = table {
-        t
-    } else {
-        let tables = s.tables(Some(stop)).map_err(|e| e.to_string())?;
-        let t = tables.first().ok_or("the agent lists no tables")?;
-        elog!("table {} ({} bytes)", t.path, t.size);
-        TableSource::Host(t.path.clone().into())
-    };
-    let table = s.table(table, stop).map_err(|e| e.to_string())?;
-    Ok(request.with(&table))
 }
 
 /// The ports to capture on, network A first: the `channels` of the End System `name`, all it has
@@ -390,24 +444,13 @@ fn choose<'a>(
         .collect())
 }
 
-/// What the arguments ask for on `ports`, in no reservation yet ([`start_in`] adds it).
-fn request(a: &Args, ports: Vec<String>) -> Request {
-    Request {
-        ports,
-        note: None,
-        periods: a.periods,
-        pcap: a.pcap,
-        recording: a.recording,
-    }
-}
-
 /// Counts the signals of [`signals::ending`] together: the first sets `stop`, the second `abort`
 /// (but see [`SAME_SIGNAL`]). A SIGTERM after a SIGINT is no second one: a script that stops the
 /// capture with SIGINT may send SIGTERM after it, to be sure.
-fn watch_signals(stop: &Arc<AtomicBool>, abort: &Arc<AtomicBool>) -> Result<(), String> {
+fn watch_signals(signalled: &Arc<Signalled>) -> Result<(), String> {
     let mut signals =
         Signals::new(signals::ending()).map_err(|e| format!("signal handler: {e}"))?;
-    let (stop, abort) = (Arc::clone(stop), Arc::clone(abort));
+    let signalled = Arc::clone(signalled);
     thread::spawn(move || {
         let mut first = None;
         for signal in signals.forever() {
@@ -416,18 +459,21 @@ fn watch_signals(stop: &Arc<AtomicBool>, abort: &Arc<AtomicBool>) -> Result<(), 
                 SIGHUP => "SIGHUP",
                 _ => "Ctrl-C",
             };
+            if signal == SIGTERM {
+                signalled.term.store(true, Ordering::SeqCst);
+            }
             // The flag first: a terminal that takes no output must not hold it up.
             match first {
                 None => {
                     first = Some((signal, Instant::now()));
-                    stop.store(true, Ordering::SeqCst);
+                    signalled.stop.store(true, Ordering::SeqCst);
                     elog!("\n{name}: stopping (again to abort the fetch)");
                 }
                 Some((same, at))
                     if signal == same && signal != SIGINT && at.elapsed() < SAME_SIGNAL => {}
                 Some((SIGINT, _)) if signal == SIGTERM => {}
                 Some(_) => {
-                    abort.store(true, Ordering::SeqCst);
+                    signalled.abort.store(true, Ordering::SeqCst);
                     elog!("\n{name}: aborting");
                 }
             }
@@ -436,16 +482,17 @@ fn watch_signals(stop: &Arc<AtomicBool>, abort: &Arc<AtomicBool>) -> Result<(), 
     Ok(())
 }
 
-/// Follows the capture `file` until it was stopped elsewhere, or stops it (in the reservation
-/// `reservation`) once `limit` has passed or `stop` is set; prints progress and, once each, what
-/// fails meanwhile. Gives how it ended, as [`Session::finish`] does, and the failures it printed.
+/// Follows the capture `capture` until the agent or somebody else has stopped it, or stops it (in the
+/// reservation `reservation`) once `limit` has passed or `stop` is set; prints progress and, once each,
+/// what fails meanwhile. Gives how the capture ended, as [`Session::finish`] does, and the failures it
+/// printed.
 fn run_to_end(
     s: &mut Session,
-    file: &str,
+    capture: &str,
     limit: Option<Duration>,
     stop: &AtomicBool,
     reservation: &str,
-) -> Result<(Option<Outcome>, Vec<String>), Error> {
+) -> Result<(Option<Finished>, Vec<String>), Error> {
     let t0 = Instant::now();
     let is_over = || stop.load(Ordering::SeqCst) || limit.is_some_and(|l| t0.elapsed() >= l);
     let mut progress = Progress::new();
@@ -454,14 +501,19 @@ fn run_to_end(
         // Asked before the status, so that one more status follows the end of the wait: it has
         // what failed until then.
         let over = is_over();
-        let running = match s.follow(file)? {
+        let running = match s.follow(capture)? {
             Followed::Running(running) => running,
-            Followed::Ended(outcome) => {
-                elog!(
-                    "{file} was stopped elsewhere (its reservation has ended, or a client that has \
-                     the reservation's id stopped it)"
-                );
-                return Ok((outcome, said));
+            Followed::Ended(finished) => {
+                let is_full = finished
+                    .as_ref()
+                    .is_some_and(|f| f.reached_max_mb.is_some());
+                if !is_full {
+                    elog!(
+                        "{capture} was stopped elsewhere (its reservation has ended, or a client that \
+                         has the reservation's id stopped it)"
+                    );
+                }
+                return Ok((finished, said));
             }
         };
         for failure in running.errors.iter().skip(said.len()) {
@@ -470,7 +522,7 @@ fn run_to_end(
         }
         if over {
             elog!("stopping");
-            return Ok((s.finish(file, reservation)?, said));
+            return Ok((s.finish(capture, reservation)?, said));
         }
         if let Some(line) = progress.line(t0.elapsed(), &running) {
             elog!("{line}");
@@ -497,13 +549,11 @@ impl Progress {
             return None;
         }
         self.0 = now + PROGRESS_EVERY;
-        let frames = running.frames.iter();
-        let per: Vec<String> = frames.map(|(port, n)| format!("{port} {n}")).collect();
         Some(format!(
             "{} s: frames {}, {} bytes",
             running.elapsed_ms / 1000,
-            per.join(", "),
-            running.bytes
+            fmt_counts(&running.frames),
+            running.size
         ))
     }
 }
@@ -518,11 +568,12 @@ mod tests {
             end_system: Some("es-1".into()),
             channels: Vec::new(),
             table: None,
-            host_table: Some("/t/x.bin".into()),
-            newest_host_table: false,
             speed: None,
             periods: None,
             seconds: None,
+            run_before: None,
+            run_after: None,
+            max_size: None,
             out: None,
             pcap: false,
             recording: false,
@@ -530,30 +581,15 @@ mod tests {
     }
 
     #[test]
-    fn start_from_arguments() {
-        let a = args();
-        let table = table_arg(&a).unwrap().unwrap();
-        assert_eq!(table, TableSource::Host("/t/x.bin".into()));
-        let s = request(&a, vec!["cap0".into(), "cap1".into()]);
-        assert_eq!(s.ports, ["cap0", "cap1"]);
-        assert_eq!(s.periods, None);
-        let a = Args {
-            periods: Some(40),
-            ..args()
-        };
-        let s = request(&a, Vec::new());
-        assert_eq!(s.periods, Some(40));
-    }
-
-    #[test]
     fn a_progress_line_comes_every_ten_seconds() {
         let running = Running {
-            file: "x.scope.pcapng".into(),
+            capture: "x".into(),
             end_system: "es-1".into(),
             ports: vec!["cap0".into(), "cap1".into()],
             elapsed_ms: 10_400,
-            frames: [("cap0".into(), 500), ("cap1".into(), 499)].into(),
-            bytes: 90_000,
+            frames: [("cap0".into(), Some(500)), ("cap1".into(), Some(499))].into(),
+            size: 90_000,
+            max_mb: 2000,
             errors: Vec::new(),
         };
         let mut progress = Progress::new();
@@ -583,12 +619,7 @@ mod tests {
     fn speed_stands_in_for_the_table() {
         for mbps in crate::remote::proto::SPEEDS {
             let a = parse_all(&["--speed", &mbps.to_string()]).unwrap();
-            assert_eq!(
-                (a.speed, &a.table, &a.host_table),
-                (Some(mbps), &None, &None)
-            );
-            assert!(!a.newest_host_table);
-            assert_eq!(table_arg(&a).unwrap(), None);
+            assert_eq!(speed_of(&a), Ok((mbps, None)));
         }
         let e = parse(&["--speed", "100"]).unwrap_err();
         assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
@@ -609,6 +640,18 @@ mod tests {
                 clap::error::ErrorKind::ValueValidation,
                 "{bad}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn max_size_is_a_whole_number_of_mb_from_one_on() {
+        assert_eq!(parse(&[]).unwrap().max_size, None);
+        let given = parse(&["--max-size", "500"]).unwrap().max_size;
+        assert_eq!(given.map(NonZeroU32::get), Some(500));
+        for bad in ["0", "-1", "2GB"] {
+            let e = parse(&[&format!("--max-size={bad}")]).unwrap_err();
+            let kind = clap::error::ErrorKind::ValueValidation;
+            assert_eq!(e.kind(), kind, "{bad}: {e}");
         }
     }
 
@@ -669,20 +712,9 @@ mod tests {
     fn missing_table_file_is_named() {
         let a = Args {
             table: Some(PathBuf::from("/no/such.table.bin")),
-            host_table: None,
             ..args()
         };
-        let e = table_arg(&a).unwrap_err();
+        let e = speed_of(&a).unwrap_err();
         assert!(e.contains("/no/such.table.bin"), "{e}");
-    }
-
-    #[test]
-    fn newest_host_table_leaves_the_table_open() {
-        let a = Args {
-            host_table: None,
-            newest_host_table: true,
-            ..args()
-        };
-        assert_eq!(table_arg(&a).unwrap(), None);
     }
 }

@@ -1,0 +1,31 @@
+softes664-words/1 version=3
+field	word	name	meaning
+class	FILE	Input file	An input file as such, whatever it holds: whether it can be read.
+class	TABLE	Configuration table	The configuration table: its header, records and schedule, by themselves and against the network and the spread limit of the run.
+class	CAP	Capture file	The form of a recording: its pcapng blocks and options, the stamps and the order of its records, the marks and totals of the link losses.
+class	SETUP	Capture set-up	The set-up line of a recording: card, stamping mode, accuracies, evidence, agent.
+class	CLOCK	Clock blocks	The clock blocks of a recording: their form, order and rates.
+class	ETH	Ethernet	The Ethernet frame: its addresses, EtherType, length and padding.
+class	IPV4	IPv4	The IPv4 header of a frame: its fields and addresses.
+class	UDP	UDP	The UDP header of a datagram: its ports, length and checksum.
+class	MSG	IPv4 fragments and messages	The frames of one datagram together: order, holes, identification, size of the message.
+class	SEQ	ARINC 664 P7: order in the VL	The order of the frames of a VL: sequence numbers and turns of the sub-VLs.
+class	TIME	ARINC 664 P7: timing	The moments at which the frames are sent: BAG, place in the schedule, jitter, pauses.
+class	DUAL	ARINC 664 P7: redundancy	The copies on networks A and B: whether the two recordings can be compared, the copy of each frame, its content and skew.
+when	always	Always	The condition needs nothing beside what its requirement names.
+when	eth-type	EtherType whole	The frame holds its EtherType whole: 14 captured bytes or more.
+when	ip-length	IPv4 total length whole	The frame holds the total length field of its IPv4 header whole: 18 captured bytes or more.
+when	ip-header	IPv4 header whole	The frame holds its IPv4 header whole: 34 captured bytes or more.
+when	udp-header	UDP header whole	The first fragment of the datagram holds 8 bytes or more after its IPv4 header.
+when	bag-kept	BAG kept	TOR-TXCAP-091 does not fail in the run.
+when	placed	Placement taken	The capture holds an ES frame and the run has the placement of TOR-TXCAP-050, which is that of TOR-TXCAP-111 where none fits.
+when	fitting	Placement fits	The run has the placement of TOR-TXCAP-050, and it is a fitting one of TOR-TXCAP-093.
+when	sure	Placement fits, or no pause	The run has the placement of TOR-TXCAP-050, and it is a fitting one of TOR-TXCAP-093 or the capture has no pause of TOR-TXCAP-093.
+when	unplaced	No placement taken	TOR-TXCAP-114 takes no placement in the run.
+when	told	Placement told	The run is one of TOR-TXCAP-144 and has a placement told by TOR-TXCAP-146.
+when	untold	No placement told	The run is one of TOR-TXCAP-144 and no placement is told by TOR-TXCAP-146.
+lines	fits-none	No place	No placement was taken: the lines of TOR-TXCAP-159 without a place.
+lines	fits-several	Places before the doubt	Several placements fit: the lines of TOR-TXCAP-159 with the places before the first pause that is not certain.
+lines	fits-yes	Every place	A placement fits: the lines of TOR-TXCAP-159 with every place and delay.
+lines	unjudged	No pair	The two recordings cannot be compared: the lines of TOR-TXCAP-160 without a pair.
+lines	pairs	Every pair	The two recordings were compared: the lines of TOR-TXCAP-160 with every pair, excused and unjudged frame.

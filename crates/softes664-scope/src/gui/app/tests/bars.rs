@@ -49,7 +49,7 @@ fn empty() -> Window {
 
 /// The summary block is on the screen, by one of its keys.
 fn summary_shown(w: &Window) -> bool {
-    w.bounds(|n| n.value() == Some("Clock fit")).is_some()
+    w.bounds(|n| n.value() == Some("Link")).is_some()
 }
 
 /// Clicks the middle of `r` and lets the panels settle.
@@ -157,23 +157,22 @@ fn a_failed_open_leaves_the_summary_as_it_was() {
     assert!(summary_shown(&w), "the file before is still open");
 }
 
-/// Hidden, the block leaves its whole height to the rows; the warnings stay in both states.
+/// Hidden, the block leaves its whole height to the rows; the chips stay in both states.
 #[test]
-fn the_timeline_gets_the_room_of_the_hidden_summary_and_the_warnings_stay() {
-    let mut w = Window::open(|_| Start::default());
-    let chip = "A · other traffic: ARP 6, TFTP 73";
+fn the_timeline_gets_the_room_of_the_hidden_summary_and_the_chips_stay() {
+    let mut w = super::link_lost::window(false);
+    let chip = "A: link lost 2 times";
     let at = |w: &mut Window, open: bool| {
         w.app.summary_open = open;
         w.pass(vec![]);
         w.pass(vec![]);
         let rows = w.geom().rows_rect;
-        (w.text("Warnings").top(), w.widget(chip).top(), rows)
+        (w.widget(chip).top(), rows)
     };
-    let (label_shown, chip_shown, rows_shown) = at(&mut w, true);
-    let (label_hidden, chip_hidden, rows_hidden) = at(&mut w, false);
+    let (chip_shown, rows_shown) = at(&mut w, true);
+    let (chip_hidden, rows_hidden) = at(&mut w, false);
     let gained = rows_hidden.height() - rows_shown.height();
     assert!(gained > 40.0, "{gained}");
-    assert!((label_shown - label_hidden - gained).abs() < 1.0);
     assert!((chip_shown - chip_hidden - gained).abs() < 1.0);
     assert!((rows_shown.bottom() - rows_hidden.bottom()).abs() < 1.0);
 }

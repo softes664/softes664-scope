@@ -5,15 +5,16 @@
 //! gestures, clicks and marker drags on it.
 
 use egui::{Align2, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke};
-use scope_core::frame::fmt_vl;
+use scope_core::frame::{fmt_vl, net_name};
 use scope_core::model::Run;
 use scope_core::query::Target;
+use scope_core::view::ViewWindow;
 
 use super::{App, Doc, RIGHT_MARGIN};
 use crate::gui::axis;
 use crate::gui::markers::{self, Which};
 use crate::gui::palette as pal;
-use crate::gui::timeline::{self as tl, Area, Canvas, Click, RowKind, RowLayout};
+use crate::gui::timeline::{self as tl, Canvas, Click, LossArea, RowKind, RowLayout};
 
 /// Gap between the timeline and the vertical scrollbar, px.
 const SCROLLBAR_GAP: f32 = 2.0;
@@ -21,6 +22,8 @@ const SCROLLBAR_GAP: f32 = 2.0;
 const SCROLLBAR_W: f32 = 6.0;
 /// A drag that starts this close to a marker line grabs the marker, px.
 const LINE_GRAB_PX: f32 = 4.0;
+/// The pointer this close to the area of a lost link shows its text, px.
+const LOSS_HOVER_PX: f32 = 3.0;
 
 impl App {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui) {
@@ -77,16 +80,15 @@ impl App {
                 Stroke::new(1.0, pal::GRID),
             );
         }
-        let areas = doc.index.channels.iter();
-        let areas = areas.map(|ci| ci.borders.areas(self.view, width).collect());
-        let areas: Vec<Vec<Area>> = areas.collect();
-        paint_grounds(doc, &rows_painter, &canvas, &areas, &rows, rows_top);
+        let losses = losses_in(doc, self.view, width);
+        paint_grounds(&rows_painter, &canvas, &losses, &rows, rows_top);
         let paint = RowsPaint {
             doc,
             painter: &rows_painter,
             canvas: &canvas,
-            areas: &areas,
             matches: self.visible_matches(doc),
+            marked: doc.reasons.marked_slot(&doc.run, &doc.results),
+            losses: &losses,
         };
         for row in &rows {
             let top = rows_top + row.top;
@@ -112,17 +114,25 @@ impl App {
             mono: canvas.mono.clone(),
             ..canvas
         };
-        let origin = tl::origin_label(&doc.run);
         let base = painter.text(
             Pos2::new(rect.left() + 6.0, axis_rect.bottom() - 4.0),
             Align2::LEFT_BOTTOM,
-            ax.base_label(origin),
+            ax.base_label(tl::ORIGIN),
             mono,
             pal::TEXT_DIM,
         );
         tl::paint_axis(&axis_canvas, axis_rect, &ax, base.right());
         self.paint_markers(&canvas, &axis_canvas, axis_rect);
         self.paint_marker_edges(doc, &canvas, &rows, rows_top);
+
+        let over = resp.hover_pos().filter(|p| tl_rect.contains(*p));
+        let lost = over.and_then(|p| {
+            let row = tl::row_at(&rows, p.y - rows_top)?;
+            loss_text(doc, &losses, row, p.x - tl_left)
+        });
+        if let Some(text) = lost {
+            resp.on_hover_text_at_pointer(text);
+        }
     }
 
     /// The marker lines over all rows of `canvas` (M1 solid, M2 dashed) and their handles on
@@ -232,20 +242,23 @@ impl App {
 
     /// Paints the row of `kind` in `r` (label column included) on its ground
     /// ([`paint_grounds`]): its label (`hovered` when the pointer is over it)
-    /// with `p.painter`, its slots, search matches and
+    /// with `p.painter`, its slots, the outlines of the frames that are not there, search matches and
     /// frames on `p.canvas`.
     fn paint_row(&self, p: &RowsPaint, kind: RowKind, r: Rect, hovered: bool) {
         let (doc, rows_painter, canvas) = (p.doc, p.painter, p.canvas);
         let label = Rect::from_x_y_ranges(r.left()..=canvas.tl.left(), r.y_range());
         let top = r.top();
         let sel_in = |c: usize| self.selected.filter(|s| s.0 == c).map(|s| s.1);
+        let silhouettes = |rows| tl::silhouettes(rows, canvas.view, canvas.tl.width());
         match kind {
             RowKind::Channel(c) => {
                 let ch = &doc.run.channels[c];
                 let ci = &doc.index.channels[c];
                 let open = self.open.get(c).copied().unwrap_or(false);
                 paint_row_label(rows_painter, &doc.run, kind, label, open, hovered);
-                paint_matches(doc, canvas, p.matches, kind, top);
+                let empty = silhouettes(&ci.empty);
+                tl::paint_silhouettes(canvas, &empty, false, top + tl::CHANNEL_BOX_TOP);
+                paint_matches(doc, canvas, p, kind, top);
                 tl::paint_frames(
                     canvas,
                     ch,
@@ -255,13 +268,18 @@ impl App {
                     true,
                     sel_in(c),
                 );
+                // over the frames: in a long view one of them may have the place of a missed one
+                tl::paint_silhouettes(canvas, &empty, true, top + tl::CHANNEL_BOX_TOP);
+                tl::paint_loss_words(canvas, &p.losses[c], top);
             }
             RowKind::Vl(c, v) => {
                 let ch = &doc.run.channels[c];
                 let ci = &doc.index.channels[c];
                 paint_row_label(rows_painter, &doc.run, kind, label, false, false);
-                tl::paint_slots(canvas, ch, ci, &p.areas[c], v, top);
-                paint_matches(doc, canvas, p.matches, kind, top);
+                tl::paint_slots(canvas, ci.slots(v), top);
+                let empty = silhouettes(ci.empty.get(v..=v).unwrap_or_default());
+                tl::paint_silhouettes(canvas, &empty, false, top + tl::VL_BOX_TOP);
+                paint_matches(doc, canvas, p, kind, top);
                 tl::paint_frames(
                     canvas,
                     ch,
@@ -271,6 +289,7 @@ impl App {
                     false,
                     sel_in(c),
                 );
+                tl::paint_silhouettes(canvas, &empty, true, top + tl::VL_BOX_TOP);
                 tl::paint_edge_sn(canvas, ch, &ci.vls[v], top + tl::VL_BOX_TOP);
             }
         }
@@ -405,12 +424,10 @@ impl App {
     }
 }
 
-/// Outlines of the search `matches` in the row of `kind` whose top is `top` px: the matched
-/// frames drawn in it, and in a VL row its matched empty slots.
-fn paint_matches(doc: &Doc, canvas: &Canvas, matches: &[Target], kind: RowKind, top: f32) {
-    if matches.is_empty() {
-        return;
-    }
+/// Outlines of the search matches of `p` in the row of `kind` whose top is `top` px: the matched
+/// frames drawn in it, and in a VL row the slot of the marked fault.
+fn paint_matches(doc: &Doc, canvas: &Canvas, p: &RowsPaint, kind: RowKind, top: f32) {
+    let matches = p.matches;
     let frames_of = |c: usize| {
         matches.iter().filter_map(move |t| match *t {
             Target::Frame { channel, frame, .. } if channel == c => Some(frame),
@@ -427,7 +444,7 @@ fn paint_matches(doc: &Doc, canvas: &Canvas, matches: &[Target], kind: RowKind, 
             let row = &doc.index.channels[c].vls[v];
             let in_row = frames_of(c).filter(|f| row.frames.binary_search(f).is_ok());
             tl::paint_match_frames(canvas, ch, in_row, top + tl::VL_BOX_TOP);
-            for t in matches {
+            for t in matches.iter().chain(&p.marked) {
                 if let Target::Slot {
                     channel,
                     vl_row,
@@ -445,18 +462,17 @@ fn paint_matches(doc: &Doc, canvas: &Canvas, matches: &[Target], kind: RowKind, 
 }
 
 /// The grounds of `rows`, laid out from `rows_top`: that of each channel row and the line under
-/// each row with `painter` (label column included), and on `canvas` the `areas` without frames of
-/// each channel, over all its rows.
+/// each row with `painter` (label column included), and on `canvas` the areas `losses` of the lost
+/// link of each channel, over all its rows.
 fn paint_grounds(
-    doc: &Doc,
     painter: &Painter,
     canvas: &Canvas,
-    areas: &[Vec<Area>],
+    losses: &[Vec<LossArea>],
     rows: &[RowLayout],
     rows_top: f32,
 ) {
     let x = painter.clip_rect().left()..=canvas.tl.right();
-    for (c, areas) in areas.iter().enumerate() {
+    for (c, losses) in losses.iter().enumerate() {
         let of_channel = |r: &&RowLayout| match r.kind {
             RowKind::Channel(i) | RowKind::Vl(i, _) => i == c,
         };
@@ -470,26 +486,44 @@ fn paint_grounds(
             0.0,
             pal::CHANNEL_ROW,
         );
-        tl::paint_areas(canvas, areas, top, bottom);
+        tl::paint_losses(canvas, losses, top, bottom);
         for r in own {
             let y = rows_top + r.top + r.height - 0.5;
             if painter.clip_rect().y_range().expand(1.0).contains(y) {
                 painter.hline(x.clone(), y, Stroke::new(1.0, pal::ROW_LINE));
             }
         }
-        tl::paint_area_borders(canvas, doc.run.channels[c].net, areas, top, bottom);
+        tl::paint_loss_borders(canvas, losses, top, bottom);
     }
 }
 
+/// Where the link of each channel of `doc` was lost, in a `view` drawn `width` px wide.
+fn losses_in(doc: &Doc, view: ViewWindow, width: f32) -> Vec<Vec<LossArea>> {
+    let index = &doc.index;
+    let areas = |losses: &Vec<_>| tl::loss_areas(losses, index.bounds, view, width);
+    index.channels.iter().map(|c| areas(&c.losses)).collect()
+}
+
+/// The text for the pointer at `x_px` from the timeline's left edge in the row `row`: that of the lost
+/// link there.
+fn loss_text(doc: &Doc, losses: &[Vec<LossArea>], row: RowKind, x_px: f32) -> Option<String> {
+    let (RowKind::Channel(c) | RowKind::Vl(c, _)) = row;
+    let near = LOSS_HOVER_PX;
+    let on = |a: &&LossArea| (a.left - near..=a.right + near).contains(&x_px);
+    let area = losses[c].iter().find(on)?;
+    Some(area.hover_text(doc.run.channels[c].net))
+}
+
 /// What [`App::paint_row`] paints with in one pass: the run, the painter of the rows (label
-/// column included), the timeline's canvas, the areas without frames in the view per channel and
-/// the search matches that may show in it.
+/// column included), the timeline's canvas, the search matches that may show in it, the slot of the
+/// marked fault and per channel its lost links in view.
 struct RowsPaint<'a> {
     doc: &'a Doc,
     painter: &'a Painter,
     canvas: &'a Canvas<'a>,
-    areas: &'a [Vec<Area>],
     matches: &'a [Target],
+    marked: Option<Target>,
+    losses: &'a [Vec<LossArea>],
 }
 
 /// Regions of the timeline area.
@@ -567,7 +601,7 @@ fn paint_row_label(
             p.text(
                 Pos2::new(label.left() + CHANNEL_TEXT_X, top + CHANNEL_TITLE_Y),
                 Align2::LEFT_TOP,
-                format!("Network {:?}", ch.net),
+                format!("Network {}", net_name(ch.net)),
                 FontId::proportional(14.0),
                 pal::TEXT,
             );
@@ -588,13 +622,15 @@ fn paint_row_label(
                 FontId::monospace(13.0),
                 pal::TEXT,
             );
-            p.text(
-                Pos2::new(label.left() + VL_TEXT_X, top + VL_SUB_Y),
-                Align2::LEFT_TOP,
-                tl::vl_subtitle(vl.bag_ns, vl.lmax),
-                FontId::proportional(11.0),
-                pal::TEXT_DIM,
-            );
+            if let Some(subtitle) = tl::vl_subtitle(vl) {
+                p.text(
+                    Pos2::new(label.left() + VL_TEXT_X, top + VL_SUB_Y),
+                    Align2::LEFT_TOP,
+                    subtitle,
+                    FontId::proportional(11.0),
+                    pal::TEXT_DIM,
+                );
+            }
         }
     }
 }

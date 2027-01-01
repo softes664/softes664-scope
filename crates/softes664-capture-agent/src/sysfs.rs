@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! What the files of the system say of the interface, its card and the system: `/sys/class/net`,
-//! `/proc/sys/kernel/osrelease` and `/etc/os-release` (TOR-CAPAG-007, 011, 014, 017, 021, 027, 028).
+//! `/proc/sys/kernel/osrelease`, `/proc/sys/kernel/random/boot_id` and `/etc/os-release`
+//! (TOR-CAPAG-007, 011, 014, 017, 021, 027, 028, 035).
 //!
 //! Input: the root of the file system and the name of the interface. Output: the PCI ids, the number
 //! of virtual functions, the packet steering, the loss count and the carrier, the two release
-//! texts. A file that cannot be read or holds something else is an error that names it.
+//! texts, the boot id. A file that cannot be read or holds something else is an error that names it.
 //!
 //! The files of the loss count and the carrier stay open: once the interface is gone every read of
 //! them is an error, also when another one has its name.
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::ends::OsError;
+use crate::environment::BootId;
 use crate::sys::again;
 use crate::system::{PCI_ID_DIGITS, PciIds};
 
@@ -278,6 +280,18 @@ impl Sysfs {
         } else {
             Ok(release.to_owned())
         }
+    }
+
+    /// The id of this boot of the host.
+    ///
+    /// # Errors
+    /// It cannot be read or is none.
+    ///
+    /// Implements: TOR-CAPAG-035
+    pub fn boot_id(&self) -> Result<BootId, OsError> {
+        let path = self.root.join("proc/sys/kernel/random/boot_id");
+        let text = text(&path)?;
+        BootId::decode(&text).ok_or_else(|| wrong(&path, &text))
     }
 }
 

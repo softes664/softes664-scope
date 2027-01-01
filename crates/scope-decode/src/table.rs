@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Strict decoder of the configuration table, format version 5 (HLR-CFG-003 to 006, 008, 009,
+//! Strict decoder of the configuration table, format version 6 (HLR-CFG-003 to 006, 008, 009,
 //! 029 to 031, 038, 041 to 043): a 64-byte header, VL records, port records and the schedule
 //! entries of one 128 ms period, every number big-endian and unsigned (the port name is ASCII
 //! bytes).
@@ -10,10 +10,12 @@
 //! departs from its form: the header, size, CRC-32, layout, the values each record allows its
 //! fields, reserved bytes included, and the references. Only a table it cannot read at all is a
 //! fatal [`TableError`]. [`decode_first`] keeps the first diagnostic alone and reads no record of a
-//! table its header refuses; [`decode_first_of`] does so for the diagnostics its caller names. The
-//! rules between the records (HLR-CFG-008, 018 to 020, 031 to 034, 040, 044) are not judged.
+//! table its header refuses. The rules between the records are not judged here but by
+//! [`rules`](crate::rules::rules). [`read`] reads a table of format version 5 too, and judges
+//! nothing.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use crate::bytes::{be16, be32};
 use crate::crc::crc32;
@@ -25,8 +27,10 @@ const NS_PER_MS: i64 = 1_000_000;
 
 /// Magic at offset 0 (`ESCT`).
 pub const MAGIC: u32 = 0x4553_4354;
-/// The format version read.
-pub const VERSION: u16 = 5;
+/// The format version judged.
+pub const VERSION: u16 = 6;
+/// The oldest format version [`read`] takes.
+const OLDEST_READ: u16 = 5;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 64;
 /// Bytes of one VL record.
@@ -114,6 +118,8 @@ pub const H_PORT_OFF: usize = 60;
 pub const V_ID: usize = 0;
 /// VL record offset of `lmax` (u16).
 pub const V_LMAX: usize = 2;
+/// VL record offset of `skew_max_ms` (u16).
+pub const V_SKEW_MAX: usize = 4;
 /// VL record offset of `dir` (u8).
 pub const V_DIR: usize = 6;
 /// VL record offset of `bag_ms` (u8).
@@ -126,6 +132,10 @@ pub const V_SUB_VL_COUNT: usize = 9;
 pub const V_SRC_PARTITION: usize = 10;
 /// VL record offset of `rx_slots` (u8).
 pub const V_RX_SLOTS: usize = 11;
+/// VL record offset of `integrity` (u8).
+pub const V_INTEGRITY: usize = 12;
+/// VL record offset of `redundancy` (u8).
+pub const V_REDUNDANCY: usize = 13;
 
 /// Port record offset of `max_msg` (u16).
 pub const P_MAX_MSG: usize = 0;
@@ -143,6 +153,8 @@ pub const P_DST_USER_ID: usize = 10;
 pub const P_MODE: usize = 12;
 /// Port record offset of `dir` (u8).
 pub const P_DIR: usize = 13;
+/// Port record offset of `rx_network` (u8).
+pub const P_RX_NETWORK: usize = 14;
 /// Port record offset of `partition` (u8).
 pub const P_PARTITION: usize = 15;
 /// Port record offset of `sub_vl` (u8).
@@ -161,12 +173,12 @@ pub const E_VL: usize = 4;
 /// Schedule entry offset of `actions` (u8).
 pub const E_ACTION: usize = 6;
 
-/// Why a file is not a table of format version 5 that can be read.
+/// Why a file cannot be read as a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableError {
     /// Shorter than the header or the magic is not `ESCT`.
     NotTable,
-    /// Format version other than [`VERSION`].
+    /// A format version that is not read.
     Version(u16),
     /// The records that the counts and the stored offsets name run past its end.
     Short,
@@ -203,6 +215,12 @@ pub struct VlDef {
     pub src_partition: u8,
     /// Reassembly slots of a receive VL.
     pub rx_slots: u8,
+    /// `SkewMax` of a receive VL with redundancy management, ms; 0 for every other VL.
+    pub skew_max_ms: u16,
+    /// Integrity check of a receive VL: 1 on, 2 off; 0 for a transmit VL.
+    pub integrity: u8,
+    /// Redundancy management of a receive VL: 1 on, 2 off; 0 for a transmit VL.
+    pub redundancy: u8,
 }
 
 impl VlDef {
@@ -258,6 +276,9 @@ pub struct PortDef {
     pub dst_kind: u8,
     /// Partition a unicast destination names.
     pub dst_partition: u8,
+    /// Network the port receives from: 0 for a transmit port; for a receive port [`NETWORK_A`],
+    /// [`NETWORK_B`] or 0, none named. Whether it fits the port's VL is not judged here.
+    pub rx_network: u8,
     /// Port name: printable ASCII, then zero bytes.
     pub name: [u8; NAME_LEN],
 }
@@ -311,8 +332,8 @@ impl Entry {
     }
 }
 
-/// A table of format version 5: every named field but the magic and the version, which are those
-/// of the format. The counts are the lengths of `vls`, `ports` and `entries`.
+/// A table: every named field but the magic and the version. The counts are the lengths of `vls`,
+/// `ports` and `entries`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     /// Header size as written.
@@ -455,8 +476,7 @@ pub struct TableDiagnostic {
 /// records, within each in the order the decoder looks at the fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedTable {
-    /// Every field; the header alone when [`decode_first`] or [`decode_first_of`] found its
-    /// diagnostic there.
+    /// Every field; the header alone when [`decode_first`] found its diagnostic there.
     pub table: Table,
     /// Each place where the table departs from its format.
     pub diagnostics: Vec<TableDiagnostic>,
@@ -472,7 +492,7 @@ pub struct DecodedTable {
 /// [`TableError::Version`] for a version other than [`VERSION`], [`TableError::Short`] when the
 /// records its counts and offsets name run past its end.
 pub fn decode(b: &[u8]) -> Result<DecodedTable, TableError> {
-    decode_into(b, Found::all())
+    decode_into(b, Found::at_most(usize::MAX))
 }
 
 /// Decodes a table as [`decode`] does, but keeps its first diagnostic alone, and when that one is
@@ -482,41 +502,35 @@ pub fn decode(b: &[u8]) -> Result<DecodedTable, TableError> {
 /// # Errors
 /// Those of [`decode`].
 pub fn decode_first(b: &[u8]) -> Result<DecodedTable, TableError> {
-    decode_first_of(b, |_| true)
+    decode_into(b, Found::at_most(1))
 }
 
-/// Decodes a table as [`decode`] does, but of its diagnostics keeps the first `wanted` one alone,
-/// and when that one is of the header, reads no record: the memory it takes does not grow with the
-/// number of defects, wanted or not.
+/// Reads a configuration table of format version 5 or [`VERSION`] and judges nothing: any table
+/// whose records lie inside it is read as it stands, however far it departs from the format
+/// elsewhere.
+///
+/// The four fields that version 6 adds ([`VlDef::skew_max_ms`], [`VlDef::integrity`],
+/// [`VlDef::redundancy`], [`PortDef::rx_network`]) hold the bytes at their places in a table of
+/// version 5 too, where these are reserved, 0 in a right table.
 ///
 /// # Errors
-/// Those of [`decode`].
-pub fn decode_first_of(
-    b: &[u8],
-    wanted: fn(&TableDiagnostic) -> bool,
-) -> Result<DecodedTable, TableError> {
-    decode_into(b, Found::first_of(wanted))
+/// Those of [`decode`], but [`TableError::Version`] for a version other than 5 and [`VERSION`].
+pub fn read(b: &[u8]) -> Result<Table, TableError> {
+    let (mut table, counts) = head(b, OLDEST_READ..=VERSION)?;
+    Records::of(b, &table, counts)?.read_into(&mut table)?;
+    Ok(table)
 }
 
 /// The table bytes `b` decoded, with those of its diagnostics that `found`, still empty, keeps.
 fn decode_into(b: &[u8], mut found: Found) -> Result<DecodedTable, TableError> {
-    let (mut table, counts) = head(b)?;
-    let offset = |v: u32| usize::try_from(v).map_err(|_| TableError::NotTable);
-    let port_off = offset(table.port_off)?;
-    let vl_bytes = region(b, offset(table.vl_off)?, counts.vls, VL_LEN)?;
-    let port_bytes = region(b, port_off, counts.ports, PORT_LEN)?;
-    let entry_off = port_off
-        .checked_add(port_bytes.len())
-        .ok_or(TableError::Short)?;
-    let entry_bytes = region(b, entry_off, counts.entries, ENTRY_LEN)?;
+    let (mut table, counts) = head(b, VERSION..=VERSION)?;
+    let records = Records::of(b, &table, counts)?;
     header_diagnostics(b, &table, counts, &mut found);
     if !found.is_full() {
-        table.vls = records(vl_bytes, VL_LEN, read_vl)?;
-        table.ports = records(port_bytes, PORT_LEN, read_port)?;
-        table.entries = records(entry_bytes, ENTRY_LEN, read_entry)?;
-        form::vls(vl_bytes, &table, &mut found);
-        form::ports(port_bytes, &table, &mut found);
-        form::entries(entry_bytes, &table, &mut found);
+        records.read_into(&mut table)?;
+        form::vls(records.vls, &table, &mut found);
+        form::ports(records.ports, &table, &mut found);
+        form::entries(records.entries, &table, &mut found);
     }
     Ok(DecodedTable {
         table,
@@ -531,38 +545,26 @@ fn decode_into(b: &[u8], mut found: Found) -> Result<DecodedTable, TableError> {
 /// [`TableError::NotTable`] for a file shorter than the header or a wrong magic,
 /// [`TableError::Version`] for a version other than [`VERSION`].
 pub fn header_check(b: &[u8]) -> Result<Vec<TableDiagnostic>, TableError> {
-    let (table, counts) = head(b)?;
-    let mut found = Found::all();
+    let (table, counts) = head(b, VERSION..=VERSION)?;
+    let mut found = Found::at_most(usize::MAX);
     header_diagnostics(b, &table, counts, &mut found);
     Ok(found.kept)
 }
 
-/// The diagnostics found, of which the first `most` `wanted` ones are kept.
+/// The diagnostics found, of which the first `most` are kept.
 struct Found {
     /// Those kept, in the order found.
     kept: Vec<TableDiagnostic>,
     /// How many are kept at most.
     most: usize,
-    /// Whether one found may be kept.
-    wanted: fn(&TableDiagnostic) -> bool,
 }
 
 impl Found {
-    /// None yet, to keep every one.
-    fn all() -> Found {
+    /// None yet, to keep the first `most`.
+    fn at_most(most: usize) -> Found {
         Found {
             kept: Vec::new(),
-            most: usize::MAX,
-            wanted: |_| true,
-        }
-    }
-
-    /// None yet, to keep the first `wanted` one.
-    fn first_of(wanted: fn(&TableDiagnostic) -> bool) -> Found {
-        Found {
-            kept: Vec::new(),
-            most: 1,
-            wanted,
+            most,
         }
     }
 
@@ -573,7 +575,7 @@ impl Found {
 
     /// Takes the next one found.
     fn push(&mut self, diagnostic: TableDiagnostic) {
-        if !self.is_full() && (self.wanted)(&diagnostic) {
+        if !self.is_full() {
             self.kept.push(diagnostic);
         }
     }
@@ -590,27 +592,55 @@ struct Counts {
     entries: usize,
 }
 
-/// The header fields of the table bytes `b`, without records, and its record counts.
-fn head(b: &[u8]) -> Result<(Table, Counts), TableError> {
+/// The header fields of the table bytes `b`, without records, and its record counts; refused when
+/// its format version is none of `versions`.
+fn head(b: &[u8], versions: RangeInclusive<u16>) -> Result<(Table, Counts), TableError> {
     let head = b.get(..HEADER_LEN).ok_or(TableError::NotTable)?;
-    check_head(head)?;
+    if be32(head, H_MAGIC) != Some(MAGIC) {
+        return Err(TableError::NotTable);
+    }
+    let version = be16(head, H_VERSION).ok_or(TableError::NotTable)?;
+    if !versions.contains(&version) {
+        return Err(TableError::Version(version));
+    }
     let table = read_header(head).ok_or(TableError::NotTable)?;
     let counts = counts(head).ok_or(TableError::NotTable)?;
     Ok((table, counts))
 }
 
-/// Checks the start of a table, the first 6 bytes of `b`: the magic and the format version.
-///
-/// # Errors
-/// [`TableError::NotTable`] when `b` holds fewer than 6 bytes or no magic,
-/// [`TableError::Version`] for a version other than [`VERSION`].
-pub fn check_head(b: &[u8]) -> Result<(), TableError> {
-    if be32(b, H_MAGIC) != Some(MAGIC) {
-        return Err(TableError::NotTable);
+/// The bytes of the records of a table, each kind one after the other.
+struct Records<'a> {
+    /// The VL records.
+    vls: &'a [u8],
+    /// The port records.
+    ports: &'a [u8],
+    /// The schedule entries.
+    entries: &'a [u8],
+}
+
+impl<'a> Records<'a> {
+    /// Those of the table bytes `b` with these header fields and counts, at the stored offsets, the
+    /// entries after the ports; [`TableError::Short`] when they run past its end.
+    fn of(b: &'a [u8], header: &Table, counts: Counts) -> Result<Records<'a>, TableError> {
+        let offset = |v: u32| usize::try_from(v).map_err(|_| TableError::NotTable);
+        let port_off = offset(header.port_off)?;
+        let vls = region(b, offset(header.vl_off)?, counts.vls, VL_LEN)?;
+        let ports = region(b, port_off, counts.ports, PORT_LEN)?;
+        let entry_off = port_off.checked_add(ports.len()).ok_or(TableError::Short)?;
+        let entries = region(b, entry_off, counts.entries, ENTRY_LEN)?;
+        Ok(Records {
+            vls,
+            ports,
+            entries,
+        })
     }
-    match be16(b, H_VERSION).ok_or(TableError::NotTable)? {
-        VERSION => Ok(()),
-        version => Err(TableError::Version(version)),
+
+    /// Reads them into `table`.
+    fn read_into(&self, table: &mut Table) -> Result<(), TableError> {
+        table.vls = records(self.vls, VL_LEN, read_vl)?;
+        table.ports = records(self.ports, PORT_LEN, read_port)?;
+        table.entries = records(self.entries, ENTRY_LEN, read_entry)?;
+        Ok(())
     }
 }
 
@@ -695,6 +725,9 @@ fn read_vl(r: &[u8]) -> Option<VlDef> {
         sub_vl_count: byte(V_SUB_VL_COUNT)?,
         src_partition: byte(V_SRC_PARTITION)?,
         rx_slots: byte(V_RX_SLOTS)?,
+        skew_max_ms: be16(r, V_SKEW_MAX)?,
+        integrity: byte(V_INTEGRITY)?,
+        redundancy: byte(V_REDUNDANCY)?,
     })
 }
 
@@ -714,6 +747,7 @@ fn read_port(r: &[u8]) -> Option<PortDef> {
         sub_vl: byte(P_SUB_VL)?,
         dst_kind: byte(P_DST_KIND)?,
         dst_partition: byte(P_DST_PARTITION)?,
+        rx_network: byte(P_RX_NETWORK)?,
         name: *r.get(P_NAME..)?.first_chunk()?,
     })
 }

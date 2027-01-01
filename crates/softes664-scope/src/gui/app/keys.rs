@@ -26,11 +26,13 @@ pub(super) enum GlobalKey {
     Find,
     /// ⌘G / ⇧⌘G (Ctrl+G / Shift+Ctrl+G): the next / previous match of the last search.
     FindNext { back: bool },
+    /// `↓` or `N` / `↑` or `⇧N`: the next / previous line of the faults that the analyzer found.
+    NextFault { back: bool },
 }
 
 /// The global key of a key event, or `None` for a key left to egui. With egui's `command`
 /// modifier (⌘ on macOS, Ctrl elsewhere) only F and G are taken; other keys with ⌘, Ctrl or
-/// Alt stay with egui, and so do shifted ones except Tab.
+/// Alt stay with egui, and so do shifted ones except Tab and N.
 fn global_key(key: Key, m: Modifiers) -> Option<GlobalKey> {
     if m.command && !m.alt {
         return match key {
@@ -44,11 +46,14 @@ fn global_key(key: Key, m: Modifiers) -> Option<GlobalKey> {
     }
     let k = match key {
         Key::Tab => GlobalKey::SwitchActive,
+        Key::N => GlobalKey::NextFault { back: m.shift },
         _ if m.shift => return None,
         Key::Num1 => GlobalKey::Place(Which::M1),
         Key::Num2 => GlobalKey::Place(Which::M2),
         Key::ArrowLeft => GlobalKey::Step { forward: false },
         Key::ArrowRight => GlobalKey::Step { forward: true },
+        Key::ArrowDown => GlobalKey::NextFault { back: false },
+        Key::ArrowUp => GlobalKey::NextFault { back: true },
         Key::Escape => GlobalKey::Escape,
         _ => return None,
     };
@@ -134,6 +139,7 @@ impl App {
                     }
                 }
                 GlobalKey::Escape => self.markers.clear(),
+                GlobalKey::NextFault { back } => self.fault_step(back),
                 GlobalKey::Find | GlobalKey::FindNext { .. } => {}
             }
         }

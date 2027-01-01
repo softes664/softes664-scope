@@ -184,6 +184,24 @@ fn an_end_read_in_which_the_loss_count_rises_aborts() {
     run.aborted(&["the carrier was lost during the end read"]);
 }
 
+/// Verifies: TOR-CAPAG-021 (fails), TOR-CAPAG-035 (fails)
+#[test]
+fn a_clock_of_the_card_below_0_in_the_window_aborts() {
+    let mut host = Host::new();
+    host.at(
+        READY,
+        Event::Change(|host| {
+            host.card
+                .clock
+                .set(-1_000_000 * MS.cast_signed(), host.now_ns);
+        }),
+    );
+    host.at(STOP, Event::Stop);
+    let run = record(host);
+    assert!(run.ended_before_the_stop());
+    run.aborted(&["clock of the card below 0"]);
+}
+
 /// Samples of the clock more than 10 us wide are read again; for 500 ms, or 101 times at the end,
 /// they abort.
 ///
@@ -221,4 +239,50 @@ fn wide_samples_of_the_clock_are_read_again_and_then_abort() {
     let after = |at: &&u64| **at > STOP;
     let reads = run.times(|call| *call == Call::Clock);
     assert_eq!(reads.iter().filter(after).count(), 101);
+}
+
+/// A kernel that gives all statistics there are, whatever was asked for, and a driver that has more
+/// of them from some time on: (a) one, and (b) more than the request has room for. The number
+/// is seen in both and nothing of the answer is used. In (b) a real kernel has written behind the
+/// request by then, and nothing the recorder can look at afterwards makes that good.
+///
+/// Verifies: TOR-CAPAG-020 (fails), TOR-CAPAG-021 (fails), TOR-CAPAG-004 (holds)
+#[test]
+fn more_statistics_than_at_the_start_abort() {
+    let more: [(Change, bool); 2] = [
+        (|host| host.card.more_statistics = 1, false),
+        (|host| host.card.more_statistics = 4_096, true),
+    ];
+    for (change, overrun) in more {
+        let mut host = Host::new();
+        host.card.gives_all = true;
+        send(&mut host, READY, MS, &k1s(0..100));
+        host.at(READY + S, Event::Change(change));
+        host.at(READY + 3 * S, Event::Stop);
+        let run = record(host);
+        assert!(run.ended_before_the_stop());
+        let capture = run.aborted(&["statistics", "values instead of 59"]);
+        capture.assert_frames(&k1s(0..100));
+        assert_eq!(run.host().card.overrun, overrun);
+    }
+}
+
+/// A driver with more statistics than any known one is refused by their number, before a request
+/// with room for them is made.
+///
+/// Verifies: TOR-CAPAG-020 (fails)
+#[test]
+fn more_statistics_than_there_is_room_for_at_the_start_are_not_read() {
+    let mut host = Host::new();
+    host.card.gives_all = true;
+    host.card.more_statistics = 4_096;
+    host.at(READY, Event::Stop);
+    let run = record(host);
+    assert_eq!(run.end.status(), 2, "{:?}", run.end);
+    assert!(
+        run.end.line().unwrap().contains("4155 names"),
+        "{:?}",
+        run.end
+    );
+    assert!(!run.host().card.overrun);
 }

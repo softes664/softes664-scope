@@ -28,6 +28,21 @@ pub(super) struct Tolerances {
     pub t_ppb: i64,
 }
 
+/// The bounds of the rates of the two clocks of a capture, that of the End System and that of the
+/// stamps, each in ppb of the rate they should have. Frames in time have 1 + r from `stamps_slow` /
+/// `es_fast` to `stamps_fast` / `es_slow`, r the rate of TOR-TXCAP-052.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RateBounds {
+    /// The fastest End System.
+    pub es_fast: i64,
+    /// The slowest End System.
+    pub es_slow: i64,
+    /// The slowest clock of the stamps.
+    pub stamps_slow: i64,
+    /// The fastest clock of the stamps.
+    pub stamps_fast: i64,
+}
+
 impl Tolerances {
     /// Those of a run with `limits` on a capture with `setup`.
     pub(super) fn of(limits: &Limits, setup: &Setup<'_>) -> Tolerances {
@@ -36,6 +51,17 @@ impl Tolerances {
             ls_ns: limits.ls_ns,
             acc_ns: i64::from(setup.stamp_acc_ns),
             t_ppb: i64::from(setup.timebase_ppb),
+        }
+    }
+
+    /// The bounds of the rates of both clocks.
+    pub(super) fn rate_bounds(&self) -> RateBounds {
+        // The clock of the stamps is off by at most 100 000 ppb: no step saturates.
+        RateBounds {
+            es_fast: PPB_IN_ONE.saturating_add(RATE_TOLERANCE_PPB),
+            es_slow: PPB_IN_ONE.saturating_sub(RATE_TOLERANCE_PPB),
+            stamps_slow: PPB_IN_ONE.saturating_sub(self.t_ppb),
+            stamps_fast: PPB_IN_ONE.saturating_add(self.t_ppb),
         }
     }
 
@@ -62,5 +88,18 @@ impl Tolerances {
         // The factor is below 2^30: no distance below 2^97 ns saturates.
         let rate = i128::from(PPB_IN_ONE).saturating_sub(i128::from(self.t_ppb));
         distance_ns.saturating_mul(rate)
+    }
+
+    /// The smallest whole step between two frames that is long enough for the time `distance_ns`
+    /// of the table, ns; below 0 where any step is.
+    ///
+    /// Implements: TOR-TXCAP-091, TOR-TXCAP-109
+    pub(super) fn least_step_ns(&self, distance_ns: i128) -> i128 {
+        // One ns of a step widens by the rate, the jitter and the errors of the stamps by as much.
+        let rate = self.widened_ns_e9(1).saturating_sub(self.widened_ns_e9(0));
+        let missing = (self.shortest_ns_e9(distance_ns)).saturating_sub(self.widened_ns_e9(0));
+        // Rounded up; the rate is above 0.
+        let up = missing.saturating_add(rate).saturating_sub(1);
+        up.checked_div_euclid(rate).unwrap_or_default()
     }
 }

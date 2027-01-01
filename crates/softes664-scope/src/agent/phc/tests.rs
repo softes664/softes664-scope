@@ -479,7 +479,7 @@ fn open_fake(names: &[&str], fake: &str) -> Option<(PortClocks, Sender<usize>)> 
 }
 
 /// The offsets of a capture in which the ports `heard` have a frame each, in this order.
-fn offsets(names: &[&str], fake: &str, heard: &[usize]) -> Option<ClockOffsets> {
+fn offsets(names: &[&str], fake: &str, heard: &[usize]) -> Option<Offsets> {
     let (clocks, first_frame) = open_fake(names, fake).expect("clocks");
     for port in heard {
         first_frame.send(*port).unwrap();
@@ -489,13 +489,13 @@ fn offsets(names: &[&str], fake: &str, heard: &[usize]) -> Option<ClockOffsets> 
 }
 
 #[test]
-fn both_readings_become_the_offsets_of_the_file() {
+fn both_readings_become_the_offsets_of_the_note() {
     for heard in [[0, 1], [1, 0]] {
         assert_eq!(
             offsets(&["pa", "pb"], "pa=0,0;pb=2000000,2000400", &heard),
-            Some(ClockOffsets {
-                start: vec![0, 2_000_000],
-                stop: vec![0, 2_000_400],
+            Some(Offsets {
+                first: vec![0, 2_000_000],
+                last: vec![0, 2_000_400],
                 error_ns: 0,
             })
         );
@@ -526,13 +526,13 @@ fn a_reading_that_does_not_end_is_given_up() {
 }
 
 #[test]
-fn the_larger_error_of_start_and_stop_goes_to_the_file() {
+fn the_larger_error_of_the_two_readings_counts() {
     for (at_start, at_stop) in [(300, 40), (40, 300)] {
         assert_eq!(
-            file_offsets(reading(&[0, 5], at_start), reading(&[0, 7], at_stop)),
-            ClockOffsets {
-                start: vec![0, 5],
-                stop: vec![0, 7],
+            both(reading(&[0, 5], at_start), reading(&[0, 7], at_stop)),
+            Offsets {
+                first: vec![0, 5],
+                last: vec![0, 7],
                 error_ns: 300,
             }
         );
@@ -543,8 +543,8 @@ fn the_larger_error_of_start_and_stop_goes_to_the_file() {
 fn offsets_follow_the_order_of_the_ports() {
     let fake = "pa=100,100;pb=250,260;pc=50,50";
     let offsets = offsets(&["pc", "pa", "pb"], fake, &[0, 1, 2]).expect("readable clocks");
-    assert_eq!(offsets.start, [0, 50, 200]);
-    assert_eq!(offsets.stop, [0, 50, 210]);
+    assert_eq!(offsets.first, [0, 50, 200]);
+    assert_eq!(offsets.last, [0, 50, 210]);
 }
 
 #[test]

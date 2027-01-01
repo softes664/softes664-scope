@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The scenario file (`scenarios.toml`): defaults, then one `[[scenario]]` per scenario with its
-//! ID, version, faults and what scope is expected to show.
+//! ID, version, faults and what the analyzer is expected to find.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -12,17 +12,60 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use scope_core::frame::Net;
-use scope_core::model::WarningKind;
+use scope_core::judgement::Dictionary;
 use scope_core::table::{self, NETWORK_A, NETWORK_B, TableError};
 use serde::{Deserialize, Deserializer};
 
 use super::{Fault, Scenario};
-use crate::synth;
+use crate::results::Slot;
+use crate::synth::{self, Data};
+use crate::traffic::SPEEDS_MBPS;
 
 /// Table name of `tx_100`'s table with every VL on networks A and B ([`synth::table_bytes`]).
 pub(crate) const SYNTH_TABLE: &str = "synth:tx_100_ab";
-/// The link speeds a table can have, Mb/s.
-const SPEEDS_MBPS: [u32; 3] = [10, 100, 1000];
+
+/// How many reasons of each code a run of the analyzer gives; a code with none is left out.
+pub type Codes = BTreeMap<String, u32>;
+
+/// What the three runs of the analyzer on the recordings of a scenario find; a run without a code
+/// passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expected {
+    /// The run on the recording of A.
+    #[serde(rename = "A")]
+    pub a: Codes,
+    /// The run on the recording of B.
+    #[serde(rename = "B")]
+    pub b: Codes,
+    /// The comparison of the two.
+    #[serde(rename = "AB")]
+    pub ab: Codes,
+}
+
+impl Expected {
+    /// The codes of the run `slot`.
+    #[must_use]
+    pub fn of(&self, slot: Slot) -> &Codes {
+        match slot {
+            Slot::A => &self.a,
+            Slot::B => &self.b,
+            Slot::Ab => &self.ab,
+        }
+    }
+
+    /// Itself with every code known and the zero counts left out.
+    fn checked(mut self) -> Result<Self, FileErrorKind> {
+        for codes in [&mut self.a, &mut self.b, &mut self.ab] {
+            let mut names = codes.keys();
+            if let Some(code) = names.find(|c| Dictionary::embedded().code(c).is_none()) {
+                return Err(invalid(format!("result: unknown code {code:?}")));
+            }
+            codes.retain(|_, n| *n > 0);
+        }
+        Ok(self)
+    }
+}
 
 /// One scenario of a scenario file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,14 +82,15 @@ pub struct Entry {
     pub es_counter: String,
     /// The table, periods and faults.
     pub scenario: Scenario,
-    /// The synthetic capture puts A's frames on the port set as B and back.
+    /// The recording of A holds the frames of B and back.
     pub swap_ports: bool,
-    /// Warning counts scope shows, by key (`docs/info-json.md`); keys with count 0 left out.
-    /// `None` only when `pending_bench` or `bench` is set.
-    pub scope: Option<BTreeMap<String, u32>>,
-    /// What scope does not check of this fault.
+    /// What the analyzer finds; `None` for a schedule that is only sent.
+    pub result: Option<Expected>,
+    /// Why a reason may stand at a place that no fault touched.
+    pub elsewhere: Option<String>,
+    /// What no run of the analyzer finds of this fault.
     pub gap: Option<String>,
-    /// The bench fact the expectation waits for; the oracle skips the scenario.
+    /// The bench fact the expectation waits for: what a bench run finds is told, but fails nothing.
     pub pending_bench: Option<String>,
     /// Why the bench cannot play the scenario: it is synthetic only, and a bench run skips it.
     /// Never set together with `pending_bench`.
@@ -159,11 +203,10 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, FileError> {
 /// # Errors
 /// A [`FileError`] naming the scenario for a syntax error, an unknown key or fault kind, a
 /// missing field, an empty ID or one with other characters than ASCII letters, digits, `-` and
-/// `_`, a duplicate ID, a version 0, periods 0, a speed no table has, a warning key not among
-/// [`WarningKind::ALL`]'s, a table that cannot be read, no `scope` without `pending_bench` or
-/// `bench`, an empty `bench`, `bench` together with `pending_bench`, a control character (a line
-/// break, a tab) in `title` or `bench`, or no table or periods from the scenario or the
-/// defaults.
+/// `_`, a duplicate ID, a version 0, periods 0, a speed no table has, a code that is not in the
+/// [`Dictionary`], a `result` that leaves out a run, a table that cannot be read, an empty `bench` or
+/// `elsewhere`, `bench` together with `pending_bench`, a control character (a line break, a tab) in
+/// `title` or `bench`, or no table or periods from the scenario or the defaults.
 pub fn parse(text: &str, dir: &Path) -> Result<Vec<Entry>, FileError> {
     let raw: RawFile = toml::from_str(text).map_err(|e| FileError {
         scenario: None,
@@ -225,7 +268,8 @@ struct RawScenario {
     speed: Option<u32>,
     #[serde(default)]
     faults: Vec<toml::Value>,
-    scope: Option<BTreeMap<String, u32>>,
+    result: Option<Expected>,
+    elsewhere: Option<String>,
     gap: Option<String>,
     pending_bench: Option<String>,
     bench: Option<String>,
@@ -274,12 +318,15 @@ fn entry(v: toml::Value, d: &Defaults, dir: &Path) -> Result<Entry, FileErrorKin
         })?;
         faults.push(f);
     }
-    let scope = r.scope.map(warnings).transpose()?;
-    bench_keys(
-        scope.is_some(),
-        r.pending_bench.as_deref(),
-        r.bench.as_deref(),
-    )?;
+    let result = r.result.map(Expected::checked).transpose()?;
+    if r.pending_bench.is_some() && r.bench.is_some() {
+        return Err(invalid(
+            "pending_bench and bench together (a scenario either waits for the bench or cannot \
+             be played on it)",
+        ));
+    }
+    not_empty("bench", r.bench.as_deref())?;
+    not_empty("elsewhere", r.elsewhere.as_deref())?;
     Ok(Entry {
         id: r.id,
         version: r.version,
@@ -289,10 +336,12 @@ fn entry(v: toml::Value, d: &Defaults, dir: &Path) -> Result<Entry, FileErrorKin
         scenario: Scenario {
             table: with_speed(resolve_table(table_name, dir)?, r.speed)?,
             periods,
+            data: Data::Offsets,
             faults,
         },
         swap_ports: r.swap_ports,
-        scope,
+        result,
+        elsewhere: r.elsewhere,
         gap: r.gap,
         pending_bench: r.pending_bench,
         bench: r.bench,
@@ -310,38 +359,12 @@ fn one_line(key: &str, value: &str) -> Result<(), FileErrorKind> {
     Ok(())
 }
 
-/// Checks a scenario's `pending_bench` and `bench` against each other and against whether it has
-/// a `scope`.
-fn bench_keys(
-    scope: bool,
-    pending_bench: Option<&str>,
-    bench: Option<&str>,
-) -> Result<(), FileErrorKind> {
-    match (pending_bench, bench) {
-        (Some(_), Some(_)) => Err(invalid(
-            "pending_bench and bench together (a scenario either waits for the bench or cannot \
-             be played on it)",
-        )),
-        (None, Some(b)) if b.trim().is_empty() => Err(invalid(
-            "bench is empty (say why the bench cannot play the scenario)",
-        )),
-        (None, None) if !scope => Err(invalid(
-            "no scope (required unless pending_bench or bench is set)",
-        )),
+/// Checks that `value` of `key`, a reason, says something.
+fn not_empty(key: &str, value: Option<&str>) -> Result<(), FileErrorKind> {
+    match value {
+        Some(v) if v.trim().is_empty() => Err(invalid(format!("{key} is empty (say why)"))),
         _ => Ok(()),
     }
-}
-
-/// The warning counts `m` with every key checked and the zero counts left out.
-fn warnings(mut m: BTreeMap<String, u32>) -> Result<BTreeMap<String, u32>, FileErrorKind> {
-    if let Some(k) = m
-        .keys()
-        .find(|k| !WarningKind::ALL.iter().any(|w| w.key() == k.as_str()))
-    {
-        return Err(invalid(format!("scope: unknown warning key {k:?}")));
-    }
-    m.retain(|_, n| *n > 0);
-    Ok(m)
 }
 
 /// The bytes of table `name`: [`SYNTH_TABLE`] or a path relative to `dir`, checked to parse.
@@ -376,9 +399,35 @@ fn with_speed(mut b: Vec<u8>, speed: Option<u32>) -> Result<Vec<u8>, FileErrorKi
     Ok(b)
 }
 
-/// `count` of a `drop` the file leaves out.
+/// `count` that the file leaves out.
 pub(super) fn one() -> u32 {
     1
+}
+
+/// Bytes of two hexadecimal digits each, one at least, with one space between two bytes or none.
+pub(super) fn de_hex<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let s = String::deserialize(d)?;
+    hex_bytes(&s).ok_or_else(|| {
+        serde::de::Error::custom(format!(
+            "{s:?}, expected bytes of two hexadecimal digits, one space between bytes or none"
+        ))
+    })
+}
+
+/// The bytes written in `text` as [`de_hex`] takes them; `None` for another form.
+pub(super) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::new();
+    for group in text.split(' ') {
+        if group.is_empty() {
+            return None;
+        }
+        for pair in group.as_bytes().chunks(2) {
+            let &[high, low] = pair else { return None };
+            out.push(u8::try_from(digit(high)? * 16 + digit(low)?).ok()?);
+        }
+    }
+    Some(out)
 }
 
 /// A network, `"A"` or `"B"`.
@@ -390,6 +439,11 @@ pub(super) fn de_net<'de, D: Deserializer<'de>>(d: D) -> Result<Net, D::Error> {
             "network {s:?}, expected \"A\" or \"B\""
         ))),
     }
+}
+
+/// The same for a key that may be left out.
+pub(super) fn de_some_net<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Net>, D::Error> {
+    de_net(d).map(Some)
 }
 
 /// An IPv4 address in dotted form.

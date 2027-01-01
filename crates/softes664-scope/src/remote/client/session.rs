@@ -4,7 +4,6 @@
 //! The session with an agent: its commands, the `fetch` exchange, and its end.
 
 use std::fmt;
-use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -17,12 +16,12 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::io::{bare, bare_beside, bare_stored, read_events, rename_new, unexpected};
-use super::{ABORT_CHECK, part_path};
+use super::ABORT_CHECK;
+use super::io::{bare, bare_result, bare_stored, read_events, unexpected, write_new};
 use crate::remote::address::{Address, SshTarget};
 use crate::remote::proto::{
     self, Event, FileInfo, Finished, Owed, PROTO, PortInfo, RefusedPort, Reservation, Reserve,
-    Running, Start, Stopped, TableInfo,
+    Running, Start,
 };
 use crate::remote::tunnel::{Ssh, Tunnel};
 
@@ -97,11 +96,13 @@ pub enum Error {
     Timeout(String),
     /// The file to fetch is no longer on the agent.
     Gone(String),
-    /// The agent answered `error`; `refused`: the port because of which it refused a start.
+    /// The agent answered `error`; `refused`: the port because of which it refused a start; `cards`: those
+    /// that were not put back after a start that failed.
     Agent {
         cmd: String,
         msg: String,
         refused: Option<RefusedPort>,
+        cards: Option<String>,
     },
     /// The agent speaks another protocol, or sent something unexpected.
     Protocol(String),
@@ -111,6 +112,8 @@ pub enum Error {
     Io(String),
     /// The fetched bytes do not match the agent's sha256.
     Checksum { expected: String, got: String },
+    /// A recorder of an ended capture still runs, so its files are not ready.
+    StillRuns,
     /// A wait for the agent was cancelled (Ctrl-C, Cancel in the dialog).
     Aborted,
 }
@@ -137,12 +140,18 @@ impl fmt::Display for Error {
                 "{file}: the file is no longer on the agent (another client fetched it)"
             ),
             Error::Agent { cmd, msg, .. } if cmd.is_empty() => write!(f, "agent: {msg}"),
-            Error::Agent { cmd, msg, .. } => write!(f, "agent refused `{cmd}`: {msg}"),
+            Error::Agent {
+                cmd, msg, cards, ..
+            } => {
+                write!(f, "agent refused `{cmd}`: {msg}")?;
+                cards.iter().try_for_each(|cards| write!(f, "; {cards}"))
+            }
             Error::Protocol(m) => write!(f, "protocol: {m}"),
             Error::Io(m) | Error::Table(m) => f.write_str(m),
             Error::Checksum { expected, got } => {
                 write!(f, "sha256 mismatch: agent {expected}, received {got}")
             }
+            Error::StillRuns => f.write_str("a recorder on the capture machine has not ended yet"),
             Error::Aborted => f.write_str("aborted"),
         }
     }
@@ -168,6 +177,8 @@ pub struct Status {
     pub last: Vec<Finished>,
     /// The reservations, oldest first.
     pub reservations: Vec<Reservation>,
+    /// The maximum size in MB of a capture whose `start` names none.
+    pub max_capture_mb: u32,
     /// The End Systems whose cards an ended capture has not put back yet.
     pub owed: Vec<Owed>,
 }
@@ -175,7 +186,7 @@ pub struct Status {
 /// From the reader thread.
 pub(super) enum Item {
     Event(Event),
-    /// Part of a payload (`fetch`, `table`).
+    /// Part of the payload of a `fetch`.
     Chunk(Vec<u8>),
     /// Not a protocol line where one must be: the stream is unusable.
     Bad(String),
@@ -300,9 +311,17 @@ impl Session {
             Some(Item::Event(Event::Hello { version, proto })) => Err(Error::Protocol(format!(
                 "agent {version} speaks proto {proto}, this client proto {PROTO}"
             ))),
-            Some(Item::Event(Event::Error { cmd, msg, refused })) => {
-                Err(Error::Agent { cmd, msg, refused })
-            }
+            Some(Item::Event(Event::Error {
+                cmd,
+                msg,
+                refused,
+                cards,
+            })) => Err(Error::Agent {
+                cmd,
+                msg,
+                refused,
+                cards,
+            }),
             Some(_) => Err(Error::Protocol("no `hello` from the agent".into())),
         }
     }
@@ -327,11 +346,11 @@ impl Session {
         self.tunnel.as_ref().expect("a tunnel").id()
     }
 
-    /// The running captures and the last capture of each End System that ended; every file name is
-    /// a bare capture file name. `abort` ends the wait.
+    /// The running captures and the last capture of each End System that ended; every name of a capture
+    /// or a recording is a bare one. `abort` ends the wait.
     ///
     /// # Errors
-    /// The agent's `error`, an unexpected answer or file name, [`Error::Aborted`], or a broken
+    /// The agent's `error`, an unexpected answer or name, [`Error::Aborted`], or a broken
     /// session.
     pub fn status(&mut self, abort: Option<&AtomicBool>) -> Result<Status, Error> {
         match self.request(&proto::Command::Status, abort)? {
@@ -339,19 +358,20 @@ impl Session {
                 captures,
                 last,
                 reservations,
+                max_capture_mb,
                 owed,
             } => {
-                let running = captures.iter().map(|c| &c.file);
-                for file in running.chain(last.iter().map(|l| &l.file)) {
-                    bare("status", file)?;
+                for c in &captures {
+                    bare("status", &c.capture)?;
                 }
                 for l in &last {
-                    bare_beside("status", l.outcome.totals(), l.outcome.recorded())?;
+                    bare_result("status", l)?;
                 }
                 Ok(Status {
                     captures,
                     last,
                     reservations,
+                    max_capture_mb,
                     owed,
                 })
             }
@@ -370,29 +390,15 @@ impl Session {
         }
     }
 
-    /// The configuration tables under the host's table roots, the newest first (of two with one
-    /// time, the one with the greatest path). `abort` ends the wait.
-    ///
-    /// # Errors
-    /// The agent's `error`, an unexpected answer, [`Error::Aborted`], or a broken session.
-    pub fn tables(&mut self, abort: Option<&AtomicBool>) -> Result<Vec<TableInfo>, Error> {
-        match self.request(&proto::Command::Tables, abort)? {
-            Event::Tables { mut tables } => {
-                tables.sort_by(|x, y| y.mtime.cmp(&x.mtime).then_with(|| y.path.cmp(&x.path)));
-                Ok(tables)
-            }
-            ev => Err(unexpected("tables", &ev)),
-        }
-    }
-
-    /// The capture files on the host and the files beside them, each by its bare name
+    /// The recordings and the notes on the host, each by its bare name
     /// ([`proto::valid_stored_name`]). A client looks there for the files of its own capture when the
-    /// agent no longer knows how that ended.
+    /// agent no longer knows how that ended. `abort` ends the wait.
     ///
     /// # Errors
-    /// The agent's `error`, an unexpected answer or file name, or a broken session.
-    pub fn files(&mut self) -> Result<Vec<FileInfo>, Error> {
-        match self.request(&proto::Command::Files, None)? {
+    /// The agent's `error`, an unexpected answer or file name, [`Error::Aborted`], or a broken
+    /// session.
+    pub fn files(&mut self, abort: Option<&AtomicBool>) -> Result<Vec<FileInfo>, Error> {
+        match self.request(&proto::Command::Files, abort)? {
             Event::Files { files } => {
                 for f in &files {
                     bare_stored("files", &f.name)?;
@@ -403,35 +409,31 @@ impl Session {
         }
     }
 
-    /// Starts a capture; returns its file name on the host (a bare capture file name). `abort` ends
-    /// the wait, not the start: a capture that starts all the same lasts as after a lost connection.
+    /// Starts a capture; returns the name that the agent gives it (a bare one). `abort` ends the wait, not the start: a capture that starts all the same lasts as after a lost connection.
     ///
     /// # Errors
     /// The agent's `error` (the start failed), an unexpected answer, [`Error::Aborted`], or a broken
     /// session.
     pub fn start(&mut self, s: Start, abort: Option<&AtomicBool>) -> Result<String, Error> {
         match self.request(&proto::Command::Start(s), abort)? {
-            Event::Started { file } => bare("start", &file).map(|()| file),
+            Event::Started { capture } => bare("start", &capture).map(|()| capture),
             ev => Err(unexpected("start", &ev)),
         }
     }
 
-    /// Stops the capture `file` as a client of the reservation `reservation` (`None`: of none); the
-    /// file name in the answer is a bare capture file name.
+    /// Stops the capture `capture` as a client of the reservation `reservation` (`None`: of none); every
+    /// name in the answer is a bare one.
     ///
     /// # Errors
-    /// The agent's `error` (the stop failed, `file` is not a running capture, or another
-    /// reservation holds its End System), an unexpected answer, or a broken session.
-    pub fn stop(&mut self, file: &str, reservation: Option<&str>) -> Result<Stopped, Error> {
+    /// The agent's `error` (`capture` is not a running capture, or another reservation holds its End
+    /// System), an unexpected answer, or a broken session.
+    pub fn stop(&mut self, capture: &str, reservation: Option<&str>) -> Result<Finished, Error> {
         let stop = proto::Command::Stop {
-            file: file.into(),
+            capture: capture.into(),
             reservation: reservation.map(str::to_owned),
         };
         match self.request(&stop, None)? {
-            Event::Stopped(st) => {
-                bare("stop", &st.file)?;
-                bare_beside("stop", Some(&st.totals), st.totals.recorded.as_deref()).map(|()| st)
-            }
+            Event::Stopped(finished) => bare_result("stop", &finished).map(|()| *finished),
             ev => Err(unexpected("stop", &ev)),
         }
     }
@@ -520,93 +522,55 @@ impl Session {
     }
 
     /// Fetches `name` into `dest` (through `<dest>.part`) and verifies its sha256; a mismatch or
-    /// an abort removes the partial file. `abort` is honoured until the file is published (also
-    /// while waiting for `data`, for `done` and after it); the caller deletes the host copy only when
-    /// `abort` is still clear after this returns. `dest` must not exist, and neither may `<dest>.part`:
-    /// it is created new, so two fetches never share it. The verified file is renamed to `dest`
-    /// without replacing a file that appeared meanwhile.
+    /// an abort removes the partial file. `abort` is honoured until all of it is here and verified (also
+    /// while waiting for `data` and for `done`); the caller deletes the host copy only when `abort` is
+    /// still clear after this returns. `dest` must not exist, and neither may `<dest>.part`: no file is
+    /// replaced, and two fetches never share one.
     ///
     /// # Errors
     /// `dest` or `<dest>.part` exists, [`Error::Gone`] or another `error` of the agent, writing the
     /// file, a sha256 mismatch, or [`Error::Aborted`].
     pub fn fetch(&mut self, name: &str, dest: &Path, abort: &AtomicBool) -> Result<Fetched, Error> {
-        if dest.symlink_metadata().is_ok() {
-            return Err(Error::Io(format!("{}: exists", dest.display())));
-        }
-        if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-        }
-        let part = part_path(dest);
-        let mut f = File::create_new(&part).map_err(|e| {
-            Error::Io(if e.kind() == io::ErrorKind::AlreadyExists {
-                format!(
-                    "{}: exists (another fetch writes it, or one left it: remove it)",
-                    part.display()
-                )
-            } else {
-                format!("{}: {e}", part.display())
-            })
-        })?;
-        let shown = part.display().to_string();
-        let cmd = proto::Command::Fetch { file: name.into() };
-        let result = self
-            .payload(&cmd, name, &mut f, &shown, abort)
-            .map_err(|e| match e {
+        let (size, sha256) = write_new(dest, |part, shown| {
+            let got = self.payload(name, part, shown, abort);
+            let got = got.map_err(|e| match e {
                 Error::Agent { msg, .. } if msg == proto::no_such_file(name) => {
                     Error::Gone(name.into())
                 }
                 e => e,
-            })
-            .and_then(|got| {
-                f.sync_all()
-                    .map_err(|e| Error::Io(format!("{shown}: {e}")))
-                    .map(|()| got)
-            });
-        drop(f);
-        let fetched = result.and_then(|(size, sha256)| {
+            })?;
             if abort.load(Ordering::SeqCst) {
                 // Not published: the session is in step, but the caller gives up anyway.
                 return Err(Error::Aborted);
             }
-            rename_new(&part, dest)
-                .map_err(|e| {
-                    Error::Io(if e.kind() == io::ErrorKind::AlreadyExists {
-                        format!("{}: exists", dest.display())
-                    } else {
-                        format!("{}: {e}", dest.display())
-                    })
-                })
-                .map(|()| Fetched {
-                    path: dest.to_path_buf(),
-                    size,
-                    sha256,
-                })
-        });
-        if fetched.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        fetched
+            Ok(got)
+        })?;
+        Ok(Fetched {
+            path: dest.to_path_buf(),
+            size,
+            sha256,
+        })
     }
 
-    /// The exchange of `cmd`, whose answer is the file `name`: its payload goes into `sink`,
+    /// The exchange of the `fetch` of `name`: its payload goes into `sink`,
     /// called `shown` in messages, and is verified; returns size and sha256. `abort` ends it.
     ///
     /// # Errors
     /// The agent's `error`, writing `sink`, a sha256 mismatch, [`Error::Aborted`], or a broken
     /// session.
-    pub(super) fn payload(
+    fn payload(
         &mut self,
-        cmd: &proto::Command,
         name: &str,
         sink: &mut impl Write,
         shown: &str,
         abort: &AtomicBool,
     ) -> Result<(u64, String), Error> {
-        let size = match self.request(cmd, Some(abort))? {
+        let cmd = proto::Command::Fetch { file: name.into() };
+        let size = match self.request(&cmd, Some(abort))? {
             Event::Data { size } => size,
-            ev => return Err(unexpected(cmd.name(), &ev)),
+            ev => return Err(unexpected("fetch", &ev)),
         };
-        let what = format!("{} {name}", cmd.name());
+        let what = format!("fetch {name}");
         let mut hasher = Sha256::new();
         let mut got = 0u64;
         while got < size {
@@ -658,12 +622,12 @@ impl Session {
         Ok((size, sha256))
     }
 
-    /// Deletes `name` on the host; see [`Session::discard`].
+    /// Deletes `name` on the host; see [`Session::discard`]. `abort` ends the wait.
     ///
     /// # Errors
-    /// The agent's `error` (e.g. the file is in use), or a broken session.
-    pub(super) fn delete(&mut self, name: &str) -> Result<(), Error> {
-        match self.request(&proto::Command::Delete { file: name.into() }, None)? {
+    /// The agent's `error` (e.g. the file is in use), [`Error::Aborted`], or a broken session.
+    pub(super) fn delete(&mut self, name: &str, abort: Option<&AtomicBool>) -> Result<(), Error> {
+        match self.request(&proto::Command::Delete { file: name.into() }, abort)? {
             Event::Deleted { .. } => Ok(()),
             ev => Err(unexpected("delete", &ev)),
         }
@@ -690,9 +654,17 @@ impl Session {
             None => self.next(deadline)?,
         };
         match answer {
-            Some(Item::Event(Event::Error { cmd, msg, refused })) => {
-                Err(Error::Agent { cmd, msg, refused })
-            }
+            Some(Item::Event(Event::Error {
+                cmd,
+                msg,
+                refused,
+                cards,
+            })) => Err(Error::Agent {
+                cmd,
+                msg,
+                refused,
+                cards,
+            }),
             Some(Item::Event(ev)) => Ok(ev),
             Some(_) => {
                 self.broken = true;

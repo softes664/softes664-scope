@@ -16,7 +16,7 @@ land, so pull requests are switched off.
 Issues are open for everything else:
 
 - **a bug**: what you ran, what you expected, what happened, the version
-  (`softes664-scope --version`) and the platform; a capture file that shows it helps, if you may
+  (`softes664-scope --version`) and the platform; a capture that shows it (its whole folder) helps, if you may
   share it;
 - **a suggestion**: what you want to do and what stops you today;
 - **an offer to help**: describe the change in an Issue. It is agreed there before any work starts,
@@ -43,16 +43,18 @@ agreement to sign.
 
 | Path | What it is |
 |---|---|
-| `crates/scope-decode` | the decoders of the frames (their header fields, what each says and the predicates on them) and of the configuration table (format version 5), CRC-32 and the formula of the allowed jitter; no dependency, no I/O; held to rules of its own ([The decoder library](#the-decoder-library)) |
-| `crates/scope-core` | frame parsing, the frame field layout, the configuration table (both on the decoders of `scope-decode`), the console log with the decoder of its summary, clock fit, the run model and the view math; no I/O, no GUI |
-| `crates/scope-file` | classic pcap (its decoder, reader and writer), the `*.scope.pcapng` reader and writer, the trio, a synthetic long run (`crates/scope-file/examples/gen_long.rs`), fault scenarios (`crates/scope-file/src/scenario.rs`, `crates/scope-file/examples/gen_scenario.rs`, the check and the bench check in `crates/scope-file/tests/scenarios/`; `docs/fault-scenarios.md`) |
+| `crates/scope-decode` | the decoders of the frames (their header fields, what each says and the predicates on them) and of the configuration table (format version 6, and version 5 for the viewer), the rules between the records of a table, CRC-32 and the formula of the allowed jitter; no dependency, no I/O; held to rules of its own ([The decoder library](#the-decoder-library)) |
+| `crates/scope-core` | frame parsing, the frame field layout, the configuration table (both on the decoders of `scope-decode`), the console log with the decoder of its summary, the run model (the frames and the facts of a file, no judging), the reader of the analyzer's result files and the view math; no I/O, no GUI |
+| `crates/scope-file` | a capture as it lies (its recordings, the agent's note, the user's file, the table), classic pcap (its decoder, reader and writer), the `*.scope.pcapng` reader and writer, the trio, a synthetic long run (`crates/scope-file/examples/gen_long.rs`), the traffic files and the scenario file of the traffic generator (`crates/scope-file/src/traffic.rs`, `crates/scope-file/src/scenario/change.rs`), fault scenarios (`crates/scope-file/src/scenario.rs`, `crates/scope-file/examples/gen_scenario.rs`, the check and the bench check in `crates/scope-file/tests/scenarios/`; `docs/fault-scenarios.md`) |
+| `crates/scope-traffic` | the traffic generator: a program that writes the frames an End System sends by its configuration table, with the faults of a scenario, as one file for each network ([docs/traffic-generator.md](docs/traffic-generator.md)). It has only the arguments, the output and the words about a table; frames, faults and files are made in `crates/scope-file`. Its own version stands in every file it writes: a change of the bytes needs a new one, and so do the sums in `crates/scope-traffic/tests/program.rs` |
 | `crates/softes664-scope` | the binary: CLI (`pack`, `info`, `capture`, `reserve`, `status`), the viewer (feature `gui`, on by default), the capture agent and its client |
-| `crates/scope-analyze` | the capture analyzer: a library and a program that judges a recording of network A against the configuration table ([docs/analyzer.md](docs/analyzer.md)); a workspace of its own, built with `scope-decode` alone and held to rules of its own ([The capture analyzer crate](#the-capture-analyzer-crate)) |
+| `crates/scope-analyze` | the capture analyzer: a library and a program that judges a recording of network A or B against the configuration table ([docs/analyzer.md](docs/analyzer.md)); a workspace of its own, built with `scope-decode` alone and held to rules of its own ([The capture analyzer crate](#the-capture-analyzer-crate)) |
 | `crates/softes664-capture-agent` | the capture recorder: a library and a Linux program that records one network interface into one pcapng file for the capture analyzer ([docs/capture-recorder.md](docs/capture-recorder.md)); the capture agent runs it for every port and uses the modules of its library for the configuration file, the drivers and the request; it takes no code of the other crates and is held to rules of its own ([The capture recorder crate](#the-capture-recorder-crate)) |
+| `crates/softes664-traffic-sender` | the traffic sender: a library and a Linux program that sends prepared traffic files out of network ports, each frame at its time by the clock of the card ([docs/traffic-sender.md](docs/traffic-sender.md)); a service of its own beside the capture agent. It reads the files with `scope-file` and the recorder's configuration file with the library of the recorder ([The traffic sender crate](#the-traffic-sender-crate)) |
 | `assets` | the product icon: the SVG source and the 256 px render the viewer embeds; render commands in `assets/README.md` |
-| `packaging` | what is installed beside the programs on a capture machine: the examples of the agent's systemd unit and `agent.toml`, and `capture-recorder.conf`, the recorder's configuration file with the measured line of each network card that was checked. The static release archive holds the three, `agent.toml` under the name `agent.example.toml` |
+| `packaging` | what is installed beside the programs on a capture machine: the examples of the agent's systemd unit and `agent.toml`, and `capture-recorder.conf`, the recorder's configuration file with the measured line of each network card that was checked; the traffic sender's two systemd units and the script that installs it (`install-traffic-sender.sh`). The static release archive holds them all, `agent.toml` under the name `agent.example.toml` |
 | `bench` | the example configuration of the scripts that work with a real capture machine (`bench.example.toml`) and of the check of network cards (`card-check.example.toml`) |
-| `tools` | the check gate (`verify.sh`), the checks of the capture recorder crate (`recorder-check.sh`) and its tests on a Linux kernel (`test-recorder-netns.sh`), the check steps of the capture analyzer crate (`analyzer-steps.sh`) and the check of its rules (`analyze-check.sh`), the static Linux build of the agent, the recorder and the analyzer (`build-agent.sh`), the agent's deploy script, the smoke test, the fault scenario run on the bench (`scenario-bench.sh`, the sender's tools in `tools/sender/`), the check of network cards for the recorder (`card-check.sh`), the size limit, the licence header check (`header-check.sh`), the release archive (`archive.sh`) and the check of what it holds (`check-archive.sh`), the open copy and its leak scan (`open-copy.sh`, `leak-scan.sh`), and their tests |
+| `tools` | the check gate (`verify.sh`), the checks of the capture recorder crate (`recorder-check.sh`) and its tests on a Linux kernel (`test-recorder-netns.sh`), those of the traffic sender (`test-traffic-netns.sh`), the check steps of the capture analyzer crate (`analyzer-steps.sh`) and the check of its rules (`analyze-check.sh`), the static Linux build of the agent, the recorder, the traffic sender, the analyzer and the traffic generator (`build-agent.sh`), the agent's deploy script, the smoke test, the fault scenario run on the bench (`scenario-bench.sh`), the check of network cards for the recorder (`card-check.sh`, its sender in `tools/sender/`), the size limit, the licence header check (`header-check.sh`), the release archive (`archive.sh`) and the check of what it holds (`check-archive.sh`), the open copy and its leak scan (`open-copy.sh`, `leak-scan.sh`), and their tests |
 | `.github` | the release workflow (`.github/workflows/release.yml`) and the README picture |
 | `tests/data` | sample runs and their reference (`tests/data/README.md`) |
 | `docs` | user documentation, the file and protocol formats, and the release notes (`docs/release-notes`) |
@@ -87,6 +89,7 @@ brew install zig                        # or as your system installs it
 cargo install --locked cargo-zigbuild
 tools/build-agent.sh                           # the agent: builds, prints the path of the program
 tools/build-agent.sh softes664-capture-agent   # the recorder, the same way
+tools/build-agent.sh softes664-traffic-sender  # the traffic sender, for a machine that also sends
 ```
 
 The capture analyzer is a workspace of its own, which the root's commands do not reach. For the machine
@@ -109,11 +112,12 @@ tools/verify.sh --no-cargo-test         # the same without the last step and the
 ```
 
 Tools the gate needs besides the toolchain: `cargo-deny` (its advisory database needs the network),
-`zig` and `cargo-zigbuild` (the static builds of the agent, the recorder and the analyzer),
+`zig` and `cargo-zigbuild` (the static builds of the agent, the recorder, the traffic sender, the analyzer
+and the traffic generator),
 `cargo-about` (the release archive, `tools/archive.sh`, and its native build check), each installed with
 `cargo install --locked` (`cargo-about` with `--features cli`) or, for zig, `brew install zig`; a C
-compiler (`cc`) and `perl` (the tests of the sender's tools and of the fault scenario run). Optional:
-`python3` (without it the magic packets of the fault scenario run are not checked), `gitleaks` (without
+compiler (`cc`) and `perl` (the tests of the sender's tools and of the card check). Optional:
+`python3` (without it the card check is not tested with a `sudo` that has a terminal of its own), `gitleaks` (without
 it the open copy's leak scan is reported incomplete, not clean) and `actionlint` (without it the
 workflow check skips it; `REQUIRE_ACTIONLINT=1` makes it required). A new `tools/test-*.sh` is listed in
 `tools/verify.sh`, or the gate fails.
@@ -131,7 +135,9 @@ cargo build --workspace
 cargo build --workspace --no-default-features          # without the viewer
 cargo test --workspace
 cargo test --release -p scope-file --test long_run -- --ignored  # long-run check (10 min synthetic run)
-cargo test -p scope-file --test scenarios              # fault scenarios against their expected warnings
+cargo test -p scope-file --test scenarios              # the fault scenarios and the recordings made of them, without the analyzer
+SCOPE_REAL_ANALYZER=/ABS/scope-analyze cargo test -p scope-file --test scenarios the_analyzer_finds_the_faults -- --ignored  # the analyzer on them
+SCOPE_REAL_ANALYZER=/ABS/scope-analyze cargo test -p scope-traffic --test analyzer the_analyzer_passes_the_traffic -- --ignored  # the analyzer on generated traffic
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo fmt --check
@@ -143,21 +149,27 @@ cargo clippy -p softes664-capture-agent --target x86_64-unknown-linux-musl --all
 cargo test -p softes664-capture-agent                  # the recorder's tests that need no Linux
 tools/recorder-check.sh                                # the recorder crate's rules (after a build: reads the dependency tree offline)
 tools/test-recorder-netns.sh                           # the recorder on a Linux kernel, in a network namespace; skipped elsewhere
+cargo clippy -p softes664-traffic-sender --target x86_64-unknown-linux-musl --all-targets -- -D warnings  # the traffic sender's Linux code
+cargo test -p softes664-traffic-sender                 # its tests on a simulated machine, and of its units
+tools/test-traffic-netns.sh                            # it on a Linux kernel, in a network namespace; skipped elsewhere
+tools/test-install-traffic-sender.sh                   # its install script, on a folder that stands for the machine
 tools/analyzer-steps.sh                                # the analyzer crate: format, clippy, doc, cargo deny, tests, its rules
 cargo test --manifest-path crates/scope-analyze/Cargo.toml --target-dir target/analyzer --locked  # its tests alone
 tools/analyze-check.sh [--write]                       # its rules alone (after a build: reads the dependency tree offline); --write renews build-config.txt
-tools/build-agent.sh [PACKAGE]                         # static Linux build of the agent, or of softes664-capture-agent or scope-analyze; prints its path
+tools/build-agent.sh [PACKAGE]                         # static Linux build of the agent, or of softes664-capture-agent, softes664-traffic-sender, scope-analyze, scope-traffic or gen_scenario; prints its path
 tools/card-check.sh pack DIR                           # the programs of a card check, for the machine with the cards
 tools/render-view.sh OUT.png FILE [view flags]         # the viewer drawn to a PNG, no window
 tools/render-dialog.sh OUT.png STATE [WIDTHxHEIGHT]    # the capture dialog drawn to a PNG, no window
+tools/render-result.sh OUT.png STATE [WIDTHxHEIGHT]    # the viewer with results of the analyzer drawn to a PNG, no window
+SCOPE_REAL_ANALYZER=/ABS/scope-analyze cargo test -p softes664-scope --bins the_files_of_the_analyzer -- --ignored  # the viewer on files of the analyzer itself
 tools/test-sender.sh                                   # the sender's tools, offline
 tools/test-card-check.sh                               # the card check, whole, with stand-ins for the machine
-tools/test-scenario-bench.sh                           # the fault scenario run, with fake ssh/scp
+tools/test-scenario-bench.sh                           # the fault scenario run, with stand-ins for the programs it starts
 ```
 
 `tools/test-sender.sh` needs `cc`, `perl` and zig (it builds the Linux sender program; on x86_64
-Linux it also runs the parts that need no port), `tools/test-scenario-bench.sh` and
-`tools/test-card-check.sh` need `perl`; none of them contacts a host.
+Linux it also runs the parts that need no port), `tools/test-card-check.sh` needs `perl`, and
+`tools/test-scenario-bench.sh` works with stand-ins alone. None of them contacts a host.
 
 `tools/test-card-check.sh` takes about 3 minutes on 10 cores. Its checks are grouped in jobs that run
 side by side, each with a machine of its own made of files; `SCOPE_TEST_JOBS=2` runs two at once
@@ -166,12 +178,11 @@ whose name matches the awk pattern; `tools/test-card-check/names.txt` lists ever
 checks, and a check that is not in it fails. A test that starts processes writes their numbers down
 and ends them by these alone, never by name.
 
-The bench check compares
-captures of a real fault scenario run with the synthetic ones; `cargo test --workspace` ignores it,
-since it needs those captures:
+The bench check has the analyzer judge the captures of a real fault scenario run and compares what it finds with
+what the scenario expects; `cargo test --workspace` ignores it, since it needs those captures:
 
 ```
-SCOPE_BENCH_CAPTURES=/absolute/path/OUT_DIR cargo test -p scope-file --test scenarios -- --ignored --nocapture bench
+SCOPE_BENCH_CAPTURES=/absolute/path/OUT_DIR SCOPE_REAL_ANALYZER=/absolute/path/scope-analyze cargo test -p scope-file --test scenarios -- --ignored --nocapture bench
 ```
 
 `docs/fault-scenarios.md`, "Playing a scenario on the bench", tells how to make them.
@@ -194,10 +205,24 @@ selects a field of the frame `--at` or `--find` selected, by its name in the fie
 (`"Destination port"`); without a selected frame, or with a name that is no field of it, the
 drawing fails. `SCOPE_RENDER_SUMMARY=1` shows the summary, which is hidden at first,
 `SCOPE_RENDER_DETAILS=1` the details panel of the selected frame dragged to the top,
-`SCOPE_RENDER_LEGEND=1` the list of the legend with a pointer on its line, and
-`SCOPE_RENDER_SIZE=WIDTHxHEIGHT` sets the size of the window in points. `tools/render-dialog.sh` draws the capture dialog the same way (the test
+`SCOPE_RENDER_LEGEND=1` the list of the legend with a pointer on its line,
+`SCOPE_RENDER_SPAN=FROM-TO` this part of the run, in whole ms, and
+`SCOPE_RENDER_POINTER=X,Y` the text that the viewer shows for a pointer there, in points from the top left
+corner. `SCOPE_RENDER_SIZE=WIDTHxHEIGHT` sets the size of the window in points. `tools/render-dialog.sh` draws the capture dialog the same way (the test
 `render_dialog_png`) in one of the states of
 `crates/softes664-scope/src/gui/capture/tests/states.rs`, which its header lists.
+`tools/render-result.sh` draws the viewer on a capture with results of the analyzer beside it (the test
+`render_result_png`), in one of the states of `crates/softes664-scope/src/gui/judge/states.rs`; its header
+lists them, and `SCOPE_RENDER_CLICK`, which clicks something first.
+
+These results are made up. The tests whose names begin with `the_files_of_the_analyzer` have the analyzer itself
+write them, called by the test and started by the viewer, and check what the viewer makes of them, also of a late
+and a missing frame. They are ignored in `cargo test`: `SCOPE_REAL_ANALYZER` names the program. `tools/verify.sh`
+runs them with the one that the analyzer's own tests have built.
+
+The viewer starts `scope-analyze` from its own folder or the `PATH`. In a checkout the two are built into
+different folders, so name the program: `SCOPE_ANALYZER=$PWD/target/analyzer/release/scope-analyze`. The tests start
+no analyzer that is installed: they have a script in its place.
 
 ## Size limits
 
@@ -223,10 +248,11 @@ when large. The folders of `crates/softes664-scope/src` that already use `mod.rs
 
 ## The decoder library
 
-`crates/scope-decode` holds the decoders of the frames and of the configuration table. `scope-core`,
-`scope-file` and the capture analyzer read both through it, so each format is decoded in one place. What
-the viewer and the analyzer say about a capture rests on them, so the crate keeps rules the rest of the
-workspace does not:
+`crates/scope-decode` holds the decoders of the frames and of the configuration table, and the rules between
+the records of a table. `scope-core`, `scope-file` and the capture analyzer read frames and tables through it,
+so each format is decoded in one place. It judges tables of format version 6 alone. The viewer takes a function
+of its own, which reads versions 5 and 6 and judges nothing. What the viewer and the analyzer say about a
+capture rests on the crate, so it keeps rules the rest of the workspace does not:
 
 - **Its own version.** `crates/scope-decode/Cargo.toml` gives `version` itself, not from the
   workspace. The version goes up in the first change of the crate's code after a release that holds
@@ -239,9 +265,10 @@ workspace does not:
   ends the program. The crate's own `clippy.toml` forbids hash-ordered collections, clocks, the
   environment, the working folder, child processes and the network, so that the same input gives the
   same result on every machine. It repeats the workspace's two limits (function length, complexity).
-- **Strict input.** A decoder never skips a defect in silence. The table decoder returns what it
-  read and a list of diagnostics, each with its place (header offset or record); a frame is read as
-  far as its bytes go, and a field that is not there is absent, never guessed.
+- **Strict input.** A decoder never skips a defect in silence; `table::read`, for the viewer, is the
+  one exception. The table decoder returns what it read and a list of diagnostics, each with its
+  place (header offset or record); a frame is read as far as its bytes go, and a field that is not
+  there is absent, never guessed.
 - **Lines of at most 100 characters.** This holds for every Rust file of the crate, tests, comments
   and strings included, which `cargo fmt` does not wrap. Characters count, not bytes.
 
@@ -326,6 +353,45 @@ Neither reaches a real card: its stamps, its clock, its registers and counters, 
 link. That is what [the check on real cards](#checking-a-card-for-the-capture-recorder) is for; run it
 again after a change of the recorder.
 
+## The traffic sender crate
+
+`crates/softes664-traffic-sender` changes network ports of a machine, runs as root and may be killed at any moment.
+What it is for and what a user sees is in [docs/traffic-sender.md](docs/traffic-sender.md).
+
+- **Its own version**, in its `Cargo.toml`, and a number of the protocol it speaks with `softes664-scope send`: a new one
+  for a release in which what the two say to each other has changed. The form of the first line, `hello`, never
+  changes, so that two of different protocols can say so in words.
+- **Every change can be put back.** A setting is noted in a file before it is made, and `put-back` goes through these
+  notes. A new setting needs its way back and the test that stops after it: on the simulated machine
+  (`crates/softes664-traffic-sender/src/sim.rs`) a sending ends after every single step, by a fault and by a kill,
+  and the machine has to be as it was.
+- **Nothing is changed before everything that can refuse the request was looked at.** The system time and the time service
+  are never touched, and a frame has its time by `CLOCK_MONOTONIC_RAW`.
+- **`unsafe` in `src/sys/` alone**, each call in a function of its own, as in the recorder.
+- **The rights of its unit** stand in `crates/softes664-traffic-sender/tests/units.rs` once more: one more right is a
+  decision, not a repair.
+
+`tools/test-traffic-netns.sh` tests it on the kernel of the machine, on a pair of virtual interfaces in a network namespace
+of its own:
+
+| Group | What it tests | The kernel needs |
+|---|---|---|
+| `port` | a port switched off and on, its queues, what `ethtool` tells | `veth` |
+| `socket` | two small files sent and received whole, in order; frames that come too late, a wrong FCS, no link | `veth`, packet sockets |
+| `qdisc` | the queues of a sending: they hold back everything but its own frames, and they go again | `veth`, packet sockets, `sch_mqprio`, `sch_etf` |
+| `send` | the two files on ports with these queues | the same |
+
+**It can make the kernel load modules.** A namespace does not keep them apart: a loaded module serves the whole machine,
+also when the test runs in a container. So the script looks first, reading only, and names a group whose modules are not
+there as not run. `ALLOW_MODULE_LOAD=1` lets the kernel load them: set it on a machine of your own only, never on one that
+others use. `REQUIRE_TRAFFIC_NETNS="port socket"` names the groups that have to run.
+
+None of this reaches a real card: launch times, the ring, speed, pause frames, energy saving, the clock and the count of the card.
+
+`tools/test-install-traffic-sender.sh` runs the install script on a folder in place of the machine. The script finds no
+program there but stand-ins and guarded ones that refuse every path outside this folder. `SOFTES664_INSTALL_ROOT`
+names the folder; it is for this test alone.
+
 ## Tests of the capture path
 
 The agent tests need no capture machine: a stand-in for the recorder
@@ -362,36 +428,29 @@ cargo-zigbuild; no script here contacts a host.
 | `SCOPE_FAKE` | stand-in for the recorder | (none) | behaviour per port, `<port>=<mode>[,<mode>];...` (modes in `fake_recorder.rs`) |
 | `SCOPE_FAKE_SSH` | fake ssh | (none: a working tunnel) | `fail=MSG` = the login fails with `MSG`, `nobind` = no agent listens on the host, `old` and `fork` = an older ssh and a host entry that sends ssh into the background (`fake_ssh.rs`) |
 | `SCOPE_FAKE_PHC` | agent | (none: the ports' own clocks) | port clock readings, `<port>=<first>,<second>[;...]` in ns, `-` = cannot be read; e.g. `pa=0,0;pb=2000000,2000400`; a further item `wait:PATH` makes the first reading last until the file PATH exists |
-| `SCOPE_TEST_WRITE_TIMEOUT_MS` | agent | 60000 | ms after which a connection that takes no data is closed (`agent --config`); like the next six it only shortens: 0, a value that is not a number and one above the default are ignored |
+| `SCOPE_TEST_WRITE_TIMEOUT_MS` | agent | 60000 | ms after which a connection that takes no data is closed (`agent --config`); like the next seven it only shortens: 0, a value that is not a number and one above the default are ignored |
 | `SCOPE_TEST_READY_MS` | agent | 20000 | ms for which the agent looks again at its start while it cannot record on a port |
 | `SCOPE_TEST_LOCKS_MS` | agent | 20000 | ms for which the agent waits at its start for the recorders of a former agent |
 | `SCOPE_TEST_START_MS` | agent | 10000 | ms after a start within which every recorder must record |
 | `SCOPE_TEST_KILL_MS` | agent, its guards | 15000 | ms a recorder gets to end before it is killed |
 | `SCOPE_TEST_SILENCE_MS` | agent | 60000 | ms of silence after which the agent ends a reservation |
 | `SCOPE_TEST_ALIVE_MS` | `reserve` | 10000 | ms between two signs of life of the holder of a reservation |
+| `SCOPE_TEST_AWAY_MS` | `capture` | 120000 | ms after a lost connection until the command of `--run-after` runs |
 | `SCOPE_RESERVATION` | `capture`, `reserve` | (none; empty = none) | the id of the reservation to work in; `reserve` sets it for its command |
-| `SCOPE_SSH` | `capture`, dialog, `deploy-agent.sh`, `bench-smoke.sh`, `scenario-bench.sh` | `ssh` | the ssh program |
-| `SCOPE_SCP` | `deploy-agent.sh`, `scenario-bench.sh` | `scp` | the scp program |
+| `SCOPE_SSH` | `capture`, dialog, `deploy-agent.sh`, `bench-smoke.sh` | `ssh` | the ssh program |
+| `SCOPE_SCP` | `deploy-agent.sh` | `scp` | the scp program |
 | `SCOPE_AGENT_BIN` | `deploy-agent.sh` | `tools/build-agent.sh` output | the binary to deploy |
 | `SCOPE_AGENT_CONFIG` | `deploy-agent.sh` | `bench/agent.toml` | the agent's configuration to deploy |
 | `SCOPE_RECORDER_BIN` | `deploy-agent.sh` | `tools/build-agent.sh softes664-capture-agent` output | the recorder to deploy |
 | `SCOPE_RECORDER_CONFIG` | `deploy-agent.sh` | `packaging/capture-recorder.conf` | the recorder's configuration file to deploy |
 | `SCOPE_ANSWER_WAIT` | `deploy-agent.sh` | 50 | seconds to wait after the restart until the new agent answers |
-| `SCOPE_BENCH` | deploy scripts, `bench-smoke.sh`, `scenario-bench.sh` | `target` of `bench/bench.toml` | the bench host, `user@host` |
-| `SCOPE_BIN` | `bench-smoke.sh`, `scenario-bench.sh` | release build | the softes664-scope binary |
+| `SCOPE_BENCH` | deploy scripts, `bench-smoke.sh` | `target` of `bench/bench.toml` | the bench host, `user@host` |
+| `SCOPE_BIN` | `bench-smoke.sh`, `scenario-bench.sh` | release build; for `scenario-bench.sh` the `softes664-scope` of the `PATH` | the softes664-scope binary |
 | `SCOPE_NO_WINDOW` | `view` | (unset) | when set, `view` exits 3 where it would open the window; the CLI tests set it |
-| `SCOPE_SENDER` | `scenario-bench.sh` | `sender` of `bench/bench.toml` | the timed sender, `user@host` |
-| `SCOPE_SENDER_PORTS` | `scenario-bench.sh` | `sender_ports` of `bench/bench.toml` | the sender's ports, `A_IF,B_IF` |
-| `SCOPE_SENDER_WOL` | `scenario-bench.sh` | `sender_wol` of `bench/bench.toml` | the sender's Wake-on-LAN, `MAC broadcast:port` |
-| `SCOPE_BENCH_WOL` | `bench-smoke.sh`, `scenario-bench.sh` | `bench_wol` of `bench/bench.toml` | the bench host's Wake-on-LAN, `MAC broadcast:port` |
-| `SCOPE_CAPTURE_END_SYSTEM` | `scenario-bench.sh` | `capture_end_system` of `bench/bench.toml` | the End System to capture, channels A and B, as the agent names it |
-| `SCOPE_BENCH_BUSY` | `scenario-bench.sh` | `bench_busy` of `bench/bench.toml` | command run on the bench host; exit 1 = free, 0 = in use; the run refuses on every code but 1 |
-| `SCOPE_CAPTURE_HOST` | `bench-smoke.sh`, `scenario-bench.sh` | `capture_host` of `bench/bench.toml` | the address of the agent to capture through, `ssh://user@host` |
-| `SCOPE_WAKE_WAIT` | `bench-smoke.sh`, `scenario-bench.sh` | 180 | seconds to wait for a host's ssh, and for the sender's TAI offset |
-| `SCOPE_START_WAIT` | `scenario-bench.sh` | 60 | seconds to wait for a capture to start |
-| `SCOPE_LINK_WAIT` | `scenario-bench.sh` | 10 | seconds to wait for the link of the sender's ports after that; each capture is longer by it |
-| `SCOPE_STOP_WAIT` | `scenario-bench.sh` | 420 | seconds a capture gets to end and to fetch its file; then it is ended, and the file stays with the agent |
-| `SCOPE_SYS_ROOT` | `tools/sender/setup.sh` (its test; `scenario-bench.sh` does not pass it on) | `/sys` | root of `class/net/<port>/queues/` |
+| `SCOPE_BENCH_WOL` | `bench-smoke.sh` | `bench_wol` of `bench/bench.toml` | the bench host's Wake-on-LAN, `MAC broadcast:port` |
+| `SCOPE_CAPTURE_HOST` | `bench-smoke.sh` | `capture_host` of `bench/bench.toml` | the address of the agent to capture through, `ssh://user@host` |
+| `SCOPE_WAKE_WAIT` | `bench-smoke.sh` | 180 | seconds to wait for the bench host's ssh |
+| `SCOPE_SYS_ROOT` | `tools/sender/setup.sh` (its test) | `/sys` | root of `class/net/<port>/queues/` |
 | `SCOPE_RUN_DIR` | `tools/sender/setup.sh` (as above) | `/run/scope-sender` | lock of the set-up (its start's pid and owner), pids, start times and logs of `phc2sys`, saved queue limits, the ports given qdiscs |
 | `SCOPE_SETTLE_WAIT` | `tools/sender/setup.sh` (as above) | 30 | seconds to wait for the clocks to settle |
 | `SCOPE_BENCH_CAPTURES` | the bench check | (none: the check fails) | folders of bench captures, absolute, `:`-separated; a later one replaces |
@@ -424,7 +483,7 @@ cd -
 echo up > $d/sys/class/net/cap0/operstate
 echo 'autoneg=0 speed=100 duplex=1 port=0 mdix=3 advertised=6f supported=6f' > $d/sys/class/net/cap0/card
 cargo run -- agent --config $d/agent.toml        # serves until Ctrl-C; the rest in another terminal
-cargo run -- capture --host unix://$d/agent.sock --table tests/data/tx_100.table.bin --seconds 2 -o $d/out.scope.pcapng
+cargo run -- capture --host unix://$d/agent.sock --table tests/data/tx_100.table.bin --seconds 2 -o $d/out   # makes $d/out-A.pcapng
 cargo run -- view                                # "Capture…" with the address unix://$d/agent.sock
 ```
 
@@ -441,8 +500,8 @@ already set up ([docs/agent-service.md](docs/agent-service.md)). The machine is 
 `SCOPE_RECORDER_BIN`, `SCOPE_AGENT_CONFIG` and `SCOPE_RECORDER_CONFIG` name other files than those.
 It copies the four to a folder of this deploy alone, `~/work/scope/staging.<random>` of the login
 user, so two deploys at once cannot mix their files, and lets the new program check the
-configuration there (`agent --check`): with a card that cannot be recorded with, it shows every
-fault and ends before anything is changed.
+configuration there (`agent --check`): with a key that the agent does not know or a card that cannot be recorded with, it shows
+the fault and ends before anything is changed.
 Then, inside `softes664-scope reserve --all --who deploy --why "new agent version"` of the program
 that is installed, it moves them to `~/work/scope/staging` and runs these five commands from the
 home folder, which `sudo` must allow without a password:
@@ -470,24 +529,24 @@ default one. A configuration that moves the socket thus misses the running agent
 refused; deploy such a change with `--force`. At the end it prints the version of the
 `softes664-scope` that the login user's PATH finds, which is the one just installed. A capture or a
 reservation of somebody else refuses the reservation (status 125): the deploy then stops before
-anything is changed and removes its folder. An installed program without `reserve` (before agent
-protocol 3) ends with status 2, and the script then points to `--force` as well. The restart
+anything is changed and removes its folder. An installed program that has no `reserve` ends
+with status 2, and the script then points to `--force` as well. The restart
 ends the agent and with it the deploy's own reservation, so a good deploy prints that the
 reservation is lost; the script says before that this is expected. The login user must be in the
 agent's group, as the reservation goes through the agent's socket. `--force` leaves the
 reservation out: for the first install, for a moved socket, where the program that is installed
 is not of the version of the agent that runs, and where it is missing or cut after a failed install. A new protocol version does not need it, as the
 reservation is taken by the old program from the old agent. The restart then ends a running capture,
-whose file is finished and kept; the script says so and shows what the agent is doing before it goes
+whose files are finished and kept; the script says so and shows what the agent is doing before it goes
 on. Every ssh and scp call uses
 `BatchMode=yes`: accept the host key by hand once (`ssh user@host`) before the first deploy.
 
-`tools/bench-smoke.sh [--end-system NAME] [--host-table PATH]` tries the whole way: it wakes the machine
-with a magic packet (needs `python3`), captures 5 s of the End System `NAME` with the newest table of
-the machine or the one of `--host-table`, fetches the file and runs `info` on it. Without
+`tools/bench-smoke.sh [--end-system NAME] [--table FILE]` tries the whole way: it wakes the machine
+with a magic packet (needs `python3`), captures 5 s of the End System `NAME` with the configuration
+table `FILE` of this computer, or without one at 100 Mb/s, fetches the capture and runs `info` on it. Without
 `--end-system` it captures the only End System the agent has; with several, `capture` refuses and
 names them. It prints each step and stops at the first failure (exit 1; 2 for a usage error). The
-file stays in `~/Documents/softes664-scope/captures/`.
+capture stays in a folder of its own in `~/Documents/softes664-scope/captures/`.
 
 ### Working with real network cards
 
@@ -507,15 +566,17 @@ The capture recorder knows the driver `igb` alone. The doc comment of
 `crates/softes664-capture-agent/src/driver.rs` lists what has to be found out and checked before another
 driver is added.
 
-You need no End System for this. Connect a port of an I210 by cable to a port of a card that captures:
-the I210 plays a fault scenario, so you know which frame was sent when, and which warnings the
-viewer has to show. [Playing a scenario on the bench](docs/fault-scenarios.md#playing-a-scenario-on-the-bench)
-tells how; its script takes two machines.
+You need no End System for this. Connect two I210 ports by a cable each to two ports that
+capture, one for network A and one for B: the I210 ports play a fault scenario, so you know which frame
+was sent when, and what the analyzer has to find. [Playing a scenario on the bench](docs/fault-scenarios.md#playing-a-scenario-on-the-bench)
+tells how, with all cards in one machine.
 
-After such a capture look at `softes664-scope info FILE`: `drops` is 0, no frame was left out for its
-time stamp, the warnings are those of the scenario, and the `spread` is a few microseconds at most.
+After such a capture look at `softes664-scope info FILE`: `drops` is 0 and no frame was left out for its
+time stamp. Then run the bench check: the analyzer must find the faults of the scenario and nothing else. For a run
+without a fault start the analyzer yourself too, `scope-analyze --table T --capture C --net A`: its line
+`value spread_ns=` shows a few microseconds at most.
 A larger spread, or late frames in a run without a fault, points to the card or its driver before it
-points to the viewer.
+points to the program.
 
 #### Checking a card for the capture recorder
 
@@ -557,7 +618,7 @@ the same command measures again.
 the recorder of the pack and its `packaging/capture-recorder.conf`. It takes about 15 minutes, needs
 the cables of state 1 and changes no result of a state or of the rate. The agent captures the known
 frames at 100 and at 10 Mb/s, and once more until the link of the second cable is cut. The
-recordings are compared with what was sent, the viewer file and the pcaps with the recordings. Its
+recordings are compared with what was sent, the pcaps and the counts of `info` with the recordings. Its
 summary, `~/card-check/agent/summary.txt`, has the rights of the recorder and the length of each
 start and stop.
 
@@ -566,13 +627,21 @@ recorder and compared byte by byte, and each receive stamp is compared with the 
 the I210. The state named in `single_cases` also makes a run of 30 minutes and the cases in which a
 recording has to end or to refuse. In two of these the link of the second cable is lost. Something
 other than a port of this machine has to cut it, for example a relay in the cable: when a port is
-switched off, the kernel can hold up the recorder for longer than the 20 ms in which it has to find
-a loss. The four commands for it (`before_cut`, `cut_link`, `close_link`, `after_cut`) stand in the
+switched off, the kernel can hold up the recorder while it looks at the lost link, and it marks a
+loss only when it is through with that within 200 ms. The four commands for it (`before_cut`,
+`cut_link`, `close_link`, `after_cut`) stand in the
 ports file and run as root. Without such a device leave out `single_cases`, `free_port` and the four
 commands: the state then makes only the runs that the line needs. A state with `single_cases` and
 without the commands is refused at its start. A cut link is closed again at every end,
 like all the rest below. The results are in `~/card-check`, with a `summary.txt` per
 state. Another folder is named with `--data`; it has to be new, empty or one of an earlier check.
+
+The check clears up after itself. At the end of every command the large files of each run that has
+passed are removed, also in the results of before: recordings, pcaps, the sender's logs of the
+30 minutes, and the schedules, which the pack makes again. The verdict, the figures, the other logs
+and the SHA-256 of all files stay, and everything later works from them. A run that failed keeps its
+files until you remove its folder, and `--keep` keeps those of all runs that a command makes. The
+last line says how much the results take on the disk.
 
 How often a link was lost while a recorder ran is read from the kernel, and the recording has to have
 the same number, and the mark with it at its first frame. A bounce of the contacts when a link comes up

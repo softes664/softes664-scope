@@ -6,8 +6,8 @@
 //! it has read, in pieces of any length, and takes the blocks that are whole by then.
 
 use super::{
-    EPB, IDB, MIN_BLOCK_LEN, PB, PcapngError, SHB, SPB, block_len, interface, options, packet,
-    section_header, section_start,
+    EPB, IDB, MIN_BLOCK_LEN, OPT_COMMENT, PB, PcapngError, SHB, SPB, block_len, interface, options,
+    packet, section_header, section_start,
 };
 use crate::blocks::u32_at;
 
@@ -17,7 +17,6 @@ pub const ISB: u32 = 5;
 pub const MAX_BLOCK_BYTES: u32 = 1 << 20;
 
 /// Option codes.
-const OPT_COMMENT: u16 = 1;
 const IF_HARDWARE: u16 = 15;
 const ISB_IFDROP: u16 = 5;
 const ISB_OSDROP: u16 = 7;
@@ -26,6 +25,9 @@ const ISB_OSDROP: u16 = 7;
 const ISB_FIELDS: usize = 12;
 /// First word of the recorder's marks and totals.
 const LINK_MARKER: &str = "softes664-link/1";
+/// How the comment of a statistics block begins that holds a reading of the clock of the card, in any
+/// version of its form.
+const CLOCK_MARKER: &str = "softes664-clock/";
 
 /// What a block of the recorder's file says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub enum Block {
         /// The link losses since the frame before, where the recorder has marked them.
         losses: Option<u64>,
     },
-    /// The statistics block that ends a whole file; `None` for a number it does not give.
+    /// The closing block, the statistics block that ends a whole file; `None` for a number it does not give.
     End {
         /// Frames the card dropped (`isb_ifdrop`).
         ifdrop: Option<u64>,
@@ -78,7 +80,7 @@ pub struct Growing {
     section: bool,
     /// `if_tsresol` of the interface, once described.
     tsresol: Vec<u8>,
-    /// The last block read was a statistics block.
+    /// The last block read was the closing block.
     ended: bool,
 }
 
@@ -98,7 +100,7 @@ impl Growing {
     }
 
     /// The next block that is whole; `None` until more bytes are pushed. Blocks of another kind are
-    /// passed over.
+    /// passed over, and so are the recorder's readings of the clock of the card.
     ///
     /// # Errors
     /// `PcapngError` when the file is not one the recorder writes: not a little-endian pcapng
@@ -111,7 +113,7 @@ impl Growing {
     )]
     pub fn next(&mut self) -> Result<Option<Block>, PcapngError> {
         while let Some(len) = self.whole_block()? {
-            let at = self.before + self.pos as u64;
+            let at = self.at();
             let block = &self.buf[self.pos..self.pos + len];
             let kind = u32_at(block, 0);
             let found = if self.section {
@@ -121,7 +123,7 @@ impl Growing {
                 self.section = true;
                 None
             };
-            self.ended = kind == ISB;
+            self.ended = matches!(found, Some(Block::End { .. }));
             self.pos += len;
             if found.is_some() {
                 return Ok(found);
@@ -130,11 +132,19 @@ impl Growing {
         Ok(None)
     }
 
-    /// Whether what was pushed is a whole file: its last block is the statistics block, it was read
-    /// with [`next`](Self::next), and nothing is left over.
+    /// Bytes of the file read so far, in whole blocks: where the next block begins, and after an error
+    /// the one it is about.
+    #[must_use]
+    pub fn at(&self) -> u64 {
+        self.before + self.pos as u64
+    }
+
+    /// Whether what was pushed is a whole file: its last block is the closing block, it was read with
+    /// [`next`](Self::next), and nothing is left over. A reading of the clock as the last block, as a
+    /// recorder that gave up can leave it, is no end.
     ///
-    /// This speaks of the bytes pushed only. A recorder that fails at its very end takes its
-    /// statistics block back; so a file counts as whole only when the recorder has also ended with
+    /// This speaks of the bytes pushed only. A recorder that fails at its very end takes its closing
+    /// block back; so a file counts as whole only when the recorder has also ended with
     /// exit status 0.
     #[must_use]
     pub fn is_whole(&self) -> bool {
@@ -150,7 +160,7 @@ impl Growing {
         if !self.section {
             section_start(rest)?;
         }
-        let at = self.before + self.pos as u64;
+        let at = self.at();
         let first = u32_at(rest, 4);
         let len = block_len(first)
             .filter(|_| first <= MAX_BLOCK_BYTES)
@@ -208,6 +218,9 @@ fn read_block(
             }
             let opts = options(body, ISB_FIELDS);
             let totals = text(&opts, OPT_COMMENT).unwrap_or_default();
+            if totals.starts_with(CLOCK_MARKER) {
+                return Ok(None);
+            }
             Ok(Some(Block::End {
                 ifdrop: count(&opts, ISB_IFDROP),
                 osdrop: count(&opts, ISB_OSDROP),

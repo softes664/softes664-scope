@@ -18,6 +18,7 @@ dev sha2 the reference the program's own SHA-256 is compared with
 dev tempfile folders of the tests, removed at their end
 
 libc bind TOR-CAPAG-024 binds the packet socket to the interface, which opens the recording window
+libc clock_gettime TOR-CAPAG-036 the raw clock of the host, in which the clock of the card is read
 libc close TOR-CAPAG-033 the answer of the system to the close of the output file, which std drops
 libc faccessat TOR-CAPAG-024,TOR-CAPAG-033 whether a file may be made in the folder of the output, asked before any change
 libc getsockopt TOR-CAPAG-017,TOR-CAPAG-019,TOR-CAPAG-021 ignore outgoing read back, socket drops, socket error
@@ -42,11 +43,12 @@ type signalfd_siginfo a stop signal as it is read
 type sigset_t the set of the two stop signals
 type sockaddr_ll the interface and protocol of the bind
 type socklen_t the size of an option of the socket
+type timespec a time of a clock of the host
 type tpacket_req the size of the ring
 type tpacket_stats the drops of the socket
 
 std env TOR-CAPAG-002 the arguments of the command line (args_os)
-std fs TOR-CAPAG-003,TOR-CAPAG-006,TOR-CAPAG-007,TOR-CAPAG-011,TOR-CAPAG-014,TOR-CAPAG-017,TOR-CAPAG-027,TOR-CAPAG-032,TOR-CAPAG-033,TOR-CAPAG-034 the configuration file, the output file, the files of /sys, /proc and /etc these requirements name, /dev/ptpN
+std fs TOR-CAPAG-003,TOR-CAPAG-006,TOR-CAPAG-007,TOR-CAPAG-011,TOR-CAPAG-014,TOR-CAPAG-017,TOR-CAPAG-027,TOR-CAPAG-032,TOR-CAPAG-033,TOR-CAPAG-034,TOR-CAPAG-035 the configuration file, the output file, the files of /sys, /proc and /etc these requirements name, /dev/ptpN
 std process TOR-CAPAG-003,TOR-CAPAG-004,TOR-CAPAG-005 the exit status (ExitCode)
 std thread TOR-CAPAG-020,TOR-CAPAG-023 the waits before the end read and for the stamps of the kernel (sleep)
 std time TOR-CAPAG-019,TOR-CAPAG-027,TOR-CAPAG-028,TOR-CAPAG-032 the clock that times the reads (Instant)

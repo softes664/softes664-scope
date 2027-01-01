@@ -17,7 +17,17 @@ use crate::checks::{CheckFn, JUDGED, Outcome};
 use crate::out::{Failure, Place, VERSION};
 
 mod changed;
+mod clock_blocks;
+mod codes;
+mod comparison;
+mod network_b;
 mod no_placement;
+mod places;
+mod result;
+mod table_form;
+mod told;
+mod unfit;
+mod with_result;
 
 const TX100_TABLE: &[u8] = include_bytes!("../../../../tests/data/tx_100.table.bin");
 const TX100_PCAP: &[u8] = include_bytes!("../../../../tests/data/tx_100.pcap");
@@ -236,7 +246,7 @@ type Fault = (&'static str, fn(Setup) -> Setup, &'static str);
 
 /// The faults of the files in the order the run refuses them, after one of the command line.
 const FAULTS: [Fault; 8] = [
-    ("command line", |s| s.with("--net", "B"), "--net"),
+    ("command line", |s| s.with("--net", "C"), "--net"),
     ("unreadable table", |s| s.gone("t.bin"), "table"),
     ("unreadable capture", |s| s.gone("x.pcapng"), "capture"),
     // The reserved byte of the last schedule entry.
@@ -654,11 +664,13 @@ fn tor_txcap_008_109_a_hidden_frame_is_not_judged_beside_a_failure_line() {
                 text,
             }],
             blocked_by: None,
+            ..Outcome::default()
         }
     };
     let blocked: CheckFn = |_| Outcome {
         failures: Vec::new(),
         blocked_by: Some(50),
+        ..Outcome::default()
     };
     let with = |run: Option<CheckFn>| {
         let mut registry = every_check(passes);
@@ -856,7 +868,7 @@ fn tor_txcap_113_a_path_that_is_not_utf8_is_read_as_given_and_refused() {
     let bad = OsString::from_vec(b"t\xff".to_vec());
     let mut args: Vec<OsString> = N.map(OsString::from).to_vec();
     args[1].clone_from(&bad);
-    let report = run(&args, |p| {
+    let report = run(&args, |p: &Path| {
         let table = p.as_os_str() == bad;
         Ok(if table {
             TX100_TABLE.to_vec()

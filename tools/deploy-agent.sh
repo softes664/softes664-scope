@@ -24,7 +24,7 @@
 # --force installs without the reservation: for the first install, for a configuration that moves
 # the socket, where the program that is installed is not of the version of the agent that runs, and
 # where it is missing or cut after an install that failed.
-# It ends a running capture; its file is finished and kept.
+# It ends a running capture; its recordings are finished and kept.
 # Without a target the target comes from SCOPE_BENCH, then bench/bench.toml
 # (tools/bench-target.sh).
 # What is installed, and what replaces it:
@@ -146,8 +146,9 @@ sums \"installed now\"
 sudo -n systemctl restart $service || { echo \"all four files are new\" >&2; exit 3; }
 "
 if [ "$force" -eq 1 ]; then
-    echo "--force: there is no reservation. The restart ends a capture that runs (its file is" \
-        "finished and kept), and another deploy at this moment is not kept apart. The agent now:" >&2
+    echo "--force: there is no reservation. The restart ends a capture that runs (its recordings" \
+        "are finished and kept), and another deploy at this moment is not kept apart." \
+        "The agent now:" >&2
     remote "$bin/softes664-scope status $host" >&2 || true
     command="sh -c '$steps'"
 else

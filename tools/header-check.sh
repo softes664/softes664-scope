@@ -82,6 +82,10 @@ for rel in "${files[@]}"; do
     tests/data/tx_100.console.log | tests/data/tx_100.table.txt) continue ;;
     # The capture recorder reads every line of it as the values of a card; its form has no comments.
     packaging/capture-recorder.conf) continue ;;
+    # The analyzer's dictionary of reasons, a table of tab-separated values: no comment syntax.
+    crates/scope-analyze/dictionary/reasons.tsv | \
+        crates/scope-analyze/dictionary/words.tsv | \
+        crates/scope-analyze/dictionary/fields.tsv) continue ;;
     # Binary or JSON: no comment syntax.
     *.png | *.pcap | *.pcapng | *.bin | *.json) continue ;;
     esac
@@ -89,7 +93,7 @@ for rel in "${files[@]}"; do
     open= close=
     case $rel in
     *.rs | *.c | *.h) open='// ' ;;
-    *.sh | *.toml | *.yml | *.yaml | *.cff | *.txt | *.service | .gitignore | */.gitignore | .editorconfig) open='# ' ;;
+    *.sh | *.toml | *.yml | *.yaml | *.cff | *.txt | *.service | *.socket | .gitignore | */.gitignore | .editorconfig) open='# ' ;;
     *.md | *.svg) open='<!-- ' close=' -->' ;;
     *.hbs) open='{{!-- ' close=' --}}' ;;
     *)

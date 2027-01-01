@@ -5,11 +5,9 @@
 
 use std::net::Shutdown;
 
-use crate::remote::proto::{Beside, Network};
-
 use super::*;
 
-const NAME: &str = "x.scope.pcapng";
+const NAME: &str = "x-A.pcapng";
 
 /// `data` of 1000 bytes, 10 of them, then nothing more (the peer goes on reading commands).
 const STALLED: &[u8] = b"{\"ev\":\"data\",\"size\":1000}\n0123456789";
@@ -28,7 +26,7 @@ fn abcde(sha256: &str) -> Vec<u8> {
 
 fn dest() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("out.scope.pcapng");
+    let dest = dir.path().join("out-A.pcapng");
     (dir, dest)
 }
 
@@ -45,7 +43,7 @@ fn assert_nothing_left(dest: &Path) {
 /// included.
 fn assert_failed_cleanly(mut s: Session, peer: Peer, dest: &Path) {
     assert_nothing_left(dest);
-    let err = s.files().unwrap_err();
+    let err = s.files(None).unwrap_err();
     assert!(err.to_string().contains("out of step"), "{err}");
     assert_eq!(peer.commands(s), ["fetch"]);
 }
@@ -146,7 +144,7 @@ fn a_stream_that_ends_anywhere_is_a_lost_connection() {
         };
         assert_eq!(fetch(&mut s, &dest), closed, "{shown:?}");
         assert_nothing_left(&dest);
-        assert!(s.files().is_err());
+        assert!(s.files(None).is_err());
     }
 }
 
@@ -199,66 +197,6 @@ fn fetch_does_not_replace_a_destination_made_meanwhile() {
     assert!(err.to_string().contains("exists"), "{err}");
     assert_eq!(fs::read(&dest).unwrap(), b"keep");
     assert!(!part_path(&dest).exists());
-}
-
-#[test]
-fn free_destinations() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    assert_eq!(free_set(d, NAME, &[]), d.join(NAME));
-    fs::write(d.join(NAME), b"").unwrap();
-    fs::write(d.join("x-2.scope.pcapng.part"), b"").unwrap();
-    assert_eq!(free_set(d, NAME, &[]), d.join("x-3.scope.pcapng"));
-    // With files beside it the whole set must be free.
-    let pcaps = [(Beside::Pcap, Network::A), (Beside::Pcap, Network::B)];
-    fs::write(d.join("x-3-B.pcap"), b"").unwrap();
-    fs::write(d.join("x-4-A.pcap.part"), b"").unwrap();
-    assert_eq!(free_set(d, NAME, &pcaps), d.join("x-5.scope.pcapng"));
-    assert_eq!(
-        taken(&d.join("x-3.scope.pcapng"), &pcaps),
-        Some(d.join("x-3-B.pcap"))
-    );
-    assert_eq!(taken(&d.join("x-5.scope.pcapng"), &pcaps), None);
-}
-
-/// A recording may come under two names: both must be free, and only the networks asked for count.
-#[test]
-fn a_recording_needs_both_its_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    let dest = d.join(NAME);
-    let a = [(Beside::Recording, Network::A)];
-    let b = [(Beside::Recording, Network::B)];
-    for name in [
-        "x-A.pcapng",
-        "x-A.pcapng.failed",
-        "x-A.pcapng.part",
-        "x-A.pcapng.failed.part",
-    ] {
-        fs::write(d.join(name), b"").unwrap();
-        assert_eq!(taken(&dest, &a), Some(d.join(name)));
-        assert_eq!(free_set(d, NAME, &a), d.join("x-2.scope.pcapng"), "{name}");
-        assert_eq!(taken(&dest, &b), None, "{name}");
-        assert_eq!(taken(&dest, &[(Beside::Pcap, Network::A)]), None, "{name}");
-        fs::remove_file(d.join(name)).unwrap();
-    }
-}
-
-#[test]
-fn the_files_beside_a_capture_go_beside_it() {
-    for (dest, suffix, want) in [
-        ("/o/out.scope.pcapng", "-B.pcap", "/o/out-B.pcap"),
-        ("/o/out.bin", "-B.pcap", "/o/out.bin-B.pcap"),
-        ("out", "-A.pcapng", "out-A.pcapng"),
-        (
-            "o/out.scope.pcapng",
-            "-A.pcapng.failed",
-            "o/out-A.pcapng.failed",
-        ),
-    ] {
-        let to = beside_dest(Path::new(dest), suffix);
-        assert_eq!(to, Path::new(want), "{dest}");
-    }
 }
 
 #[test]

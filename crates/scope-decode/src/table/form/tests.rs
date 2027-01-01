@@ -199,10 +199,10 @@ fn record_counts_hold_their_values() {
 fn each_reserved_byte_is_0() {
     let records: [(TablePlace, usize, &[usize]); 7] = [
         (header_at(0), 0, &[27, 28, 29, 30, 31, 32, 33, 34, 35]),
-        (TablePlace::Vl(0), VL, &[4, 5, 12, 13, 14, 15]),
-        (TablePlace::Vl(2), VL + 32, &[4, 5, 12, 13, 14, 15]),
-        (TablePlace::Port(0), PORT, &[14, 19, 20, 21, 22, 23]),
-        (TablePlace::Port(2), PORT + 112, &[14, 19, 20, 21, 22, 23]),
+        (TablePlace::Vl(0), VL, &[14, 15]),
+        (TablePlace::Vl(2), VL + 32, &[14, 15]),
+        (TablePlace::Port(0), PORT, &[19, 20, 21, 22, 23]),
+        (TablePlace::Port(2), PORT + 112, &[19, 20, 21, 22, 23]),
         (TablePlace::Entry(0), ENTRY, &[7]),
         (TablePlace::Entry(183), ENTRY + 183 * 8, &[7]),
     ];
@@ -225,10 +225,18 @@ fn each_reserved_byte_is_0() {
     }
 }
 
-/// Makes the first VL record a receive VL of one reassembly slot.
+/// Makes the first VL record a receive VL of one reassembly slot, with integrity check and
+/// redundancy management of a `SkewMax` of 1 ms.
 fn receive_vl(b: &mut [u8]) {
-    b[VL + 6] = 2;
-    b[VL + 9..VL + 12].copy_from_slice(&[0, 0, 1]);
+    b[VL + 4..VL + 7].copy_from_slice(&[0, 1, 2]);
+    b[VL + 9..VL + 14].copy_from_slice(&[0, 0, 1, 1, 1]);
+}
+
+/// Makes the first VL record [`receive_vl`] without redundancy management.
+fn receive_vl_unmanaged(b: &mut [u8]) {
+    receive_vl(b);
+    b[VL + 5] = 0;
+    b[VL + 13] = 2;
 }
 
 #[test]
@@ -261,6 +269,48 @@ fn vl_fields_hold_their_values() {
     case(receive_vl, "sub_vl_count", 9, 1, &[(0, 0)]).check();
     case(receive_vl, "src_partition", 10, 1, &[(0, 0)]).check();
     case(receive_vl, "rx_slots", 11, 1, &[(1, 4)]).check();
+    case(as_is, "integrity", 12, 1, ZERO).check();
+    case(as_is, "redundancy", 13, 1, ZERO).check();
+    case(as_is, "skew_max_ms", 4, 2, ZERO).check();
+    for setup in [receive_vl as Setup, receive_vl_unmanaged] {
+        case(setup, "integrity", 12, 1, &[(1, 2)]).check();
+    }
+    case(receive_vl, "skew_max_ms", 4, 2, FROM_1).check();
+    case(receive_vl_unmanaged, "skew_max_ms", 4, 2, ZERO).check();
+}
+
+#[test]
+fn the_skew_max_of_a_receive_vl_is_that_of_its_redundancy_management() {
+    let place = TablePlace::Vl(0);
+    for redundancy in 0..=255_u8 {
+        for skew_max in [0, 1, 65_535_u16] {
+            let got = after(|b| {
+                receive_vl(b);
+                b[VL + 13] = redundancy;
+                b[VL + 4..VL + 6].copy_from_slice(&skew_max.to_be_bytes());
+            });
+            let of_redundancy = field(place, "redundancy", redundancy.into());
+            let of_skew_max = field(place, "skew_max_ms", skew_max.into());
+            let want = match (redundancy, skew_max) {
+                (1, 0) | (2, 1 | 65_535) => vec![of_skew_max],
+                (1 | 2, _) => vec![],
+                (_, 0) => vec![of_redundancy],
+                _ => vec![of_redundancy, of_skew_max],
+            };
+            assert_eq!(got, want, "redundancy {redundancy}, skew_max {skew_max}");
+        }
+    }
+}
+
+#[test]
+fn the_receive_settings_are_not_judged_without_a_known_direction() {
+    let got = after(|b| {
+        b[VL + 4..VL + 7].copy_from_slice(&[0xFF, 0xFF, 3]);
+        b[VL + 12..VL + 14].fill(0xFF);
+        b[PORT + 13..PORT + 15].copy_from_slice(&[3, 0xFF]);
+    });
+    let of_dir = |place| field(place, "dir", 3);
+    assert_eq!(got, [TablePlace::Vl(0), TablePlace::Port(0)].map(of_dir));
 }
 
 /// Asserts that byte `at` of `tx_100` with any value but those from 1 to `most` is one diagnostic
@@ -385,6 +435,29 @@ fn port_udp_ports_and_partition_hold_the_values_of_their_direction() {
         port_case(setup, "dst_udp", (8, 2), FROM_1).check();
     }
     port_case(tx_sap, "dst_udp", (8, 2), ZERO).check();
+}
+
+/// Makes the first port record a receive port of a VL with redundancy management.
+fn rx_managed(b: &mut [u8]) {
+    receive_vl(b);
+    rx(b);
+}
+
+/// Makes the first port record a receive port of a VL without redundancy management.
+fn rx_unmanaged(b: &mut [u8]) {
+    receive_vl_unmanaged(b);
+    rx(b);
+}
+
+#[test]
+fn port_receive_network_holds_the_values_of_its_direction() {
+    for setup in TX_PORTS {
+        port_case(setup, "rx_network", (14, 1), ZERO).check();
+    }
+    // Its VL allows only some of them, which is not judged in the record.
+    for setup in RX_PORTS.into_iter().chain([rx_managed, rx_unmanaged]) {
+        port_case(setup, "rx_network", (14, 1), &[(0, 2)]).check();
+    }
 }
 
 #[test]
@@ -530,7 +603,9 @@ fn diagnostics_come_record_by_record() {
     let got = after(|b| {
         b[24] = 0;
         b[VL + 8] = 0;
-        b[PORT + 56 + 14] = 1;
+        b[VL + 16 + 4..VL + 16 + 6].fill(1);
+        b[VL + 16 + 12] = 1;
+        b[PORT + 56 + 19] = 1;
         b[PORT + 15] = 32;
         b[ENTRY + 7] = 1;
     });
@@ -541,8 +616,10 @@ fn diagnostics_come_record_by_record() {
     let want = [
         field(header_at(24), "late_reaction", 0),
         field(TablePlace::Vl(0), "networks", 0),
+        field(TablePlace::Vl(1), "integrity", 1),
+        field(TablePlace::Vl(1), "skew_max_ms", 0x0101),
         field(TablePlace::Port(0), "partition", 32),
-        reserved(TablePlace::Port(1), 14),
+        reserved(TablePlace::Port(1), 19),
         reserved(TablePlace::Entry(0), 7),
     ];
     assert_eq!(got, want);

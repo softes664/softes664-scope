@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The four blocks, byte for byte by the draft and by the tests' own block walk.
+//! The five blocks, byte for byte by the draft and by the tests' own block walk.
 
 use super::walk::{Block, walk};
 use super::*;
@@ -292,4 +292,39 @@ fn the_statistics_block_byte_for_byte() {
          0000 0000 5c000000");
     assert_eq!(expected.len(), 0x5c);
     assert_eq!(statistics(&totals()).unwrap(), expected);
+}
+
+/// Verifies: TOR-CAPAG-035 (holds), TOR-CAPAG-012 (holds)
+#[test]
+fn a_clock_block_holds_one_reading_and_no_counter() {
+    let boot = BootId::decode("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    for (link_down, link) in [(false, "up"), (true, "down")] {
+        let reading = Reading {
+            card_ns: 0x0123_4567_89ab_cdef,
+            read_ns: 5_000_000_000_008,
+            before_ns: 5_000_000_000_000,
+            after_ns: 5_000_000_001_908,
+        };
+        let block = ClockBlock {
+            reading,
+            link_down,
+            boot: &boot,
+        };
+        let blocks = walk(&clock_block(&block).unwrap()).unwrap();
+        let [isb] = blocks.as_slice() else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(isb.kind, 5);
+        assert_eq!(isb.word(0), 0, "the interface");
+        assert_eq!(isb.stamp(4), reading.card_ns);
+        assert_eq!(isb.codes(), [1]);
+        assert!(isb.list_ended);
+        assert_eq!(
+            isb.text(1),
+            format!(
+                "softes664-clock/1 before_ns=5000000000000 after_ns=5000000001908 link={link} \
+                 boot=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+            )
+        );
+    }
 }

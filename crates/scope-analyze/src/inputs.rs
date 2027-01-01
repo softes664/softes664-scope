@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The input errors of the table, the capture and the limits they give, from the errors and
+//! The input errors of the table, a capture and the limits they give, from the errors and
 //! diagnostics of their modules (TOR-TXCAP-003, 004, 011, 096 to 098).
 //!
 //! [`table()`] and [`capture()`] decode a file and refuse it with an [`InputError`] when it departs
@@ -34,23 +34,27 @@ const SNAPLEN_ABOVE_LMAX_BYTES: u32 = 18;
 pub enum InputError {
     /// The file of this role cannot be read.
     Unreadable(Role),
-    /// The table cannot be read as a table of format version 5.
+    /// The table cannot be read as a table of format version 6.
     Table(TableError),
     /// The table departs from its format at a place.
     TableAt(TableDiagnostic),
     /// The table breaks a rule between its records at a place.
     TableRule(RuleDiagnostic),
-    /// The capture departs from its form at a place.
-    Capture(PcapngError),
-    /// The snap length of the capture could cut a frame of the table.
+    /// The capture of this role departs from its form at a place.
+    Capture(Role, PcapngError),
+    /// The snap length of a capture could cut a frame of the table.
     Snaplen {
+        /// The role of the capture.
+        role: Role,
         /// The snap length.
         snaplen: u32,
         /// The least the table asks for.
         least: u32,
     },
-    /// A record of the capture is longer than its snap length, which bounds every record.
+    /// A record of a capture is longer than its snap length, which bounds every record.
     AboveSnaplen {
+        /// The role of the capture.
+        role: Role,
         /// The number of the record.
         record: u64,
         /// Its captured length.
@@ -80,20 +84,27 @@ impl fmt::Display for InputError {
                 table_place(f, d.place)?;
                 rule_cause(f, d.kind)
             }
-            InputError::Capture(e) => write!(f, "capture {e}"),
-            InputError::Snaplen { snaplen, least } => write!(
+            InputError::Capture(role, e) => write!(f, "{} {e}", role.name()),
+            InputError::Snaplen {
+                role,
+                snaplen,
+                least,
+            } => write!(
                 f,
-                "capture snaplen {snaplen}, expected 0 or at least {least}, the largest lmax of \
-                 the table + {SNAPLEN_ABOVE_LMAX_BYTES}"
+                "{} snaplen {snaplen}, expected 0 or at least {least}, the largest lmax of the \
+                 table + {SNAPLEN_ABOVE_LMAX_BYTES}",
+                role.name()
             ),
             InputError::AboveSnaplen {
+                role,
                 record,
                 captured,
                 snaplen,
             } => write!(
                 f,
-                "capture record {record} has {captured} captured bytes, expected at most the \
-                 snaplen {snaplen}"
+                "{} record {record} has {captured} captured bytes, expected at most the snaplen \
+                 {snaplen}",
+                role.name()
             ),
             InputError::Limits { net, cause } => limits_error(f, *net, *cause),
         }
@@ -221,7 +232,7 @@ fn limits_error(f: &mut fmt::Formatter<'_>, net: Net, cause: LimitsError) -> fmt
 }
 
 /// Decodes the configuration table `bytes` and refuses it when it is no whole table of format
-/// version 5 in its form, or breaks a rule between its records.
+/// version 6 in its form, or breaks a rule between its records.
 ///
 /// # Errors
 /// [`InputError::Table`] when the decoder cannot read it (magic, format version, a record cut by
@@ -263,8 +274,8 @@ fn short_table(bytes: &[u8]) -> InputError {
     }
 }
 
-/// Decodes the capture `bytes` of a run on `table` and refuses it when it is no capture of the
-/// capture agent in its form.
+/// Decodes the capture `bytes` of a run on `table`, the file of `role`, and refuses it when it is
+/// no capture of the capture agent in its form.
 ///
 /// # Errors
 /// [`InputError::Capture`] with the first defect of [`pcapng::decode`], else
@@ -274,8 +285,8 @@ fn short_table(bytes: &[u8]) -> InputError {
 /// other than 0.
 ///
 /// Implements: TOR-TXCAP-004, TOR-TXCAP-011
-pub fn capture<'a>(bytes: &'a [u8], table: &Table) -> Result<Capture<'a>, InputError> {
-    let decoded = pcapng::decode(bytes).map_err(InputError::Capture)?;
+pub fn capture<'a>(bytes: &'a [u8], role: Role, table: &Table) -> Result<Capture<'a>, InputError> {
+    let decoded = pcapng::decode(bytes).map_err(|e| InputError::Capture(role, e))?;
     let largest_lmax = table.vls.iter().map(|v| v.lmax).max().unwrap_or(0);
     // A `u16` and 18 fit.
     let least = u32::from(largest_lmax).saturating_add(SNAPLEN_ABOVE_LMAX_BYTES);
@@ -284,11 +295,16 @@ pub fn capture<'a>(bytes: &'a [u8], table: &Table) -> Result<Capture<'a>, InputE
         return Ok(decoded);
     }
     if snaplen < least {
-        return Err(InputError::Snaplen { snaplen, least });
+        return Err(InputError::Snaplen {
+            role,
+            snaplen,
+            least,
+        });
     }
     let is_above = |r: &&Record<'_>| u32::try_from(r.data.len()).map_or(true, |len| len > snaplen);
     match decoded.records.iter().find(is_above) {
         Some(record) => Err(InputError::AboveSnaplen {
+            role,
             record: record.number,
             captured: record.data.len(),
             snaplen,

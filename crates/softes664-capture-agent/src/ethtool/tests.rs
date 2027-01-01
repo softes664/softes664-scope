@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::driver::KnownDriver;
+use crate::sim::Igb;
 
 /// The size and the filter are those of the C header as libc has them; it has none of ethtool.
 #[cfg(target_os = "linux")]
@@ -203,6 +204,24 @@ fn names_of_another_number_or_cut_short_are_an_error() {
     names(&answer, 1).unwrap_err();
     names(&answer[..12 + 63], 2).unwrap_err();
     names(&answer[..11], 2).unwrap_err();
+}
+
+/// A kernel that gives all names there are, one more than their number was before.
+///
+/// Verifies: TOR-CAPAG-017 (fails), TOR-CAPAG-020 (fails), TOR-CAPAG-021 (fails)
+#[test]
+fn one_name_more_than_asked_for_has_room_and_is_an_error() {
+    for set in [NameSet::Statistics, NameSet::Features] {
+        let mut card = Igb::new(0);
+        card.gives_all = true;
+        let there = u32::try_from(card.names(set.number()).len()).unwrap();
+        let mut request = names_request(set, there - 1);
+        card.answer(&mut request, false, 0, 0).unwrap();
+        assert!(!card.overrun, "{set:?}");
+        let error = names(request.bytes(), there - 1).unwrap_err();
+        let given = format!("{there} names instead of {}", there - 1);
+        assert!(error.to_string().contains(&given), "{error}");
+    }
 }
 
 /// Verifies: TOR-CAPAG-020 (holds), TOR-CAPAG-032 (holds)

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use scope_core::model::{Warning, WarningKind};
+use scope_core::model::{Fact, FactKind};
 use scope_file::pcap::{self, Pcap, PcapError};
 
 fn data(name: &str) -> Vec<u8> {
@@ -36,8 +36,8 @@ fn decoded(d: &[u8]) -> Vec<(i64, &[u8])> {
     c.records.iter().map(|r| (r.stamp_ns, r.data)).collect()
 }
 
-fn truncated(frames: u64) -> Vec<Warning> {
-    vec![Warning::run(WarningKind::FileTruncated { frames })]
+fn truncated(frames: u64) -> Vec<Fact> {
+    vec![Fact::of_run(FactKind::FileTruncated { frames })]
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn tx100_records_go_into_the_channel() {
     let recs = records(&p);
     assert_eq!(recs.len(), 2240);
     assert_eq!(recs, decoded(&d));
-    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert!(p.facts.is_empty(), "{:?}", p.facts);
     assert_eq!(p.channel.iface, pcap::IFACE);
     assert_eq!(p.channel.net, None);
     // Bytes are the captured lengths of the file, back to back.
@@ -93,12 +93,12 @@ fn tx100_cut_inside_a_record_gives_the_records_before_and_file_truncated() {
     // Inside the last record's data.
     let p = pcap::read(&d[..d.len() - 1]).unwrap();
     assert_eq!(records(&p), all[..2239].to_vec());
-    assert_eq!(p.warnings, truncated(2239));
+    assert_eq!(p.facts, truncated(2239));
     // Inside the second record's header.
     let second = pcap::HEADER_LEN + pcap::RECORD_HEADER_LEN + all[0].1.len();
     let p = pcap::read(&d[..second + 10]).unwrap();
     assert_eq!(records(&p), all[..1].to_vec());
-    assert_eq!(p.warnings, truncated(1));
+    assert_eq!(p.facts, truncated(1));
 }
 
 #[test]
@@ -129,5 +129,5 @@ fn a_version_other_than_2_4_and_the_fcs_present_bit_are_not_shown() {
     d[23] |= 0x04;
     let p = pcap::read(&d).unwrap();
     assert_eq!(records(&p).len(), 2240);
-    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert!(p.facts.is_empty(), "{:?}", p.facts);
 }

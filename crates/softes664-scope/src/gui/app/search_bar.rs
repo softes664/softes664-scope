@@ -38,7 +38,7 @@ pub(super) const STEP_BUTTONS: [StepButton; 2] = [
 ];
 
 impl App {
-    /// Opens the bar and gives its field the keyboard (⌘F, the magnifier button, a chip).
+    /// Opens the bar and gives its field the keyboard (⌘F, the magnifier button).
     pub(super) fn open_search(&mut self) {
         self.search.open = true;
         self.focus_search = true;
@@ -52,21 +52,9 @@ impl App {
         }
     }
 
-    /// A chip's click: the search becomes the chip's query `text`, the bar opens, and the first
-    /// match at or after the centre of the view is shown (the first one when none is later).
-    pub(super) fn search_chip(&mut self, text: &str) {
-        let Some(doc) = &self.doc else { return };
-        self.search.set_text(&doc.run, text);
-        self.open_search();
-        let centre = self.view.v0_ns.saturating_add(self.view.span_ns / 2);
-        if let Some(t) = self.search.go_from(centre) {
-            self.go_to(t);
-        }
-    }
-
     /// Centres `target` (time and row, animated); a frame is also selected with its details
     /// open. A slot has no frame to select: the selection stays.
-    fn go_to(&mut self, target: Target) {
+    pub(super) fn go_to(&mut self, target: Target) {
         if let Target::Frame { channel, frame, .. } = target {
             self.select_frame(channel, frame);
         }
@@ -104,7 +92,7 @@ impl App {
                 egui::TextEdit::singleline(&mut text)
                     .desired_width(FIELD_W)
                     .font(egui::TextStyle::Monospace)
-                    .hint_text("vl 17 warn late"),
+                    .hint_text("vl 17 sn 5"),
             );
             if bad {
                 ui.painter().rect_stroke(

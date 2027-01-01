@@ -3,7 +3,7 @@
 # softes664-scope: capture and visualization tool of softes664
 [package]
 name = "scope-file"
-description = "Capture files of softes664-scope: classic pcap, our pcapng and the old trio"
+description = "Capture files of softes664-scope: classic pcap, our pcapng, recordings and the old trio"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -16,10 +16,11 @@ rust-version.workspace = true
 scope-core.workspace = true
 scope-decode.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 # Writes the recorder's files that the tests read.
 softes664-capture-agent.workspace = true
 tempfile.workspace = true

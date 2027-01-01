@@ -1,19 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The four blocks of a capture, in the form the analyzer reads (TOR-CAPAG-012 to 014, 019, 020,
-//! 022, 026, 029, 030; draft-ietf-opsawg-pcapng-06, "the draft").
+//! The five blocks of a capture, in the form the analyzer reads (TOR-CAPAG-012 to 014, 019, 020,
+//! 022, 026, 029, 030, 035; draft-ietf-opsawg-pcapng-06, "the draft").
 //!
-//! Input: the facts of the recording, each frame as the socket gives it, the totals. Output: the
-//! bytes of the blocks, little endian. One Section Header Block and one Interface Description
-//! Block begin the file, an Enhanced Packet Block follows per frame, and one Interface Statistics
-//! Block ends it.
+//! Input: the facts of the recording, each frame as the socket gives it, the readings of the clock
+//! of the card, the totals. Output: the bytes of the blocks, little endian. One Section Header Block
+//! and one Interface Description Block begin the file, an Enhanced Packet Block follows per frame,
+//! and the closing block, an Interface Statistics Block with the drops and the totals, ends it. In
+//! mode adapter there are clock blocks among the frames: Interface Statistics Blocks too, each with
+//! one reading of the clock and nothing else.
 //!
 //! A block is made whole or not at all: an error leaves nothing of it behind.
 
 use std::borrow::Cow;
 
+use crate::clock::Reading;
 use crate::ends::{Abort, OsError, PROGRAM, Refusal};
+use crate::environment::BootId;
 
 #[cfg(test)]
 pub(crate) mod walk;
@@ -75,6 +79,9 @@ const ISB_OSDROP: Code = Code(7, "isb_osdrop");
 /// The first word of the marks and the totals, with the version of their form (TOR-CAPAG-029,
 /// TOR-CAPAG-030).
 const LINK_MARKER: &str = "softes664-link/1";
+/// The first word of a reading of the clock, with the version of its form (TOR-CAPAG-035). A reader
+/// tells the clock blocks from the closing block by it.
+const CLOCK_MARKER: &str = "softes664-clock/1";
 
 /// The bytes before a VLAN tag: the destination and the source address (IEEE 802.3).
 const ADDRESSES_BYTES: usize = 12;
@@ -142,6 +149,17 @@ pub struct Packet<'a> {
     pub data: &'a [u8],
     /// The losses of the link since the frame before, 0 for none.
     pub losses: u32,
+}
+
+/// A reading of the clock of the card, as the file holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockBlock<'a> {
+    /// The reading.
+    pub reading: Reading,
+    /// Whether the carrier was absent at a read of it since the reading before.
+    pub link_down: bool,
+    /// The boot of the host, whose clock begins anew at each.
+    pub boot: &'a BootId,
 }
 
 /// The totals of a recording.
@@ -262,32 +280,65 @@ fn packet_block(packet: &Packet<'_>, frame: &[u8], file: &mut Vec<u8>) -> Result
     block(ENHANCED_PACKET, &body, file)
 }
 
-/// The Interface Statistics Block that ends a whole capture.
+/// The clock block of a reading: an Interface Statistics Block with one comment and no counter.
+///
+/// # Errors
+/// The abort when a length does not fit in its field; the text here is far below that.
+///
+/// Implements: TOR-CAPAG-012, TOR-CAPAG-035
+pub fn clock_block(block: &ClockBlock<'_>) -> Result<Vec<u8>, Abort> {
+    let text = format!(
+        "{CLOCK_MARKER} before_ns={} after_ns={} link={} boot={}",
+        block.reading.before_ns,
+        block.reading.after_ns,
+        if block.link_down { "down" } else { "up" },
+        block.boot,
+    );
+    let mut file = Vec::new();
+    statistics_block(
+        block.reading.card_ns,
+        &[(OPT_COMMENT, text.as_bytes())],
+        &mut file,
+    )
+    .map_err(Abort::Output)?;
+    Ok(file)
+}
+
+/// The closing block, the Interface Statistics Block that ends a whole capture.
 ///
 /// # Errors
 /// The abort when a length does not fit in its field; the texts here are far below that.
 ///
 /// Implements: TOR-CAPAG-012, TOR-CAPAG-019, TOR-CAPAG-020, TOR-CAPAG-030
 pub fn statistics(totals: &Totals) -> Result<Vec<u8>, Abort> {
-    let mut file = Vec::new();
-    statistics_block(totals, &mut file).map_err(Abort::Output)?;
-    Ok(file)
-}
-
-/// Appends the Interface Statistics Block of `totals`.
-///
-/// Implements: TOR-CAPAG-012, TOR-CAPAG-030
-fn statistics_block(totals: &Totals, file: &mut Vec<u8>) -> Result<(), OsError> {
     let text = format!(
         "{LINK_MARKER} losses={} damaged={}",
         totals.losses, totals.damaged
     );
+    let options = [
+        (ISB_IFDROP, &totals.card_drops.to_le_bytes()[..]),
+        (ISB_OSDROP, &totals.socket_drops.to_le_bytes()),
+        (OPT_COMMENT, text.as_bytes()),
+    ];
+    let mut file = Vec::new();
+    statistics_block(totals.stamp_ns, &options, &mut file).map_err(Abort::Output)?;
+    Ok(file)
+}
+
+/// Appends an Interface Statistics Block of the time `stamp_ns` with `options`.
+///
+/// Implements: TOR-CAPAG-012
+fn statistics_block(
+    stamp_ns: u64,
+    options: &[(Code, &[u8])],
+    file: &mut Vec<u8>,
+) -> Result<(), OsError> {
     let mut body = Vec::new();
     body.extend(INTERFACE_ID.to_le_bytes());
-    body.extend(timestamp(totals.stamp_ns));
-    option(ISB_IFDROP, &totals.card_drops.to_le_bytes(), &mut body)?;
-    option(ISB_OSDROP, &totals.socket_drops.to_le_bytes(), &mut body)?;
-    option(OPT_COMMENT, text.as_bytes(), &mut body)?;
+    body.extend(timestamp(stamp_ns));
+    for (code, value) in options {
+        option(*code, value, &mut body)?;
+    }
     body.extend(OPT_ENDOFOPT);
     block(INTERFACE_STATISTICS, &body, file)
 }

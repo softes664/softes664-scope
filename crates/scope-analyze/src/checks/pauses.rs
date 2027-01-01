@@ -13,9 +13,12 @@
 #[cfg(test)]
 mod counts;
 mod delays;
+mod doubt;
 mod hull;
+mod moments;
 mod nearest;
 mod passed;
+mod reach;
 mod region;
 mod schedule;
 mod search;
@@ -27,9 +30,10 @@ use std::fmt;
 use scope_decode::table::Table;
 
 use delays::Delays;
-use hull::{ClockMap, Hull, Point};
+use doubt::{Doubt, unjudged};
+use hull::Hull;
 use nearest::{Held, most_points, nearest};
-use schedule::{Schedule, TxEntry, tx_entries};
+use schedule::TxEntry;
 use search::{REMEMBERED_BYTES, Remembered, fitting};
 use segments::{
     Chosen, LONGEST_PAUSE_NS, Segment, long_enough, long_segment_frames, pauses_between,
@@ -37,13 +41,20 @@ use segments::{
 };
 
 pub(in crate::checks) use delays::Extent;
+pub(crate) use hull::ClockMap;
+pub(in crate::checks) use hull::Point;
+pub(in crate::checks) use moments::{Distance, Moments};
 pub(in crate::checks) use passed::{LOST_OUT_OF_RANGE, Passed, passed_unplaced};
+pub(in crate::checks) use reach::{LeftOut, Reach, reach};
+pub(in crate::checks) use schedule::{Schedule, tx_entries};
 
 use super::board::Board;
 use super::timing::early_frames;
 use super::tolerances::Tolerances;
+use crate::cli::Net;
 use crate::limits::Limits;
 use crate::pcapng::Capture;
+use crate::result::reasons::Reasons;
 
 /// The placement of the frames of a run.
 #[expect(
@@ -77,6 +88,8 @@ pub(crate) struct Pauses {
     pub frames: Vec<PlacedFrame>,
     /// The pauses, in file order.
     pub pauses: Vec<Pause>,
+    /// Whether it is a fitting placement (TOR-TXCAP-093), not the nearest one.
+    pub fits: bool,
     /// The clock map over all ES frames.
     pub map: ClockMap,
     /// The delays of the ES frames under the clock map, of all and per VL.
@@ -113,13 +126,13 @@ pub(crate) struct Pause {
 
 /// An ES frame as the placement sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Seen {
+pub(in crate::checks) struct Seen {
     /// The index of its VL record; `None` for a frame of no VL.
-    vl: Option<usize>,
+    pub vl: Option<usize>,
     /// Its stamp, ns.
-    stamp_ns: i64,
+    pub stamp_ns: i64,
     /// The losses marked on the records after the ES frame before it, up to its own.
-    losses_before: u64,
+    pub losses_before: u64,
 }
 
 /// Why a capture has no placement to judge: an input error, shown as its cause. Segments and
@@ -190,22 +203,45 @@ impl fmt::Display for PlacementError {
 
 impl std::error::Error for PlacementError {}
 
+/// What the result file of a run holds whose capture has no placement to judge.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    /// Why: every cause of the group of the first.
+    pub reasons: Reasons,
+    /// The places before the first pause in doubt, when several placements fit.
+    pub certain: Option<Certain>,
+}
+
+/// The places of the ES frames before the first pause in doubt, under the earliest opening of a
+/// fitting placement.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Certain {
+    /// The number of TX entries of a period a fitting placement opens with.
+    pub openings: usize,
+    /// The period of each frame, from that of the opening entry, and the index of its entry in the
+    /// schedule of the table.
+    pub places: Vec<(u64, usize)>,
+}
+
 /// The placement of the ES frames of `board`, those of `capture`, on the TX entries of `table`;
 /// none is taken when frames come closer than the BAG allows and the capture has a pause or fewer
-/// frames than a long segment.
+/// frames than a long segment. When there is none to judge, what the result file says of it goes
+/// into `refusal`, if its reasons are wanted.
 ///
 /// # Errors
 /// An input error, as [`place`] gives it: with frames too close only
 /// [`PlacementError::OutOfRange`], which no capture reaches.
 ///
 /// Implements: TOR-TXCAP-114
-pub(in crate::checks) fn of_run(
+pub(crate) fn of_run(
     table: &Table,
+    net: Net,
     capture: &Capture<'_>,
     limits: &Limits,
     board: &Board<'_>,
+    refusal: &mut Refusal,
 ) -> Result<Placement, PlacementError> {
-    let schedule = Schedule::new(tx_entries(table));
+    let schedule = Schedule::new(tx_entries(table, net));
     let tolerances = Tolerances::of(limits, &capture.setup);
     let frames = seen(capture, board);
     let cut = segments(&frames);
@@ -217,7 +253,14 @@ pub(in crate::checks) fn of_run(
         // grows with the entries of the period.
         return Ok(Placement::NotTaken(pauses_between(&cut)));
     }
-    place(schedule, &frames, &tolerances)
+    let wanted = refusal.reasons.wanted();
+    let (entries, mut doubt) = (schedule.len(), Doubt::default());
+    let placed = place(schedule, &frames, &tolerances, wanted.then_some(&mut doubt));
+    if wanted && placed.is_err() {
+        unjudged(&cut, entries, &doubt, board, &mut refusal.reasons);
+        refusal.certain = (!doubt.pauses.is_empty()).then_some(doubt.certain);
+    }
+    placed
 }
 
 /// The placement a test gives the ES frames of `board`, those of `capture`: the first one on the TX
@@ -226,12 +269,13 @@ pub(in crate::checks) fn of_run(
 #[cfg(test)]
 pub(in crate::checks) fn as_given(
     table: &Table,
+    net: Net,
     capture: &Capture<'_>,
     board: &Board<'_>,
     opening: usize,
     sizes: &[u64],
 ) -> Placement {
-    let schedule = Schedule::new(tx_entries(table));
+    let schedule = Schedule::new(tx_entries(table, net));
     let seen = seen(capture, board);
     if seen.is_empty() {
         return Placement::NoFrame;
@@ -242,7 +286,7 @@ pub(in crate::checks) fn as_given(
 /// The ES frames of `board`, those of `capture`, as the placement sees them.
 ///
 /// Implements: TOR-TXCAP-093
-fn seen(capture: &Capture<'_>, board: &Board<'_>) -> Vec<Seen> {
+pub(in crate::checks) fn seen(capture: &Capture<'_>, board: &Board<'_>) -> Vec<Seen> {
     let mut frames = board.frames.iter().peekable();
     let mut seen = Vec::with_capacity(board.frames.len());
     let mut losses = 0_u64;
@@ -261,7 +305,7 @@ fn seen(capture: &Capture<'_>, board: &Board<'_>) -> Vec<Seen> {
 }
 
 /// The placement of `frames`, in file order, on the entries of `schedule`: the fitting one, or the
-/// nearest when none fits.
+/// nearest when none fits. The pauses in doubt go into `doubt`, if one is given.
 ///
 /// # Errors
 /// The first of these: a segment too short or none long enough, a pause too long, two fitting
@@ -272,6 +316,7 @@ fn place(
     schedule: Schedule,
     frames: &[Seen],
     tolerances: &Tolerances,
+    doubt: Option<&mut Doubt>,
 ) -> Result<Placement, PlacementError> {
     if frames.is_empty() {
         return Ok(Placement::NoFrame);
@@ -282,15 +327,16 @@ fn place(
     let segments = Segment::all(&cut, &schedule).ok_or(PlacementError::OutOfRange)?;
     // What the search remembers goes before the other placement needs memory.
     let mut remembered = Remembered::new(REMEMBERED_BYTES);
-    let found = fitting(&schedule, &segments, tolerances, &mut remembered)?;
+    let found = fitting(&schedule, &segments, tolerances, &mut remembered, doubt)?;
     drop(remembered);
+    let fits = found.is_some();
     let chosen = if let Some(chosen) = found {
         chosen
     } else {
         let mut held = Held::new(most_points(frames.len(), schedule.repeat_len()));
         nearest(&schedule, &segments, tolerances, &mut held).ok_or(PlacementError::OutOfRange)?
     };
-    let pauses = Pauses::new(schedule, &segments, pauses_between(&cut), chosen);
+    let pauses = Pauses::new(schedule, &segments, pauses_between(&cut), chosen, fits);
     pauses
         .map(Placement::Placed)
         .ok_or(PlacementError::OutOfRange)
@@ -298,13 +344,15 @@ fn place(
 
 impl Pauses {
     /// The frames of `segments` on the entries of `schedule` that the placement chosen gives them,
-    /// and `pauses`, those between the segments, with their sizes; `None` without a frame, without
+    /// and `pauses`, those between the segments, with their sizes; it is a fitting placement when
+    /// `fits`. `None` without a frame, without
     /// one size for each pause, or when a number is out of range, that of a delay among them.
     fn new(
         schedule: Schedule,
         segments: &[Segment],
         mut pauses: Vec<Pause>,
         Chosen { opening, sizes }: Chosen,
+        fits: bool,
     ) -> Option<Pauses> {
         // A size too few would leave the frames after its pause out, unseen by every check.
         if sizes.len() != pauses.len() {
@@ -342,6 +390,7 @@ impl Pauses {
             opening,
             frames,
             pauses,
+            fits,
             map,
             delays,
         })
@@ -356,7 +405,8 @@ impl Pauses {
         assert_eq!(pauses.len(), sizes.len(), "a size for each pause");
         let sizes = sizes.to_vec();
         let segments = Segment::all(&cut, &schedule).unwrap();
-        Pauses::new(schedule, &segments, pauses, Chosen { opening, sizes }).unwrap()
+        let chosen = Chosen { opening, sizes };
+        Pauses::new(schedule, &segments, pauses, chosen, true).unwrap()
     }
 
     /// The number of TX entries of VL record `vl` from the first to the last placed entry, those of
@@ -373,6 +423,28 @@ impl Pauses {
         let first = self.frames.first()?.position;
         let count = position.checked_sub(first)?.checked_add(1)?;
         self.schedule.entry_count(vl, first, count)
+    }
+
+    /// The number of TX entries of a period a fitting placement opens with, when this is one.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(crate) fn openings(&self) -> usize {
+        self.schedule.repeats()
+    }
+
+    /// The number of periods from that of the opening entry to that of the entry of `frame`.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(crate) fn period(&self, frame: &PlacedFrame) -> Option<u64> {
+        // The opening lies in the first period.
+        self.schedule.period(frame.position)
+    }
+
+    /// The delay of `frame` under the clock map, in whole ns, rounded up.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(crate) fn delay_ns(&self, frame: &PlacedFrame) -> Option<i128> {
+        self.delays.delay_ns(frame, self.map.slope)
     }
 
     /// The delays computed again, for a test that measures the time of their pass.
@@ -397,4 +469,4 @@ impl PlacedFrame {
     clippy::arithmetic_side_effects,
     reason = "test arithmetic on the entries, positions and random numbers it draws"
 )]
-mod tests;
+pub(super) mod tests;

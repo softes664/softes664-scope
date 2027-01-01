@@ -1,24 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The reader of a port: the recorder's file read along while it grows, its frames handed to the
-//! writer.
+//! The reader of a port: the recorder's file read along while it grows, its frames counted.
 
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use scope_file::pcapng::{Block, Growing};
 
 use super::now_ns;
-use super::writer::ToWriter;
 use crate::agent::port_lock::Watch;
-use crate::agent::{Msg, PIPE_BUF};
+use crate::agent::{Msg, PIPE_BUF, store};
 
 /// Between two looks at the file.
 const EVERY: Duration = Duration::from_millis(50);
@@ -44,22 +42,9 @@ pub(super) struct Reader {
     pub lock: Arc<Watch>,
     /// Told the port at its first frame.
     pub first_frame: Option<Sender<usize>>,
-    pub frames: SyncSender<ToWriter>,
+    /// Counts its frames.
+    pub frames: Arc<AtomicU64>,
     pub main: Sender<Msg>,
-}
-
-/// Why no more is read.
-enum Broken {
-    /// The file cannot be read: why.
-    File(String),
-    /// The writer has given up; it has said so itself.
-    Writer,
-}
-
-impl From<io::Error> for Broken {
-    fn from(e: io::Error) -> Self {
-        Self::File(e.to_string())
-    }
 }
 
 /// The file as far as read.
@@ -84,13 +69,11 @@ impl Reader {
             let gone = self.lock.is_free().then(now_ns);
             if !broken && let Err(why) = self.read_on(&mut along, gone) {
                 broken = true;
-                if let Broken::File(why) = why {
-                    self.tell(Msg::ReadFailed {
-                        run_id: self.run_id,
-                        port: self.port,
-                        why,
-                    });
-                }
+                self.tell(Msg::ReadFailed {
+                    run_id: self.run_id,
+                    port: self.port,
+                    why,
+                });
             }
             if let Some(at) = gone {
                 break at;
@@ -118,12 +101,16 @@ impl Reader {
 
     /// Reads what the file has got since the last time; `gone` is when guard and recorder were seen to
     /// be gone, if they are.
-    fn read_on(&mut self, along: &mut Along, gone: Option<i64>) -> Result<(), Broken> {
+    ///
+    /// # Errors
+    /// Why the file cannot be read any more.
+    fn read_on(&mut self, along: &mut Along, gone: Option<i64>) -> Result<(), String> {
         let mut file = match along.file.take() {
             Some(file) => file,
-            None => match self.open()? {
-                Some(file) => file,
-                None => return Ok(()),
+            None => match store::open_regular(&self.path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.to_string()),
             },
         };
         let mut buf = vec![0; PIPE_BUF];
@@ -132,14 +119,14 @@ impl Reader {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e.to_string()),
             };
             along.blocks.push(&buf[..n]);
             loop {
                 match along.blocks.next() {
-                    Ok(Some(block)) => self.take(block, &mut along.drops, gone)?,
+                    Ok(Some(block)) => self.take(&block, &mut along.drops, gone),
                     Ok(None) => break,
-                    Err(e) => return Err(Broken::File(e.to_string())),
+                    Err(e) => return Err(e.to_string()),
                 }
             }
         }
@@ -147,49 +134,25 @@ impl Reader {
         Ok(())
     }
 
-    /// The file for reading, once it is there; nothing but a file is taken.
-    fn open(&self) -> io::Result<Option<File>> {
-        let opened = File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&self.path);
-        match opened {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Hands `block` on. A recorder that was seen to be `gone` before its start was read recorded by then
+    /// Counts `block`, or tells what it says. A recorder that was seen to be `gone` before its start was read recorded by then
     /// at the latest: the start gets that time, not the later one of the reading.
-    fn take(
-        &mut self,
-        block: Block,
-        drops: &mut Option<u64>,
-        gone: Option<i64>,
-    ) -> Result<(), Broken> {
+    fn take(&mut self, block: &Block, drops: &mut Option<u64>, gone: Option<i64>) {
         match block {
             Block::Interface { .. } => self.tell(Msg::Started {
                 run_id: self.run_id,
                 port: self.port,
                 at_ns: gone.unwrap_or_else(now_ns),
             }),
-            Block::Frame { stamp_ns, data, .. } => {
+            Block::Frame { .. } => {
                 if let Some(first) = self.first_frame.take() {
                     let _ = first.send(self.port);
                 }
-                let frame = ToWriter::Frame {
-                    iface: u32::try_from(self.port).unwrap_or(u32::MAX),
-                    stamp_ns,
-                    data,
-                };
-                self.frames.send(frame).map_err(|_| Broken::Writer)?;
+                self.frames.fetch_add(1, Ordering::Relaxed);
             }
             Block::End { ifdrop, osdrop, .. } => {
-                *drops = ifdrop.zip(osdrop).and_then(|(i, o)| i.checked_add(o));
+                *drops = ifdrop.zip(*osdrop).and_then(|(i, o)| i.checked_add(o));
             }
         }
-        Ok(())
     }
 }
 

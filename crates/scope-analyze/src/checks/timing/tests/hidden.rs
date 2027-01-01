@@ -20,6 +20,7 @@ use crate::checks::testkit::{
     sample_most_jitter, set_clock, with_given, with_tx100,
 };
 use crate::checks::{Inputs, Placement};
+use crate::result::reasons::Reasons;
 
 /// The largest error of a stamp, ns, and of the rate of the clock of the stamps, ppb.
 type Clock = (i64, i64);
@@ -37,7 +38,7 @@ fn file_of(recs: &[Rec], marks: &[(usize, u32)], (acc_ns, t_ppb): Clock) -> Vec<
 
 /// The record numbers of the step found in `inputs`.
 fn found(inputs: &Inputs<'_>) -> Option<(u64, u64)> {
-    hiding_step(inputs).map(|step| (step.before_record, step.after_record))
+    hiding_step(inputs, &mut Reasons::default()).map(|step| (step.before_record, step.after_record))
 }
 
 /// The frames on the entries at `positions` of the table of the single steps, each on time but that

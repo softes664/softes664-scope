@@ -20,19 +20,20 @@ Group=softes664-scope
 # recorder receives all frames of the port. CAP_NET_ADMIN: the agent sets the speed of a card and
 # switches it on and off; the recorder sets its queues, offloads and hardware time stamps.
 # Add no other: the accuracy of the time stamps was measured with these two.
-# Add neither PrivateDevices=yes nor ProtectKernelTunables=yes: the recorder reads the clock of a
-# card, /dev/ptpN, and both work with files below /sys.
+# Add none of PrivateDevices=yes, ProtectKernelTunables=yes and ProcSubset=pid: the recorder reads the
+# clock of a card, /dev/ptpN, and /proc/sys/kernel/random/boot_id, and both work with files below /sys.
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 
-# /run/softes664-scope, for the socket, and /var/lib/softes664-scope, for tables and captures.
+# /run/softes664-scope, for the socket, and /var/lib/softes664-scope, for the captures.
 RuntimeDirectory=softes664-scope
 RuntimeDirectoryMode=0750
 StateDirectory=softes664-scope
 
 # The end goes to the agent alone, which stops the recorders itself, finishes the files and puts the
-# cards back, one End System after another: up to 43 s each on a stalled disk, and then the cards,
-# for which there is no limit. 240 s are 180 s for 4 End Systems and 60 s for their cards; give 60 s
-# more for each further one. An agent that is killed leaves its cards as the capture had set them.
+# cards back, one End System after another: up to 35 s each on a stalled disk, without the cards,
+# for which there is no limit. 240 s are 140 s for 4 End Systems and 100 s for their cards; give 60 s
+# more for each further one, with `systemctl edit`: a new version replaces this file. An agent that is
+# killed leaves its cards as the capture had set them.
 KillMode=mixed
 TimeoutStopSec=240
 

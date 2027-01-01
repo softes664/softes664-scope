@@ -23,7 +23,7 @@ impl SmokeEnv {
     /// With the agent of `env`, whose stand-in recorder has the modes `fake`.
     fn on(env: CaptureEnv, fake: &str) -> Self {
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
-        for folder in ["root/tools", "root/bench", "bin", "home/tables"] {
+        for folder in ["root/tools", "root/bench", "bin"] {
             fs::create_dir_all(env.path(folder)).unwrap();
         }
         for script in ["bench-smoke.sh", "bench-lib.sh", "bench-target.sh"] {
@@ -53,18 +53,17 @@ impl SmokeEnv {
         Self { env, server }
     }
 
-    /// Puts a copy of the `tx_100` table into the agent's table root with the given mtime.
-    fn host_table(&self, name: &str, mtime: u64) -> PathBuf {
-        let path = self.env.path("home/tables").join(name);
-        fs::copy(data().join("tx_100.table.bin"), &path).unwrap();
-        let t = std::time::UNIX_EPOCH + Duration::from_secs(mtime);
-        fs::File::options()
-            .write(true)
-            .open(&path)
+    /// The file of the only capture that is here, whose name goes on with `end` after the capture's.
+    #[track_caller]
+    fn fetched(&self, end: &str) -> PathBuf {
+        let dir = self.env.path("user/Documents/softes664-scope/captures");
+        let folders: Vec<_> = fs::read_dir(&dir)
             .unwrap()
-            .set_modified(t)
-            .unwrap();
-        path.canonicalize().unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        let stem = folders[0].file_name().unwrap().to_str().unwrap();
+        folders[0].join(format!("{stem}{end}"))
     }
 
     /// The script with `args`, its configuration from variables.
@@ -99,27 +98,21 @@ impl SmokeEnv {
 }
 
 #[test]
-fn bench_smoke_captures_with_the_newest_table() {
+fn bench_smoke_captures_without_a_table() {
     let smoke = SmokeEnv::new();
-    smoke.host_table("old.table.bin", 1_000_000);
-    let new = smoke.host_table("new.table.bin", 2_000_000);
     let r = smoke.run(&[]);
     assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
     let (out, err) = (&r.stdout, &r.stderr);
-    assert!(err.contains(&format!("table {}", new.display())), "{err}");
-    let dir = smoke.env.path("user/Documents/softes664-scope/captures");
-    let files: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(files.len(), 1, "{files:?}");
-    let file = files[0].display();
+    let file = smoke.fetched("-A.pcapng");
+    let file = file.display();
     assert!(err.contains(&format!("bench-smoke: OK: {file}")), "{err}");
     // `info` ran on the fetched file.
     assert!(
         out.contains(&format!("file: {file}\nend system: es-1\n")),
         "{out}"
     );
+    assert!(out.contains("\nspeed: 100 Mb/s\n"), "{out}");
+    assert!(!out.contains("BAG"), "{out}");
     // as many as `capture` has fetched, however far the recording came in its time
     let fetched = frame_counts(out)[0];
     assert!(fetched > 0, "{out}");
@@ -147,22 +140,15 @@ fn bench_smoke_captures_with_the_newest_table() {
 }
 
 #[test]
-fn bench_smoke_with_a_given_host_table() {
+fn bench_smoke_captures_with_a_table_of_this_computer() {
     let smoke = SmokeEnv::new();
-    let given = smoke.host_table("given.table.bin", 1_000_000);
-    let t = given.to_str().unwrap();
-    smoke.host_table("newer.table.bin", 2_000_000);
-    let r = smoke.run(&["--host-table", t]);
+    let table = data().join("tx_100.table.bin");
+    let r = smoke.run(&["--table", table.to_str().unwrap()]);
     assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
     assert!(r.stderr.contains("bench-smoke: OK: "), "{}", r.stderr);
-    assert!(!r.stderr.contains("newer.table.bin"), "{}", r.stderr);
-    let r = smoke.run(&["--end-system", "nosuch", "--host-table", t]);
-    assert_eq!(r.code, Some(1), "{}\n{}", r.stdout, r.stderr);
-    assert!(
-        r.stderr.contains("no End System nosuch; it has es-1"),
-        "{}",
-        r.stderr
-    );
+    assert!(r.stdout.contains("BAG 8 ms"), "{}", r.stdout);
+    let copy = fs::read(smoke.fetched(".table.bin")).unwrap();
+    assert_eq!(copy, fs::read(&table).unwrap());
 }
 
 /// Without `--end-system` the script names none, so `capture` takes the only one or asks for it.
@@ -170,7 +156,6 @@ fn bench_smoke_with_a_given_host_table() {
 fn bench_smoke_leaves_the_end_system_to_capture() {
     let env = CaptureEnv::with_two_end_systems();
     let smoke = SmokeEnv::on(env, "cap0=nopace;pa=nopace;pb=nopace");
-    smoke.host_table("t.table.bin", 1_000_000);
     let r = smoke.run(&[]);
     assert_eq!(r.code, Some(1), "{}\n{}", r.stdout, r.stderr);
     for said in ["choose one with --end-system", FAILED_CAPTURE] {
@@ -187,16 +172,20 @@ const FAILED_CAPTURE: &str = "bench-smoke: FAILED: capture";
 #[test]
 fn bench_smoke_stops_when_the_capture_fails() {
     let smoke = SmokeEnv::new();
-    // No tables on the "host": the capture fails, `info` never runs.
-    let r = smoke.run(&[]);
-    assert_eq!(r.code, Some(1), "{}\n{}", r.stdout, r.stderr);
-    assert!(r.stderr.contains("lists no tables"), "{}", r.stderr);
-    assert!(r.stderr.contains(FAILED_CAPTURE), "{}", r.stderr);
-    assert!(!r.stderr.contains("bench-smoke: info"), "{}", r.stderr);
-    // A table outside the table roots is refused by the agent.
-    let r = smoke.run(&["--host-table", "/etc/hosts"]);
-    assert_eq!(r.code, Some(1), "{}\n{}", r.stdout, r.stderr);
-    assert!(r.stderr.contains(FAILED_CAPTURE), "{}", r.stderr);
+    // refused before the agent is asked, and by the ports that the agent lists
+    for (args, why) in [
+        (["--table", "/etc/hosts"], "not a configuration table"),
+        (
+            ["--end-system", "nosuch"],
+            "no End System nosuch; it has es-1",
+        ),
+    ] {
+        let r = smoke.run(&args);
+        assert_eq!(r.code, Some(1), "{}\n{}", r.stdout, r.stderr);
+        assert!(r.stderr.contains(why), "{}", r.stderr);
+        assert!(r.stderr.contains(FAILED_CAPTURE), "{}", r.stderr);
+        assert!(!r.stderr.contains("bench-smoke: info"), "{}", r.stderr);
+    }
     let left = smoke.env.host_files();
     assert!(left.is_empty(), "{left:?}");
 }
@@ -222,7 +211,6 @@ fn bench_smoke_takes_its_hosts_from_the_configuration() {
     }
     assert_eq!(smoke.calls(), "");
 
-    smoke.host_table("t.table.bin", 1_000_000);
     let capture_host = format!("{hosts}capture_host = \"{}\"\n", smoke.env.ssh());
     fs::write(&config, capture_host).unwrap();
     let r = Job::spawn(unconfigured()).end();
@@ -249,7 +237,8 @@ fn bench_smoke_refuses_unknown_arguments() {
     let smoke = SmokeEnv::new();
     for args in [
         &["--bogus", "cap0"][..],
-        &["--host-table"],
+        &["--table"],
+        &["--host-table", "/t.bin"],
         &["--end-system"],
         &["--port", "cap0"],
     ] {

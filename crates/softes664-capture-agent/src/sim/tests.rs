@@ -511,3 +511,48 @@ fn a_file_is_made_only_where_nothing_is() {
     file.remove().unwrap();
     assert_eq!(host.borrow().there, There::Nothing);
 }
+
+/// The socket gets the frame later than the card stamps it, though the link is gone then.
+#[test]
+fn a_late_frame_has_the_stamp_of_its_arrival_at_the_card() {
+    let mut host = Host::new();
+    host.at(10 * MS, Event::Late(frame(60), 50 * MS));
+    host.at(20 * MS, Event::Cut);
+    host.at(30 * MS, Event::Late(frame(60), MS));
+    let stamp_ns = host.card.clock.at(10 * MS).cast_unsigned();
+    let (mut sim, _, host) = host.run();
+    open(&mut sim, Mode::Adapter);
+    sim.set_stamp_filter_all().unwrap();
+    sim.sleep_ns(40 * MS);
+    assert_eq!(sim.ready(), 0);
+    sim.wait(100).unwrap();
+    assert_eq!(host.borrow().now_ns, 60 * MS);
+    assert_eq!(sim.ready(), 1);
+    assert_eq!(sim.frame(0).unwrap().stamp, Stamp::RawHardware(stamp_ns));
+}
+
+/// The signal of the stop request is read once, and no wait ends for it after that.
+#[test]
+fn a_stop_request_that_was_told_ends_no_wait() {
+    let mut host = Host::new();
+    host.at(10 * MS, Event::Stop);
+    let (mut sim, _, host) = host.run();
+    let now_ms = || host.borrow().now_ns / MS;
+    open(&mut sim, Mode::Adapter);
+    sim.wait(100).unwrap();
+    sim.wait(100).unwrap();
+    assert_eq!((now_ms(), sim.stop_requested()), (10, Ok(true)));
+    sim.wait(100).unwrap();
+    assert_eq!((now_ms(), sim.stop_requested()), (110, Ok(true)));
+}
+
+#[test]
+fn the_raw_clock_is_that_of_the_samples() {
+    let (mut sim, ..) = Host::new().run();
+    let before_ns = sim.raw_ns().unwrap();
+    let samples = sim.clock().unwrap();
+    let after_ns = sim.raw_ns().unwrap();
+    assert!(before_ns < samples[0].host_before_ns);
+    assert!(samples[CLOCK_SAMPLES - 1].host_after_ns < after_ns);
+    assert!(after_ns - before_ns < MS);
+}

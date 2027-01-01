@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{ChildStderr, Stdio};
 
 use super::*;
-use crate::agent::test_bins::{self, Kid};
+use crate::agent::test_bins::{self, Kid, lock_comes_free};
 use crate::agent::test_group::{ENDING, start_with};
 use crate::agent::{port_lock, recorder};
 use crate::test_data::recorder_keys;
@@ -22,6 +22,9 @@ struct Guarded {
     dir: tempfile::TempDir,
     kid: Kid,
     err: BufReader<ChildStderr>,
+    /// What came on stderr before the guard's line with the pid: a recorder that ends at once may be
+    /// the first to speak.
+    before: String,
     /// The recorder's pid.
     pid: libc::pid_t,
 }
@@ -31,18 +34,32 @@ impl Guarded {
     /// test itself has inherited; the guard holds the lock of the port.
     fn start(fake: &str, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut cmd = command(&dir, fake);
+        let mut cmd = command(&dir, fake, port_lock::take(dir.path(), "p").unwrap());
         cmd.envs(env.iter().copied());
         start_with(&mut cmd, &ENDING, libc::SIG_DFL);
         let mut kid = Kid::spawn(cmd);
         let mut err = BufReader::new(kid.child.stderr.take().unwrap());
-        let mut line = String::new();
-        err.read_line(&mut line).unwrap();
-        let pid = line.trim_end().strip_prefix(PID_LINE);
-        let pid = pid.unwrap_or_else(|| panic!("no pid line: {line}"));
-        let pid = pid.parse().unwrap();
+        let mut before = String::new();
+        let pid = loop {
+            let mut line = String::new();
+            assert_ne!(
+                err.read_line(&mut line).unwrap(),
+                0,
+                "no pid line: {before}"
+            );
+            if let Some(pid) = line.trim_end().strip_prefix(PID_LINE) {
+                break pid.parse().unwrap();
+            }
+            before.push_str(&line);
+        };
         assert!(pid > 1);
-        Self { dir, kid, err, pid }
+        Self {
+            dir,
+            kid,
+            err,
+            before,
+            pid,
+        }
     }
 
     /// The same, once it records.
@@ -67,17 +84,17 @@ impl Guarded {
         signal(libc::pid_t::try_from(self.kid.child.id()).unwrap(), sig);
     }
 
-    /// Waits for the end of the guard; its status and what came on stderr after the pid.
+    /// Waits for the end of the guard; its status and what came on stderr but for the pid.
     fn end(&mut self) -> (ExitStatus, String) {
         let status = self.kid.wait_by(LIMIT);
-        let mut said = String::new();
+        let mut said = std::mem::take(&mut self.before);
         self.err.read_to_string(&mut said).unwrap();
         (status, said)
     }
 }
 
-/// The command of a guard with the stand-in in `dir`, with the lock of the port taken.
-fn command(dir: &tempfile::TempDir, fake: &str) -> Command {
+/// The command of a guard with the stand-in in `dir`, with the `lock` of the port.
+fn command(dir: &tempfile::TempDir, fake: &str, lock: File) -> Command {
     let dir = dir.path();
     let program = test_bins::fake_recorder();
     recorder_keys(dir, &program);
@@ -88,7 +105,7 @@ fn command(dir: &tempfile::TempDir, fake: &str) -> Command {
         port: "p",
         output: &dir.join("rec"),
     };
-    let mut cmd = run.command(port_lock::take(dir, "p").unwrap());
+    let mut cmd = run.command(lock);
     cmd.env("SCOPE_FAKE", format!("p={fake}"));
     cmd
 }
@@ -146,6 +163,46 @@ fn a_sighup_to_the_whole_group_stops_the_recorder_in_order() {
     assert!(is_whole(&g.file()));
 }
 
+/// The processors that the process `pid` may use, as the kernel lists them.
+#[cfg(target_os = "linux")]
+fn processors_of(pid: impl std::fmt::Display) -> String {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let mut lines = status.lines();
+    let list = lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    list.unwrap().trim().to_owned()
+}
+
+/// On a machine with one core it may use them all.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_recorder_runs_on_the_processors_that_do_not_send() {
+    let mut g = Guarded::recording("idle", &[]);
+    let own = processors_of("self");
+    let wanted = match cores::of_this_machine().unwrap() {
+        Some(shares) => shares.recording,
+        None => Processors::from_list(&own).unwrap(),
+    };
+    let kept = processors_of(g.pid);
+    assert_eq!(Processors::from_list(&kept), Some(wanted), "{own}: {kept}");
+    assert_eq!(processors_of(g.kid.child.id()), own, "the guard is free");
+    g.signal(libc::SIGTERM);
+    let (status, said) = g.end();
+    assert_eq!((status.code(), said.as_str()), (Some(0), ""));
+}
+
+/// None of the processors is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_is_not_kept_to_its_processors_runs_all_the_same() {
+    let mut command = Command::new("/bin/cat");
+    keep_to(&mut command, Processors::default());
+    let output = command.arg("/proc/self/status").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), NOT_KEPT);
+    let own = format!("Cpus_allowed_list:\t{}\n", processors_of("self"));
+    assert!(String::from_utf8(output.stdout).unwrap().contains(&own));
+}
+
 #[test]
 fn the_status_and_the_line_of_the_recorder_are_passed_on() {
     for (mode, code) in [
@@ -195,9 +252,8 @@ fn the_lock_is_held_by_the_recorder_too() {
     assert!(!port_lock::is_free(&g.lock()));
     assert!(port_lock::take(g.dir.path(), "p").is_err());
     signal(g.pid, libc::SIGINT);
-    until("a free lock", || port_lock::is_free(&g.lock()));
+    lock_comes_free(g.dir.path(), "p");
     assert!(is_whole(&g.file()));
-    port_lock::take(g.dir.path(), "p").unwrap();
 }
 
 /// The guard's parent (a shell that became `sleep`) is killed: the guard sees the new parent pid,
@@ -205,7 +261,9 @@ fn the_lock_is_held_by_the_recorder_too() {
 #[track_caller]
 fn parent_death_stops_the_recorder_with(sighup: libc::sighandler_t) {
     let dir = tempfile::tempdir().unwrap();
-    let guarded = command(&dir, "idle");
+    // Taken once: given back, it is held for a moment more by a child that another test starts just then.
+    let lock = port_lock::take(dir.path(), "p").unwrap();
+    let guarded = command(&dir, "idle", lock.try_clone().unwrap());
     let mut cmd = Command::new("/bin/sh");
     // a job in the background has no stdin of its own, so the lock is handed over
     cmd.args([
@@ -219,7 +277,6 @@ fn parent_death_stops_the_recorder_with(sighup: libc::sighandler_t) {
     .stderr(Stdio::null());
     let path = port_lock::path(dir.path(), "p");
     drop(guarded);
-    let lock: File = port_lock::take(dir.path(), "p").unwrap();
     cmd.stdin(lock);
     start_with(&mut cmd, &[libc::SIGHUP], sighup);
     let mut parent = Kid::spawn(cmd);

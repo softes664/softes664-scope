@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[package]
+name = "softes664-traffic-sender"
+description = "Sends prepared traffic files out of network ports, each frame at its time by the clock of the card"
+# The sender's own version, which it tells its caller.
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "softes664-traffic-sender"
+path = "src/main.rs"
+
+[dependencies]
+# The reader of the traffic files, and the name of a network in them.
+scope-core.workspace = true
+scope-file.workspace = true
+# The recorder's configuration file, which also says which cards can send, and the ids of a card.
+softes664-capture-agent.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+# The table of the row in tests/row.rs.
+scope-decode.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

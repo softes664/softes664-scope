@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Headless tests of the search: the bar and its keys, the ▲ / ▼ buttons, the chips, and the
+//! Headless tests of the search: the bar and its keys, the ▲ / ▼ buttons, and the
 //! start from the command line with a query.
 
 use scope_core::query;
@@ -87,53 +87,6 @@ fn the_step_buttons_do_what_their_keys_do() {
     assert_eq!(got_buttons, got_keys);
     assert_eq!(got_keys[3].0, Some(1));
     assert!(buttons.app.search.open, "the bar stays open");
-}
-
-#[test]
-fn a_chip_click_selects_the_first_match_at_or_after_the_view_centre() {
-    let mut w = Window::open(|_| Start::default());
-    let doc = w.app.doc.as_ref().unwrap();
-    let (label, q) = doc
-        .groups
-        .iter()
-        .find_map(|g| {
-            let q = summary::chip_query(g.kind, g.net)?;
-            Some((summary::chip_text(&doc.run, g), q))
-        })
-        .expect("a chip that searches");
-    let targets = matches(&doc.run, &q);
-    assert!(targets.len() > 2, "{q}: {} matches", targets.len());
-    // centre the view between two matches: the later one is the one shown
-    let (t1, t2) = (targets[1].t_ns(), targets[2].t_ns());
-    let centre = t1 + (t2 - t1) / 2 + 1;
-    let span = w.app.view.span_ns;
-    w.app.view.v0_ns = centre - span / 2;
-    w.pass(vec![]);
-    let centre = w.app.view.v0_ns + w.app.view.span_ns / 2;
-    let want = query::first_from(&targets, centre).unwrap_or(0);
-    w.click(w.widget(&label).center());
-    assert!(w.app.search.open);
-    assert_eq!(w.app.search.text, q);
-    assert_eq!(w.app.search.current, Some(want));
-    assert_eq!(w.app.selected, Some(frame_of(targets[want])));
-}
-
-/// The chip is grey, colours no frame, and a click on it leaves everything as it was.
-#[test]
-fn a_chip_of_a_check_not_done_starts_no_search() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data");
-    let mut w = Window::started(None, &Start::default());
-    w.app.open_path(&data.join("tx_100.pcap"));
-    w.pass(vec![]);
-    w.pass(vec![]);
-    let view = w.app.view;
-    let chip = w.widget("lost frames unknown: the file has no counts");
-    assert_eq!(w.ground_of(chip), Some(pal::UNPARSED_DARK));
-    w.click(chip.center());
-    w.pass(vec![]);
-    assert!(!w.app.search.open);
-    assert_eq!(w.app.selected, None);
-    assert_eq!(w.app.view, view);
 }
 
 #[test]

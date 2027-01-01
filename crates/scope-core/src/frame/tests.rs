@@ -82,7 +82,7 @@ fn data(f: &Frame) {
 #[test]
 fn frame_fields_from_hand_built_frame() {
     let b = B::default().build();
-    let f = parse(&b, 1_000, None, Some(MAC));
+    let f = parse(&b, 1_000, None);
     data(&f);
     assert_eq!(f.t_ns, 1_000);
     assert_eq!(f.captured as usize, b.len());
@@ -96,10 +96,7 @@ fn frame_fields_from_hand_built_frame() {
     assert_eq!(f.udp, Some((0x1234, 0x5678)));
     assert_eq!(f.sn, 9);
     assert_eq!((f.frag_k, f.frag_n), (0, 0));
-    assert_eq!(
-        (f.wire_ns, f.slot, f.late_ns, f.twin),
-        (None, None, None, None)
-    );
+    assert_eq!(f.wire_ns, None);
 }
 
 #[test]
@@ -114,7 +111,7 @@ fn frame_network_b_and_fragment_fields() {
         ..B::default()
     }
     .build();
-    let f = parse(&b, 5, Some(Net::A), Some(MAC));
+    let f = parse(&b, 5, Some(Net::A));
     data(&f);
     assert_eq!(f.net, Some(Net::B));
     assert!(!f.net_from_iface);
@@ -133,7 +130,7 @@ fn frame_mf_set_on_first_fragment() {
         ..B::default()
     }
     .build();
-    let f = parse(&b, 0, None, Some(MAC));
+    let f = parse(&b, 0, None);
     data(&f);
     assert!(f.more_frags);
     assert_eq!(f.frag_off, 0);
@@ -141,41 +138,32 @@ fn frame_mf_set_on_first_fragment() {
 }
 
 #[test]
-fn frame_other_mac_constant() {
-    let mc = [0x01, 0x00, 0x5e, 0x00];
-    let b = B {
-        dst: mc,
-        ..B::default()
+fn frame_ipv4_to_a_group_and_local_address_is_a_vl_frame() {
+    for first in [0x03, 0x07, 0x33, 0xff] {
+        let b = B {
+            dst: [first, 0x11, 0x22, 0x33],
+            vl: 0x0042,
+            ..B::default()
+        }
+        .build();
+        let f = parse(&b, 0, None);
+        data(&f);
+        assert_eq!(f.vl, 0x0042);
     }
-    .build();
-    let f = parse(&b, 0, None, Some(mc));
-    data(&f);
-    assert_eq!(f.vl, 0x0013);
 }
 
 #[test]
-fn frame_vl_without_table_from_0x03_rule() {
-    let b = B {
-        dst: [0x03, 0x11, 0x22, 0x33],
-        vl: 0x0042,
-        ..B::default()
+fn frame_to_another_address_is_other() {
+    // one of the two bits alone (01 is that of IPv4 multicast): labelled by protocol
+    for first in [0x01, 0x02] {
+        let b = B {
+            dst: [first, 0, 0x5e, 0],
+            ..B::default()
+        }
+        .build();
+        let f = parse(&b, 0, None);
+        assert_eq!(f.kind, FrameKind::Other(Proto::Udp));
     }
-    .build();
-    let f = parse(&b, 0, None, None);
-    data(&f);
-    assert_eq!(f.vl, 0x0042);
-}
-
-#[test]
-fn frame_without_table_not_0x03_is_other() {
-    // not a VL destination (no 0x03 first byte): not malformed VL, labelled by protocol
-    let b = B {
-        dst: [0x01, 0, 0, 0],
-        ..B::default()
-    }
-    .build();
-    let f = parse(&b, 0, None, None);
-    assert_eq!(f.kind, FrameKind::Other(Proto::Udp));
 }
 
 /// A record of `len` bytes with destination `dst` and `ethertype`.
@@ -197,7 +185,7 @@ fn frame_arp_broadcast_is_other_arp() {
         ..B::default()
     }
     .build();
-    let f = parse(&b, 0, None, Some(MAC));
+    let f = parse(&b, 0, None);
     assert_eq!(f.kind, FrameKind::Other(Proto::Arp));
     assert_eq!(f.udp, None);
     assert_eq!(f.net, None);
@@ -214,7 +202,7 @@ fn frame_ipv4_protocols_are_other() {
         }
         .build()
     };
-    let p = |b: &[u8]| parse(b, 0, None, Some(MAC));
+    let p = |b: &[u8]| parse(b, 0, None);
     assert_eq!(p(&other(1, (0, 0))).kind, FrameKind::Other(Proto::Icmp));
     assert_eq!(p(&other(6, (80, 81))).kind, FrameKind::Other(Proto::Tcp));
     assert_eq!(p(&other(1, (0, 0))).udp, None, "ICMP has no UDP ports");
@@ -229,7 +217,7 @@ fn frame_ipv4_protocols_are_other() {
 }
 
 #[test]
-fn frame_ipv4_broadcast_is_other_not_malformed_vl() {
+fn frame_ipv4_broadcast_is_other() {
     // IPv4 to the broadcast address: group bit and U/L bit set, but not a VL frame
     let b = B {
         dst: [0xff; 4],
@@ -237,10 +225,7 @@ fn frame_ipv4_broadcast_is_other_not_malformed_vl() {
         ..B::default()
     }
     .build();
-    assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
-        FrameKind::Other(Proto::Udp)
-    );
+    assert_eq!(parse(&b, 0, None).kind, FrameKind::Other(Proto::Udp));
 }
 
 #[test]
@@ -248,13 +233,13 @@ fn frame_non_vl_short_records() {
     // 20 bytes: a non-VL record is parsed as Ethernet only, the MIN_FRAME rule is VL only
     let b = raw_frame([0x33, 0x33, 0, 0, 0, 1], 0x86DD, 20);
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Other(Proto::Ether { ethertype: 0x86DD })
     );
     // below the Ethernet header: too short
     let b = raw_frame([0x33, 0x33, 0, 0, 0, 1], 0x86DD, 10);
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Unparsed(Unparsed::Short)
     );
 }
@@ -264,7 +249,7 @@ fn frame_other_ipv4_short_is_ethertype_only() {
     // IPv4 ethertype but no IPv4 header: no protocol, the ethertype names it
     let b = raw_frame([0x00, 0x11, 0x22, 0x33, 0x44, 0x55], ETHERTYPE_IPV4, 30);
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Other(Proto::Ether {
             ethertype: ETHERTYPE_IPV4
         })
@@ -293,7 +278,7 @@ fn channel_of(records: &[Vec<u8>]) -> (Vec<Frame>, Vec<u8>) {
     for r in records {
         let start = data.len();
         data.extend_from_slice(r);
-        let mut f = parse(r, 0, None, Some(MAC));
+        let mut f = parse(r, 0, None);
         f.bytes = start..data.len();
         frames.push(f);
     }
@@ -385,11 +370,11 @@ fn tftp_wrq_marks_the_client_endpoint() {
 #[test]
 fn frame_short_is_unparsed() {
     let b = B::default().build();
-    let f = parse(&b[..MIN_FRAME - 1], 3, None, Some(MAC));
+    let f = parse(&b[..MIN_FRAME - 1], 3, None);
     assert_eq!(f.kind, FrameKind::Unparsed(Unparsed::Short));
     assert_eq!(f.t_ns, 3);
     assert_eq!(f.captured as usize, MIN_FRAME - 1);
-    let f = parse(&[], 0, None, Some(MAC));
+    let f = parse(&[], 0, None);
     assert_eq!(f.kind, FrameKind::Unparsed(Unparsed::Short));
 }
 
@@ -397,21 +382,20 @@ fn frame_short_is_unparsed() {
 fn frame_minimum_length_parses() {
     // offset 0 but cut before the UDP header end: parsed, no ports
     let b = B::default().build();
-    let f = parse(&b[..MIN_FRAME], 0, None, Some(MAC));
+    let f = parse(&b[..MIN_FRAME], 0, None);
     data(&f);
     assert_eq!(f.udp, None);
     assert_eq!(f.sn, b[MIN_FRAME - 1]);
 }
 
 #[test]
-fn frame_wrong_mac_constant_is_unparsed() {
-    let b = B {
-        dst: [0x03, 0, 0, 1],
-        ..B::default()
-    }
-    .build();
-    let f = parse(&b, 0, None, Some(MAC));
-    assert_eq!(f.kind, FrameKind::Unparsed(Unparsed::MacConstant));
+fn frame_that_is_not_ipv4_is_unparsed_only_to_an_address_with_0x03() {
+    let kind = |first| {
+        let b = raw_frame([first, 0, 0, 0, 0, 17], ETHERTYPE_ARP, 60);
+        parse(&b, 0, None).kind
+    };
+    assert_eq!(kind(0x03), FrameKind::Unparsed(Unparsed::NotIpv4));
+    assert_eq!(kind(0x07), FrameKind::Other(Proto::Arp));
 }
 
 #[test]
@@ -422,7 +406,7 @@ fn frame_not_ipv4_is_unparsed() {
     }
     .build();
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Unparsed(Unparsed::NotIpv4)
     );
     let b = B {
@@ -431,7 +415,7 @@ fn frame_not_ipv4_is_unparsed() {
     }
     .build();
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Unparsed(Unparsed::NotIpv4)
     );
 }
@@ -444,7 +428,7 @@ fn frame_not_udp_is_unparsed() {
     }
     .build();
     assert_eq!(
-        parse(&b, 0, None, Some(MAC)).kind,
+        parse(&b, 0, None).kind,
         FrameKind::Unparsed(Unparsed::NotUdp)
     );
 }
@@ -456,7 +440,7 @@ fn frame_unknown_source_network_takes_interface_network() {
         ..B::default()
     }
     .build();
-    let f = parse(&b, 0, Some(Net::B), Some(MAC));
+    let f = parse(&b, 0, Some(Net::B));
     data(&f);
     assert_eq!(f.net, Some(Net::B));
     assert!(f.net_from_iface);
@@ -469,7 +453,7 @@ fn frame_unknown_source_network_without_interface_network_is_unparsed() {
         ..B::default()
     }
     .build();
-    let f = parse(&b, 0, None, Some(MAC));
+    let f = parse(&b, 0, None);
     assert_eq!(f.kind, FrameKind::Unparsed(Unparsed::NoNetwork));
     assert_eq!(f.net, None);
 }
@@ -486,7 +470,6 @@ fn frag(vl: u16, ip_id: u16, off: u16, mf: bool) -> Frame {
         .build(),
         0,
         None,
-        Some(MAC),
     )
 }
 
@@ -497,16 +480,14 @@ fn kn(frames: &[Frame]) -> Vec<(u8, u8)> {
 #[test]
 fn frame_fragments_repeated_ip_id_gives_two_single_messages() {
     let mut fs = vec![frag(0x11, 0, 0, false), frag(0x11, 0, 0, false)];
-    let left = number_fragments(&mut fs);
-    assert!(left.is_empty(), "{left:?}");
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 1), (1, 1)]);
 }
 
 #[test]
 fn frame_fragments_two_fragment_message() {
     let mut fs = vec![frag(0x13, 2, 0, true), frag(0x13, 2, 1472, false)];
-    let left = number_fragments(&mut fs);
-    assert!(left.is_empty(), "{left:?}");
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 2), (2, 2)]);
 }
 
@@ -517,55 +498,75 @@ fn frame_fragments_interleaved_vls_numbered_per_vl() {
         frag(0x11, 0, 0, false),
         frag(0x13, 2, 1472, false),
     ];
-    let left = number_fragments(&mut fs);
-    assert!(left.is_empty(), "{left:?}");
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 2), (1, 1), (2, 2)]);
 }
 
 #[test]
-fn frame_fragments_cut_by_new_offset_0_is_incomplete() {
+fn frame_fragments_cut_by_new_offset_0() {
     let mut fs = vec![
         frag(0x13, 2, 0, true),
         frag(0x13, 3, 0, true),
         frag(0x13, 3, 1472, false),
     ];
-    assert_eq!(number_fragments(&mut fs), vec![0]);
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 1), (1, 2), (2, 2)]);
 }
 
 #[test]
-fn frame_fragments_open_at_end_is_incomplete() {
+fn frame_fragments_of_two_messages_are_not_joined() {
+    // the tail of message 2 and the head of message 3 are lost
+    let mut fs = vec![
+        frag(0x13, 2, 0, true),
+        frag(0x13, 3, 1472, false),
+        frag(0x13, 4, 0, true),
+        frag(0x13, 4, 1472, false),
+    ];
+    number_fragments(&mut fs);
+    assert_eq!(kn(&fs), vec![(1, 1), (1, 1), (1, 2), (2, 2)]);
+    // a restart after the head of message 9: the identification begins again, its first head is lost
+    let mut fs = vec![
+        frag(0x13, 9, 0, true),
+        frag(0x13, 0, 1472, true),
+        frag(0x13, 0, 2944, false),
+    ];
+    number_fragments(&mut fs);
+    assert_eq!(kn(&fs), vec![(1, 1), (1, 2), (2, 2)]);
+}
+
+#[test]
+fn frame_fragments_open_at_end() {
     let mut fs = vec![frag(0x11, 0, 0, false), frag(0x13, 4, 0, true)];
-    assert_eq!(number_fragments(&mut fs), vec![1]);
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 1), (1, 1)]);
 }
 
 #[test]
-fn frame_fragments_tail_without_start_is_incomplete() {
+fn frame_fragments_tail_without_start() {
     let mut fs = vec![frag(0x13, 2, 1472, false), frag(0x13, 3, 0, false)];
-    assert_eq!(number_fragments(&mut fs), vec![0]);
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 1), (1, 1)]);
 }
 
 #[test]
-fn frame_fragments_open_tail_without_start_is_one_incomplete_message() {
-    // a tail with MF set opens a message: cut by a new offset 0, or left open at the end,
-    // it is still one incomplete message
+fn frame_fragments_open_tail_without_start_counts_itself() {
+    // a tail with MF set opens a message: cut by a new offset 0, or left open at the end
     let mut fs = vec![frag(0x13, 2, 1472, true), frag(0x13, 3, 0, false)];
-    assert_eq!(number_fragments(&mut fs), vec![0]);
+    number_fragments(&mut fs);
+    assert_eq!(kn(&fs), vec![(1, 1), (1, 1)]);
     let mut fs = vec![frag(0x13, 2, 1472, true)];
-    assert_eq!(number_fragments(&mut fs), vec![0]);
+    number_fragments(&mut fs);
+    assert_eq!(kn(&fs), vec![(1, 1)]);
 }
 
 #[test]
 fn frame_fragments_skip_unparsed() {
     let mut fs = vec![
         frag(0x13, 2, 0, true),
-        parse(&[0u8; 10], 0, None, Some(MAC)),
+        parse(&[0u8; 10], 0, None),
         frag(0x13, 2, 1472, false),
     ];
-    let left = number_fragments(&mut fs);
-    assert!(left.is_empty(), "{left:?}");
+    number_fragments(&mut fs);
     assert_eq!(kn(&fs), vec![(1, 2), (0, 0), (2, 2)]);
 }
 
@@ -575,13 +576,13 @@ fn frame_udp_ports_follow_ipv4_options() {
     let mut b = B::default().build();
     b[14] = 0x46;
     b.splice(34..34, [1, 1, 1, 1]);
-    let f = parse(&b, 0, None, Some(MAC));
+    let f = parse(&b, 0, None);
     data(&f);
     assert_eq!(f.udp, Some((0x1234, 0x5678)));
     // a header length that cannot be (4 words, or more than the frame holds) reads UDP at 34
     for words in [0x44, 0x4F] {
         let mut b = B::default().build();
         b[14] = words;
-        assert_eq!(parse(&b, 0, None, Some(MAC)).udp, Some((0x1234, 0x5678)));
+        assert_eq!(parse(&b, 0, None).udp, Some((0x1234, 0x5678)));
     }
 }

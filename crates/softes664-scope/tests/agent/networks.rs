@@ -6,45 +6,32 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use scope_core::model::Run;
 use scope_file::synth;
 
 use super::*;
 
 /// Captures `pa` and `pb` with the further modes `pa` and `pb`, for `during` after the start was
-/// answered, while the End System has been sending since before the agent ran. The recordings of both
-/// ports are whole in the capture file, and the cards were set before the first recorder began and
-/// put back after the last had ended. Gives the run and what the stop said.
+/// answered, while the End System has been sending since before the agent ran. The frames counted are
+/// those of the recordings, and the cards were set before the first recorder began and put back after
+/// the last had ended. Gives the capture and what the stop said.
 #[track_caller]
-fn captured(pa: &str, pb: &str, during: Duration) -> (Run, proto::Totals) {
+fn captured(pa: &str, pb: &str, during: Duration) -> (Env, String, Finished) {
     let mut env = Env::with_clocks("", "pa=0,0;pb=0,0");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let since = i64::try_from(now.as_nanos()).unwrap();
-    let tee = |port: &str| env.dir.path().join(format!("{port}.out"));
-    env.fake_modes = format!(
-        "pa=live:{since},tee:{}{pa};pb=live:{since},net:B,tee:{}{pb}",
-        tee("pa").display(),
-        tee("pb").display()
-    );
+    let since = now.as_nanos();
+    env.fake_modes = format!("pa=live:{since}{pa};pb=live:{since},net:B{pb}");
     for port in ["pa", "pb"] {
         env.set_sys(port, "card", AUTO);
     }
     let (mut server, mut c) = env.client();
-    // the table of both networks
-    let start = start_line(&["pa", "pb"]).replace(&table_b64(), &b64(&synth::table_bytes()));
-    let file = started_file(c.cmd(&start));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     thread::sleep(during);
-    let totals = c.stop(&file).totals;
+    let finished = c.stop(&capture);
 
-    let capture = env.capture(&file);
-    for (i, port) in ["pa", "pb"].into_iter().enumerate() {
-        let recorded = pcapng::read(&fs::read(tee(port)).unwrap()).unwrap();
-        let (got, want) = (
-            channel(&capture.channels[i]),
-            channel(&recorded.channels[0]),
-        );
-        assert!(!want.0.is_empty(), "{port}");
-        assert!(got == want, "{port}: {} of {}", got.0.len(), want.0.len());
+    for (port, net) in [("pa", "A"), ("pb", "B")] {
+        let recorded = env.frames(&capture, net).0.len() as u64;
+        assert_ne!(recorded, 0, "{port}");
+        assert_eq!(finished.frames[port], Some(recorded), "{port}");
     }
     let log = server.end_log();
     let place = |what: &str| {
@@ -63,49 +50,66 @@ fn captured(pa: &str, pb: &str, during: Duration) -> (Run, proto::Totals) {
             );
         }
     }
-    (
-        scope_file::open(&env.captures().join(&file)).unwrap(),
-        totals,
-    )
+    (env, capture, finished)
 }
 
-/// The keys of the warnings of `run`.
-fn warnings(run: &Run) -> Vec<&'static str> {
-    run.warnings.iter().map(|w| w.kind.key()).collect()
+/// The time, the VL and the SN of each frame of A and of B, from when both record until one has ended.
+fn while_both_record(run: &Run) -> [Vec<(i64, u16, u8)>; 2] {
+    let frames = [0, 1].map(|c| &run.channels[c].frames);
+    let from = frames.iter().map(|f| f[0].t_ns).max().unwrap();
+    let ends = frames.iter().map(|f| f[f.len() - 1].t_ns);
+    let common = from..=ends.min().unwrap();
+    frames.map(|f| {
+        let within = f.iter().filter(|f| common.contains(&f.t_ns));
+        within.map(|f| (f.t_ns, f.vl, f.sn)).collect()
+    })
 }
 
-/// Whichever network begins 1 s later or goes on 1 s longer: what the other one has alone is no
-/// missing copy.
+/// Whichever network begins 1 s later or goes on 1 s longer: while both record they have the same
+/// frames at the same times.
 #[test]
-fn networks_that_begin_and_end_at_different_times_miss_no_copy() {
+fn networks_that_begin_and_end_at_different_times_have_the_same_frames_between() {
     for (pa, pb) in [
         (",go_on_ms:0", ",setup_ms:1000,go_on_ms:1000"),
         (",setup_ms:1000,go_on_ms:1000", ""),
         (",go_on_ms:1000", ",setup_ms:1000"),
         (",setup_ms:1000", ",go_on_ms:1000"),
     ] {
-        let (run, totals) = captured(pa, pb, Duration::from_secs(1));
-        assert!(totals.failed.is_empty(), "{totals:?}");
-        assert_eq!(warnings(&run), [""; 0], "{pa} {pb}");
+        let (env, capture, finished) = captured(pa, pb, Duration::from_secs(1));
+        assert!(finished.failed.is_empty(), "{finished:?}");
+        let run = env.run(&capture, "A", &synth::table_bytes());
+        assert_eq!(run.facts, [], "{pa} {pb}");
+        let [a, b] = while_both_record(&run);
+        assert!(!a.is_empty() && a == b, "{pa} {pb}");
+        let all: usize = run.channels.iter().map(|c| c.frames.len()).sum();
+        assert!(all > a.len() + b.len(), "{pa} {pb}: they differ in time");
     }
 }
 
-/// A frame that B misses while both record is reported, and nothing else.
+/// A frame that B misses while both record is on A alone, and no other.
 #[test]
-fn a_frame_missing_inside_the_common_time_is_reported() {
+fn a_frame_missing_inside_the_common_time_is_on_the_other_network() {
     // B began before the start was answered, so it records for longer than 1 s after that
     let pb = ",setup_ms:1000,miss_ms:1000";
-    let (run, _) = captured("", pb, Duration::from_secs(2));
-    assert_eq!(warnings(&run), ["copy_missing"]);
+    let (env, capture, _) = captured("", pb, Duration::from_secs(2));
+    let run = env.run(&capture, "A", &synth::table_bytes());
+    let [mut a, b] = while_both_record(&run);
+    let missed = (0..b.len()).find(|&i| a[i] != b[i]).expect("a frame");
+    a.remove(missed);
+    assert!(a == b, "one frame at {missed}");
 }
 
 /// The recorder of A gives up: B goes on and ends whole, and the card of A waits for it.
 #[test]
 fn a_network_that_gives_up_leaves_the_other_whole() {
-    let (run, totals) = captured(",exit_after:200", ",drops:2", Duration::from_secs(2));
-    let failed: Vec<&String> = totals.failed.keys().collect();
+    let (env, capture, finished) = captured(",exit_after:200", ",drops:2", Duration::from_secs(2));
+    let failed: Vec<&String> = finished.failed.keys().collect();
     assert_eq!(failed, ["pa"]);
-    assert_eq!((totals.drops["pa"], totals.drops["pb"]), (None, Some(2)));
-    assert_eq!(totals.frames["pa"], 200);
+    assert_eq!(
+        (finished.drops["pa"], finished.drops["pb"]),
+        (None, Some(2))
+    );
+    assert_eq!(finished.frames["pa"], Some(200));
+    let run = env.run(&capture, "B", &synth::table_bytes());
     assert!(run.channels[1].frames.len() > 400);
 }

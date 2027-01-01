@@ -120,8 +120,8 @@ fn by_text(s: &[i64], bag_ms: i64, of: &Tolerances) -> Option<(usize, usize)> {
         let apart = i128::try_from(j - i).unwrap() * i128::from(bag_ms) * 1_000_000;
         step * (1_000_000_000 + 100_000) < apart * (1_000_000_000 - i128::from(of.t_ppb))
     };
-    let mut pairs = (0..s.len()).flat_map(|j| (0..j).map(move |i| (i, j)));
-    pairs.find(|&(i, j)| is_early(i, j))
+    let first = |j| (0..j).find(|&i| is_early(i, j)).map(|i| (i, j));
+    (0..s.len()).find_map(first)
 }
 
 /// Verifies TOR-TXCAP-091 at the ends of the range of a stamp (TOR-TXCAP-106).

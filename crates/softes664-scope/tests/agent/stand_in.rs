@@ -140,6 +140,13 @@ fn both_readers_give_the_same_frames_of_its_file() {
         .collect();
     assert_eq!(read, found.frames);
 
+    // readings of the clock at the begin, after every 100 frames and at the end
+    let readings = |file: &[u8]| {
+        let marker = b"softes664-clock/1 ";
+        file.windows(marker.len()).filter(|w| w == marker).count()
+    };
+    assert_eq!(readings(&ended.file), 1 + FRAMES / 100 + 1);
+
     // and they are those of the recording it plays
     let sent = scope_file::pcap::read(&fs::read(data("tx_100.pcap")).unwrap()).unwrap();
     assert_eq!(read.len(), FRAMES);

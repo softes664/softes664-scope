@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The offsets of the port clocks in the `stats` block: written and read back, and the time base
-//! and the copy skew of the run they give.
+//! of the run they give.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use scope_core::frame::{SRC_NET_AT, SRC_NET_B};
-use scope_core::model::{CopySkew, Net, RawChannel, Run, WarningKind};
+use scope_core::model::{Aligned, ClockOffset, Fact, FactKind, Net, RawChannel, Run};
 use scope_file::blocks::{self, BlockError, ClockOffsets, KIND_STATS, Stats, Tlv};
 use scope_file::pcapng::Writer;
 use scope_file::{open, synth, trio};
@@ -151,41 +151,73 @@ fn run_of(name: &str, ports: &[Port], clocks: impl Into<Option<ClockOffsets>>) -
     open(&captured(name, ports, clocks)).unwrap()
 }
 
-/// Every copy `max_ns` after its frame on A, `error_ns` either way.
-fn measured(max_ns: i64, error_ns: i64) -> CopySkew {
-    CopySkew::Measured {
-        channels: [0, 1],
-        error_ns,
-        pairs: FRAMES,
-        max_ns: Some(max_ns),
-    }
+/// How far each frame of B is behind that of A; the ports without frames do not count.
+fn apart(run: &Run) -> i64 {
+    let with_frames = run.channels.iter().filter(|c| !c.frames.is_empty());
+    let [a, b] = with_frames.collect::<Vec<_>>()[..] else {
+        panic!("not two ports with frames");
+    };
+    assert_eq!((a.frames.len(), b.frames.len()), (FRAMES, FRAMES));
+    let pairs = a.frames.iter().zip(&b.frames);
+    let mut apart = pairs.map(|(a, b)| b.t_ns - a.t_ns);
+    let first = apart.next().unwrap();
+    assert!(apart.all(|ns| ns == first), "not all {first} ns");
+    first
+}
+
+/// The offset and the error of each port clock of the file.
+fn read(name: &str, ports: &[Port], clocks: ClockOffsets) -> Vec<(i64, Option<i64>)> {
+    let source = scope_file::read(&captured(name, ports, clocks)).unwrap();
+    let of = |c: &RawChannel| {
+        c.clock.map(
+            |ClockOffset {
+                 offset_ns,
+                 error_ns,
+             }| (offset_ns, error_ns),
+        )
+    };
+    source.channels.iter().map(|c| of(c).unwrap()).collect()
+}
+
+/// Checks that `run` says nothing but that its clocks agree within `error_ns`.
+#[track_caller]
+fn assert_aligned(run: &Run, error_ns: Option<i64>) {
+    assert_eq!(run.facts, []);
+    assert_eq!(run.aligned, Some(Aligned { error_ns }));
 }
 
 #[test]
-fn the_same_offset_at_start_and_stop_gives_the_true_skew() {
+fn the_same_offset_at_start_and_stop_gives_the_true_distance() {
     let run = run_of("steady", &[A, B], offsets(&[0, AHEAD], &[0, AHEAD], 0));
-    assert_eq!(run.copy_skew, measured(DELAY, 0));
-    assert_eq!(run.warnings, []);
-    for c in &run.channels {
-        assert!(c.frames.iter().all(|f| f.copy_skew_ns == Some(DELAY)));
-    }
+    assert_eq!(apart(&run), DELAY);
+    assert_aligned(&run, Some(0));
 }
 
 #[test]
 fn a_drift_between_the_readings_gives_the_mean_and_half_of_it_as_error() {
     let clocks = offsets(&[0, AHEAD], &[0, AHEAD + 400], 300);
-    let run = run_of("drift", &[A, B], clocks);
-    assert_eq!(run.copy_skew, measured(DELAY - 200, 500));
+    assert_eq!(
+        apart(&run_of("drift", &[A, B], clocks.clone())),
+        DELAY - 200
+    );
+    assert_eq!(
+        read("drift_read", &[A, B], clocks),
+        [(0, Some(0)), (AHEAD + 200, Some(500))]
+    );
     // an odd drift, downwards: its half is rounded up
     let clocks = offsets(&[0, AHEAD], &[0, AHEAD - 401], 300);
-    let run = run_of("drift_odd", &[A, B], clocks);
-    assert_eq!(run.copy_skew, measured(DELAY + 200, 501));
+    assert_eq!(
+        apart(&run_of("drift_odd", &[A, B], clocks.clone())),
+        DELAY + 200
+    );
+    assert_eq!(
+        read("odd_read", &[A, B], clocks),
+        [(0, Some(0)), (AHEAD - 200, Some(501))]
+    );
 }
 
 #[test]
-fn the_error_counts_once_for_each_port_that_is_not_interface_0() {
-    let run = run_of("with_0", &[A, B], offsets(&[0, AHEAD], &[0, AHEAD], 300));
-    assert_eq!(run.copy_skew, measured(DELAY, 300));
+fn the_offsets_of_two_ports_that_are_not_interface_0_count_both() {
     // interface 0 has no frame: the copies are on interfaces 1 and 2
     let idle = (Net::A, 0, false);
     let of_three = [0, 70_000, AHEAD];
@@ -194,54 +226,37 @@ fn the_error_counts_once_for_each_port_that_is_not_interface_0() {
         &[idle, (Net::A, 70_000, true), B],
         offsets(&of_three, &of_three, 300),
     );
-    let on_1_and_2 = CopySkew::Measured {
-        channels: [1, 2],
-        error_ns: 600,
-        pairs: FRAMES,
-        max_ns: Some(DELAY),
-    };
-    assert_eq!(run.copy_skew, on_1_and_2);
+    assert_eq!((apart(&run), run.facts), (DELAY, vec![]));
 }
 
 #[test]
 fn interface_0_has_no_offset_whatever_its_list_entry() {
     let clocks = offsets(&[900, AHEAD], &[90_000, AHEAD], 300);
-    let run = run_of("first_not_0", &[A, B], clocks);
-    assert_eq!(run.copy_skew, measured(DELAY, 300));
-}
-
-/// The errors of the `ClockOffsetUnusable` warnings.
-fn unusable(run: &Run) -> Vec<i64> {
-    run.warnings
-        .iter()
-        .filter_map(|w| match w.kind {
-            WarningKind::ClockOffsetUnusable { error_ns } => Some(error_ns),
-            _ => None,
-        })
-        .collect()
+    assert_eq!(
+        apart(&run_of("first_not_0", &[A, B], clocks.clone())),
+        DELAY
+    );
+    assert_eq!(
+        read("first_read", &[A, B], clocks),
+        [(0, Some(0)), (AHEAD, Some(300))]
+    );
 }
 
 #[test]
-fn an_error_above_10_us_makes_the_offsets_unusable() {
+fn an_offset_is_used_whatever_its_error() {
     let same = [0, AHEAD];
-    let run = run_of("error_at_limit", &[A, B], offsets(&same, &same, 10_000));
-    assert_eq!(run.copy_skew, measured(DELAY, 10_000));
-    assert_eq!(unusable(&run), []);
-
-    let run = run_of("error_over_limit", &[A, B], offsets(&same, &same, 10_001));
-    assert_eq!(run.copy_skew, CopySkew::NoClocks);
-    assert_eq!(unusable(&run), [10_001]);
+    let run = run_of("large_error", &[A, B], offsets(&same, &same, 70_000_000));
+    assert_eq!(apart(&run), DELAY);
+    assert_aligned(&run, Some(70_000_000));
     // half the drift counts too
     let drifted = offsets(&same, &[0, AHEAD + 20_000], 1);
-    let run = run_of("drift_over_limit", &[A, B], drifted);
-    assert_eq!(run.copy_skew, CopySkew::NoClocks);
-    assert_eq!(unusable(&run), [10_001]);
+    let run = run_of("large_drift", &[A, B], drifted);
+    assert_eq!(apart(&run), DELAY - 10_000);
+    assert_aligned(&run, Some(10_001));
 }
 
 #[test]
-fn one_unusable_offset_leaves_every_port_on_its_own_clock() {
-    // the reading of an idle port is bad, the last one or one before a good one: one warning with
-    // the largest error
+fn the_largest_error_of_the_ports_is_told() {
     let idle = (Net::B, 0, false);
     let (good, bad) = ((AHEAD, AHEAD + 2), (0, 50_000));
     for (name, ports, [second, third]) in [
@@ -250,45 +265,44 @@ fn one_unusable_offset_leaves_every_port_on_its_own_clock() {
     ] {
         let clocks = offsets(&[0, second.0, third.0], &[0, second.1, third.1], 100);
         let run = run_of(name, &ports, clocks);
-        assert_eq!(unusable(&run), [25_100], "{name}");
-        assert_eq!(run.copy_skew, CopySkew::NoClocks, "{name}");
-        // B's frames keep their own stamps
-        let mut with_frames = run.channels.iter().filter_map(|c| c.frames.first());
-        let (a, b) = (with_frames.next().unwrap(), with_frames.next().unwrap());
-        assert_eq!(b.t_ns - a.t_ns, DELAY + AHEAD, "{name}");
+        assert_aligned(&run, Some(25_100));
+        assert_eq!(apart(&run), DELAY - 1, "{name}");
     }
 }
 
 #[test]
 fn offsets_at_the_ends_of_the_range_do_not_overflow() {
+    // the mean of the two, rounded towards the first; the error is too large for a number
     let extreme = [
-        ("min_max", i64::MIN, i64::MAX, 0, i64::MAX),
-        ("max_min", i64::MAX, i64::MIN, 300, i64::MAX),
-        ("error_max", AHEAD, AHEAD, u64::MAX, i64::MAX),
+        ("min_max", i64::MIN, i64::MAX, 0, -1),
+        ("max_min", i64::MAX, i64::MIN, 300, 0),
+        ("error_max", AHEAD, AHEAD, u64::MAX, AHEAD),
+        ("error_past_i64", AHEAD, AHEAD, 1 << 63, AHEAD),
     ];
-    for (name, start, stop, error, largest) in extreme {
-        let run = run_of(name, &[A, B], offsets(&[0, start], &[0, stop], error));
-        assert_eq!(run.copy_skew, CopySkew::NoClocks, "{name}");
-        assert_eq!(unusable(&run), [largest], "{name}");
+    for (name, start, stop, error, offset) in extreme {
+        let clocks = offsets(&[0, start], &[0, stop], error);
+        let of_b = read(&format!("{name}_read"), &[A, B], clocks.clone())[1];
+        assert_eq!(of_b, (offset, None), "{name}");
+        let run = run_of(name, &[A, B], clocks);
+        assert_eq!(apart(&run), DELAY + AHEAD - offset, "{name}");
+        assert_aligned(&run, None);
     }
-    // read twice the same: usable, and the stamps it moves out of range are left out
+    let largest = offsets(&[0, AHEAD], &[0, AHEAD], i64::MAX.unsigned_abs());
+    assert_aligned(&run_of("error_max_i64", &[A, B], largest), Some(i64::MAX));
+    // an offset that moves the stamps out of range counts as not recorded
     for (name, offset) in [("max", i64::MAX), ("min", i64::MIN)] {
         let run = run_of(name, &[A, B], offsets(&[0, offset], &[0, offset], 0));
-        assert_eq!(unusable(&run), [], "{name}");
-        assert!(
-            run.warnings
-                .iter()
-                .any(|w| w.kind == WarningKind::StampsDropped { n: FRAMES as u64 }),
-            "{name}"
-        );
+        assert_eq!(run.facts, [Fact::of_run(FactKind::ClocksApart)], "{name}");
+        assert_eq!(run.aligned, None, "{name}");
+        assert_eq!(apart(&run), DELAY + AHEAD, "{name}");
     }
 }
 
 #[test]
 fn lists_of_another_length_than_the_interfaces_are_not_recorded() {
     let without = run_of("no_tags", &[A, B], None);
-    assert_eq!(without.copy_skew, CopySkew::NoClocks);
-    assert_eq!(unusable(&without), []);
+    assert_eq!(without.facts, [Fact::of_run(FactKind::ClocksApart)]);
+    assert_eq!(without.aligned, None);
     let (two, three) = ([0, AHEAD], [0, AHEAD, 0]);
     for (name, start, stop) in [
         ("short_start", &two[..1], &two[..]),
@@ -298,7 +312,7 @@ fn lists_of_another_length_than_the_interfaces_are_not_recorded() {
         ("long_both", &three[..], &three[..]),
         ("empty", &[][..], &[][..]),
     ] {
-        // even an error over the limit gives no warning
+        // nor is the error told
         let mut run = run_of(name, &[A, B], offsets(start, stop, 20_000));
         run.table_file.clone_from(&without.table_file);
         assert_eq!(run, without, "{name}");

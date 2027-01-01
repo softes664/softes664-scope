@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Error cases: bad commands, refused ports, tables and names, failed starts, a closed
+//! Error cases: bad commands, refused ports and names, failed starts, a closed
 //! stderr during a capture, and the confinement of fetch and delete.
 
 use super::*;
@@ -10,7 +10,11 @@ use super::*;
 fn unknown_command_and_bad_lines_keep_the_agent_up() {
     let env = Env::new("");
     let (_server, mut a) = env.client();
-    error_msg(a.cmd(r#"{"cmd":"reboot"}"#), "reboot");
+    // the tables are the client's
+    for cmd in ["reboot", "tables", "table"] {
+        let msg = error_msg(a.cmd(&format!(r#"{{"cmd":"{cmd}"}}"#)), cmd);
+        assert_eq!(msg, format!("unknown command `{cmd}`"));
+    }
     error_msg(a.cmd("not json"), "");
     error_msg(a.cmd(&stop_line(OTHER)), "stop");
     assert!(matches!(a.cmd(r#"{"cmd":"hello"}"#), Event::Hello { .. }));
@@ -55,19 +59,17 @@ fn a_start_names_the_port_that_cannot_record() {
 fn other_refusals_of_a_start_name_no_port() {
     let env = Env::new("cap0=idle;pa=abort_first:no");
     let (_server, mut a) = env.client();
-    let table = start_line(&["pa"]).replace(&table_b64(), "AAAA");
     for line in [
         start_line(&["nope"]),
         start_line(&["pa", "pa"]),
         start_line(&["pa", "cap0"]),
         start_at(&["pa"], 1000),
-        table,
         // its recorder stopped, it did not refuse
         start_line(&["pa"]),
     ] {
         assert_eq!(refused_port(a.cmd(&line)), None, "{line}");
     }
-    started_file(a.cmd(&start_line(&["cap0"])));
+    started(a.cmd(&start_line(&["cap0"])));
     assert_eq!(
         refused_port(a.cmd(&start_line(&["cap0"]))),
         None,
@@ -78,7 +80,7 @@ fn other_refusals_of_a_start_name_no_port() {
 }
 
 #[test]
-fn failed_starts_remove_the_partial_file() {
+fn failed_starts_leave_no_file() {
     for (mode, why) in [
         ("refuse:busy", "the recorder refused: busy"),
         ("abort_first:no", "the recorder stopped: no"),
@@ -108,49 +110,54 @@ fn a_recorder_that_does_not_begin_times_out_after_ten_seconds() {
     assert!(env.files().is_empty(), "{:?}", env.files());
 }
 
+/// Also within one second, by which captures are named.
 #[test]
 fn quick_captures_get_different_names() {
     let env = Env::new("cap0=idle");
     let (_server, mut a) = env.client();
-    let first = started_file(a.cmd(&start_line(&["cap0"])));
-    a.stop(&first);
-    let before = fs::read(env.captures().join(&first)).unwrap();
-    let second = started_file(a.cmd(&start_line(&["cap0"])));
-    a.stop(&second);
-    assert_ne!(first, second);
-    assert_eq!(fs::read(env.captures().join(&first)).unwrap(), before);
-    assert_eq!(env.files().len(), 2);
+    until("two captures in one second", || {
+        let first = started(a.cmd(&start_line(&["cap0"])));
+        a.stop(&first);
+        let recording = env.captures().join(name_of(&first, "A", ""));
+        let before = fs::read(&recording).unwrap();
+        let second = started(a.cmd(&start_line(&["cap0"])));
+        a.stop(&second);
+        assert_eq!(fs::read(&recording).unwrap(), before);
+        for capture in [&first, &second] {
+            for name in files_of(capture, &["A"]) {
+                assert!(env.files().contains(&name), "{name}");
+            }
+        }
+        (second == format!("{first}-2")).then_some(())
+    });
 }
 
 #[test]
 fn port_exit_during_capture_is_an_error_of_the_capture() {
     let env = Env::new("cap0=exit_after:1000");
     let (_server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["cap0"])));
+    let capture = started(a.cmd(&start_line(&["cap0"])));
     let msg = a.error();
     assert!(
         msg.starts_with("port cap0: the recorder stopped: "),
         "{msg}"
     );
-    let proto::Totals { frames, drops, .. } = a.stop(&file).totals;
-    assert_eq!(frames["cap0"], 1000);
+    let Finished { frames, drops, .. } = a.stop(&capture);
+    assert_eq!(frames["cap0"], Some(1000));
     assert_eq!(drops["cap0"], None);
-    let path = env.captures().join(&file);
-    let cap = pcapng::read(&fs::read(&path).unwrap()).unwrap();
-    let stats = cap.stats.unwrap();
-    assert_eq!(stats.frames, [1000]);
-    assert!(stats.drops.is_empty(), "drops unknown → no drops tag");
-    assert_eq!(
-        scope_file::open(&path).unwrap().channels[0].frames.len(),
-        1000
-    );
+    assert_eq!(env.frames(&capture, "A").0.len(), 1000);
+    let files = [
+        name_of(&capture, "A", ".failed"),
+        proto::note_name(&capture),
+    ];
+    assert_eq!(env.files(), files);
 }
 
 /// Whoever read the agent's stderr is gone. Its own log lines then fail to write; it must still
-/// finish the file, with the drops of the recorder's totals.
+/// finish the capture, the recorder with its totals.
 #[test]
-fn stderr_closed_mid_capture_still_finishes_the_file() {
-    let env = Env::new("cap0=idle,drops:4");
+fn stderr_closed_mid_capture_still_finishes_it() {
+    let env = Env::new("cap0=idle");
     let group = Group::new();
     let mut child = group.spawn(&mut env.server_command(&env.socket())).unwrap();
     let mut err = BufReader::new(child.stderr.take().unwrap());
@@ -162,75 +169,72 @@ fn stderr_closed_mid_capture_still_finishes_the_file() {
     }
     drop(err);
     let mut a = server.connect();
-    let file = started_file(a.cmd(&start_line(&["cap0"])));
+    let capture = started(a.cmd(&start_line(&["cap0"])));
     assert_eq!(server.terminate().code(), Some(0));
-    let stats = env.capture(&file).stats.expect("stats block written");
-    assert_eq!(stats.drops, [4], "the recorder's totals were read");
-}
-
-#[test]
-fn bad_tables_are_refused() {
-    let env = Env::new("cap0=idle");
-    let mut old = fs::read(data("tx_100.table.bin")).unwrap();
-    old[5] = 3; // version 3
-    let (_server, mut a) = env.client();
-    for (table, why) in [
-        (b64(&old), "version 3"),
-        ("AAEC".into(), "not a configuration table"),
-        ("%%%".into(), "base64"),
-    ] {
-        let line =
-            format!(r#"{{"cmd":"start","ports":["cap0"],"table_b64":"{table}","speed_mbps":100}}"#);
-        let msg = error_msg(a.cmd(&line), "start");
-        assert!(msg.contains(why), "{table}: {msg}");
-    }
-    assert!(env.files().is_empty(), "{:?}", env.files());
-}
-
-#[test]
-fn zero_periods_is_refused() {
-    let env = Env::new("cap0=idle");
-    let (_server, mut a) = env.client();
-    let line = format!(
-        r#"{{"cmd":"start","ports":["cap0"],"table_b64":"{}","speed_mbps":100,"periods":0}}"#,
-        table_b64()
-    );
-    let msg = error_msg(a.cmd(&line), "start");
-    assert!(msg.contains("periods"), "{msg}");
-    assert!(env.files().is_empty(), "{:?}", env.files());
+    assert!(finished(&env, &capture), "{:?}", env.files());
+    assert_eq!(env.note(&capture).ports[0].failed, None);
 }
 
 #[test]
 fn fetch_and_delete_are_confined() {
     let env = Env::new("cap0=idle");
     fs::create_dir_all(env.captures()).unwrap();
-    let old = "20260101T000000Z-old.scope.pcapng";
+    let old = "20260101T000000Z-old-A.pcapng";
     fs::write(env.captures().join(old), b"old capture").unwrap();
-    fs::write(env.home().join("x.scope.pcapng"), b"outside").unwrap();
+    fs::write(env.home().join("x-A.pcapng"), b"outside").unwrap();
     let (_server, mut a) = env.client();
     for name in [
-        "../x.scope.pcapng",
+        "../x-A.pcapng",
         "../x",
         "/etc/passwd",
         "",
-        "x.pcap",
-        "missing.scope.pcapng",
+        "missing-A.pcapng",
     ] {
-        for cmd in ["fetch", "delete"] {
-            let line = format!(r#"{{"cmd":"{cmd}","file":"{name}"}}"#);
+        for (cmd, line) in [("fetch", fetch_line(name)), ("delete", delete_line(name))] {
             error_msg(a.cmd(&line), cmd);
         }
     }
-    assert!(env.home().join("x.scope.pcapng").exists());
+    assert!(env.home().join("x-A.pcapng").exists());
 
-    let running = started_file(a.cmd(&start_line(&["cap0"])));
-    for cmd in ["fetch", "delete"] {
-        let line = format!(r#"{{"cmd":"{cmd}","file":"{running}"}}"#);
+    let running = started(a.cmd(&start_line(&["cap0"])));
+    let name = name_of(&running, "A", "");
+    for (cmd, line) in [("fetch", fetch_line(&name)), ("delete", delete_line(&name))] {
         let msg = error_msg(a.cmd(&line), cmd);
-        assert!(msg.contains("running capture's file"), "{cmd}: {msg}");
+        assert_eq!(msg, proto::no_such_file(&name), "{cmd}");
     }
-    assert!(env.captures().join(&running).exists());
     a.stop(&running);
+    assert!(finished(&env, &running));
 
     assert_eq!(a.fetch(old), b"old capture");
+}
+
+/// Those of an older agent, the viewer's file and the classic pcaps, are none of this one's.
+#[test]
+fn names_outside_the_rule_are_refused() {
+    let env = Env::new("cap0=idle");
+    fs::create_dir_all(env.captures()).unwrap();
+    let names = [
+        "-A.pcapng",
+        ".x-A.pcapng",
+        "x-A.pcap",
+        "x-A.pcapng.failed.failed",
+        "x-C.pcapng",
+        "x.pcapng",
+        "x.scope.pcapng",
+    ];
+    for name in names {
+        fs::write(env.captures().join(name), b"x").unwrap();
+    }
+    let (_server, mut a) = env.client();
+    assert_eq!(
+        a.cmd(r#"{"cmd":"files"}"#),
+        Event::Files { files: Vec::new() }
+    );
+    for name in names.into_iter().chain(["../x-A.pcapng"]) {
+        for (cmd, line) in [("fetch", fetch_line(name)), ("delete", delete_line(name))] {
+            let msg = error_msg(a.cmd(&line), cmd);
+            assert!(msg.contains("bad file name"), "{cmd} {name}: {msg}");
+        }
+    }
+    assert_eq!(env.files(), names);
 }

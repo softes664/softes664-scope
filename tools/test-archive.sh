@@ -61,9 +61,10 @@ mkdir -p "$repo/tools" "$repo/tests/data" "$tmp/bin"
 cp "$root"/tools/{archive.sh,check-archive.sh,build-agent.sh,archive-readme.txt,about.toml,about.hbs} "$repo/tools/"
 cp "$root"/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.md} "$repo/"
 cp -R "$root/packaging" "$repo/"
-: >"$repo/tests/data/sabre_tx100.scope.pcapng"
+cp -R "$root/tests/data/sample" "$repo/tests/data/"
 # Builds shell scripts in place of the programs. Their second line is what the stand-in for `file`
-# says of them; one built without remapped paths names a home path.
+# says of them; one built without remapped paths names a home path. They answer as the programs do on
+# the arguments that check-archive.sh gives, and end with 64 on others.
 cat >"$tmp/bin/cargo" <<'STANDIN'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -99,17 +100,43 @@ build | zigbuild)
         cat >>"$program" <<'PROGRAM'
 case $* in
 --version) echo "softes664-scope 9.8.7" ;;
-"info "*) [ -f "$2" ] ;;
+"info "*/FS-04-A.pcapng)
+    name=${2%-A.pcapng}
+    [ -f "$2" ] && sed -n 's/^ *"end_system": "\(.*\)",$/end system: \1/p' "$name.capture.json"
+    for run in A B AB; do
+        [ ! -f "$name-$run.result.txt" ] || echo "result $run: $(tail -n 1 "$name-$run.result.txt")"
+    done ;;
 "agent --check --config agent.example.toml --recorder softes664-capture-agent --recorder-config capture-recorder.conf")
     [ -f agent.example.toml ] && [ -f softes664-capture-agent ] && [ -f capture-recorder.conf ] ;;
 *) exit 64 ;;
 esac
 PROGRAM
         ;;
-    scope-analyze) printf 'echo "tool 0.1.0"\necho "ERROR no options"\nexit 2\n' >>"$program" ;;
+    scope-analyze)
+        cat >>"$program" <<'PROGRAM'
+echo "tool 0.1.0"
+[ $# -ne 0 ] || { echo "ERROR no options"; exit 2; }
+for result; do :; done
+name=${result%/*}/FS-04
+case $* in
+"--table $name.table.bin --capture $name-A.pcapng --net A --result $name-A.result.txt") verdict=FAIL ;;
+"--table $name.table.bin --capture $name-B.pcapng --net B --result $name-B.result.txt") verdict=FAIL ;;
+"--table $name.table.bin --capture-a $name-A.pcapng --capture-b $name-B.pcapng --result $name-AB.result.txt") verdict=PASS ;;
+*) exit 64 ;;
+esac
+[ $verdict = PASS ] || echo "reason failure TIME-016 TOR-TXCAP-149 entry 1 1 49" >"$result"
+echo $verdict >>"$result"
+echo $verdict
+[ $verdict = PASS ]
+PROGRAM
+        ;;
     softes664-capture-agent)
         printf 'echo "softes664-capture-agent 0.1.0: refused: no options" >&2\nexit 2\n' >>"$program"
         ;;
+    softes664-traffic-sender)
+        printf '[ "$*" = --version ] || exit 64\necho "softes664-traffic-sender 0.1.0"\n' >>"$program"
+        ;;
+    scope-traffic) printf '[ "$*" = --version ] || exit 64\necho "scope-traffic 0.1.0"\n' >>"$program" ;;
     esac
     ;;
 esac
@@ -189,10 +216,16 @@ refused "a damaged sum" "is not the sum in SHA256SUMS-$m" $m "$archive"
 
 altered $m "rm capture-recorder.conf"
 refused "a missing file" "missing: capture-recorder.conf" $m "$archive"
+altered $m "rm install-traffic-sender.sh"
+refused "a program without its install script" "missing: install-traffic-sender.sh" $m "$archive"
+altered $m "rm scope-traffic"
+refused "an archive without the traffic generator" "missing: scope-traffic" $m "$archive"
 altered linux-x86_64 "cp scope-analyze softes664-capture-agent"
 refused "a file too many" "not expected: softes664-capture-agent" linux-x86_64 "$archive"
 altered $m "chmod 644 scope-analyze"
 refused "a wrong mode" "mode or owner: -rw-r--r--" $m "$archive"
+altered $m "chmod 644 install-traffic-sender.sh"
+refused "a script that cannot be started" "mode or owner: -rw-r--r--" $m "$archive"
 if [ "$(id -u)" -eq 0 ]; then
     echo "skip: another owner (the tests run as root)"
 else
@@ -208,6 +241,8 @@ altered macos-arm64 "echo '# /$home/someone/src/main.rs' >>scope-analyze"
 refused "a home path" "scope-analyze names a home path" macos-arm64 "$archive"
 altered $m "echo card=8086:0000 >>capture-recorder.conf"
 refused "another capture-recorder.conf" "capture-recorder.conf is not that of packaging/capture-recorder.conf" $m "$archive"
+altered $m "echo NoNewPrivileges=no >>softes664-traffic-sender@.service"
+refused "another unit" "softes664-traffic-sender@.service is not that of packaging/" $m "$archive"
 check sparc "$archive"
 if [ "$status" -eq 2 ] && [[ $out == *"unknown platform"* ]]; then
     pass "unknown platform: usage error"
@@ -220,6 +255,20 @@ altered $m "sed -i.old 's/exit 2/exit 0/' softes664-capture-agent; rm ./*.old"
 refused "a recorder that ends with 0" "softes664-capture-agent without arguments: status 0" --run $m "$archive"
 altered $m "sed -i.old 's/exit 2/exit 0/' scope-analyze; rm ./*.old"
 refused "an analyzer that ends with 0" "scope-analyze without arguments: status 0" --run $m "$archive"
+altered $m "sed -i.old 's/exit 64/exit 1/; s/--version/--other/' softes664-traffic-sender; rm ./*.old"
+refused "a sender without a version" "softes664-traffic-sender --version: status 1" --run $m "$archive"
+altered $m "sed -i.old 's/exit 64/exit 1/; s/--version/--other/' scope-traffic; rm ./*.old"
+refused "a generator without a version" "scope-traffic --version: status 1" --run $m "$archive"
+altered $m "sed -i.old '/--net A/s/FAIL/PASS/' scope-analyze; rm ./*.old"
+refused "an analyzer that passes network A" "scope-analyze on the sample, A: status 0, PASS" --run $m "$archive"
+altered $m "sed -i.old '/--net B/s/FAIL/PASS/' scope-analyze; rm ./*.old"
+refused "an analyzer that passes network B" "scope-analyze on the sample, B: status 0, PASS" --run $m "$archive"
+altered $m "sed -i.old '/--capture-a/s/PASS/FAIL/' scope-analyze; rm ./*.old"
+refused "an analyzer that fails the comparison" "scope-analyze on the sample, AB: status 1, FAIL" --run $m "$archive"
+altered $m "sed -i.old 's/TIME-016/TIME-013/' scope-analyze; rm ./*.old"
+refused "an analyzer that misses the missing frame" "does not name the missing frame" --run $m "$archive"
+altered $m "sed -i.old 's/end system:/host:/' softes664-scope; rm ./*.old"
+refused "a program that does not read the note" "does not say 'end system: FS-04'" --run $m "$archive"
 altered $m "sed -i.old 's/9.8.7/9.8.6/' softes664-scope; rm ./*.old"
 refused "another version" "softes664-scope --version: status 0, softes664-scope 9.8.6" --run $m "$archive"
 altered $m "sed -i.old 's/\"agent --check/\"agent --other/' softes664-scope; rm ./*.old"

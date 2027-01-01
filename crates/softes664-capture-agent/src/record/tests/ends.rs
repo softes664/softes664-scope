@@ -134,7 +134,7 @@ fn a_carrier_absent_at_the_end_aborts() {
 
 /// TVP-CAPAG-036: a loss in a hold, (a) with frames and (b) without.
 ///
-/// Verifies: TOR-CAPAG-004 (holds), TOR-CAPAG-027 (fails)
+/// Verifies: TOR-CAPAG-004 (holds), TOR-CAPAG-046 (fails)
 #[test]
 fn a_loss_found_too_late_aborts() {
     for traffic in [true, false] {
@@ -318,37 +318,33 @@ fn a_step_of_the_clock_above_the_limit_aborts_in_the_window_and_at_the_end() {
     }
 }
 
-/// The mark is of a frame, which the line names and the file does not hold; the totals are of none.
+/// The totals, of which the end read alone can raise that of the losses so far: a pass takes one loss.
 ///
 /// Verifies: TOR-CAPAG-031 (fails), TOR-CAPAG-004 (holds)
 #[test]
 fn numbers_above_32_bits_abort() {
-    let losses: Change = |host| host.card.losses += 1 << 32;
-    let run_of = |event: Event, frame_after: bool| {
+    let stop = READY + 6 * S;
+    let host = || {
         let mut host = Host::new();
         send(&mut host, READY, MS, &k1s(0..10));
-        host.at(READY + S, event);
-        if frame_after {
-            host.at(READY + 2 * S, Event::Frame(k1(10)));
-        }
-        host.at(READY + 4 * S, Event::Stop);
-        record(host)
+        host.at(stop, Event::Stop);
+        host
     };
-    let marked = run_of(Event::Change(losses), true);
-    assert!(marked.ended_before_the_stop());
-    let capture = marked.aborted(&["losses before frame 11,", "4294967296"]);
-    capture.assert_frames(&k1s(0..10));
-    let of_the_totals = |event: Event, words: &[&str]| {
-        let run = run_of(event, false);
-        run.aborted(words).assert_frames(&k1s(0..10));
+    let mut lost = host();
+    let losses: Change = |host| host.card.losses += 1 << 32;
+    lost.at(stop + 500 * MS, Event::Change(losses));
+    let mut damaged = host();
+    let damage = Counts {
+        errors: 1 << 32,
+        ..Counts::default()
+    };
+    cut(&mut damaged, READY + S, S, damage);
+    for (host, words) in [(lost, "number of losses,"), (damaged, "damaged frames")] {
+        let run = record(host);
+        let capture = run.aborted(&[words, "4294967296"]);
+        capture.assert_frames(&k1s(0..10));
         assert!(!run.end.line().unwrap().contains("frame 1"));
-    };
-    of_the_totals(Event::Change(losses), &["number of losses,", "4294967296"]);
-    let damage: Change = |host| {
-        host.card.losses += 1;
-        host.card.waiting.errors += 1 << 32;
-    };
-    of_the_totals(Event::Change(damage), &["damaged frames", "4294967296"]);
+    }
 }
 
 /// Verifies: TOR-CAPAG-003 (holds), TOR-CAPAG-005 (fails)

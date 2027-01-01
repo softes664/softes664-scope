@@ -26,8 +26,9 @@ use super::pauses::{Passed, Pauses, Placement, passed_unplaced};
 mod payload;
 mod ports;
 
-pub(super) use payload::{checksum_holds, payload};
-pub(crate) use ports::Ports;
+pub(super) use payload::{checksum, payload};
+pub(super) use ports::source;
+pub(crate) use ports::{Named, Ports};
 
 /// Bytes of the two UDP ports, which begin the UDP header.
 const UDP_PORTS: usize = 4;
@@ -264,6 +265,15 @@ impl Datagrams {
     /// The bytes ES frame `frame` holds of its datagram; `None` for a frame in none.
     pub fn part(&self, frame: usize) -> Option<Part> {
         Some(self.member(frame)?.part)
+    }
+
+    /// The first fragment of the datagram `datagram` and the number of its fragments up to ES frame
+    /// `until`, one of them.
+    pub fn head(&self, datagram: usize, until: usize) -> Option<(usize, usize)> {
+        let frames = &self.list.get(datagram)?.frames;
+        // The frames lie in file order.
+        let count = frames.partition_point(|&frame| frame <= until);
+        Some((*frames.first()?, count))
     }
 
     /// The fragment before ES frame `frame` in its datagram and the byte where it ends; `None` for

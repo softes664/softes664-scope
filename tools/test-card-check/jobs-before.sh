@@ -199,6 +199,6 @@ job_schedules() {
     "$SCOPE_TEST_EXAMPLES/gen_scenario" "$root/tools/sender/card-check.toml" CC-S \
         "$tmp/short" >/dev/null
     check "the names of the schedule files are gen_scenario's" eval \
-        '[ -s "$tmp/short/CC-S.A.sch" ] && [ -s "$tmp/short/CC-S.B.sch" ] &&
-            [ -s "$tmp/short/CC-S.scope.pcapng" ]'
+        '[ "$(cd "$tmp/short" && echo *)" == "CC-S-A.pcapng CC-S-B.pcapng CC-S.A.sch CC-S.B.sch\
+ CC-S.capture.json CC-S.table.bin" ]'
 }

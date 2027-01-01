@@ -2,20 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! Opening a run: the trio and its packed file give the same run; missing table or console,
-//! a cut last period, bad files; a capture of another program (`plain.rs`).
+//! a cut last period, bad files; a capture of another program (`plain.rs`);
+//! the facts of a run (`facts.rs`); a traffic file (`traffic.rs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use scope_core::model::{IfaceStats, LbSource, Meta, Net, Run, RunStats, Warning, WarningKind};
+use scope_core::model::{Fact, FactKind, IfaceStats, LbSource, Meta, Net, Run, RunStats};
 use scope_file::blocks::Stats;
 use scope_file::pcapng::Writer;
 use scope_file::{OpenErrorKind, open, trio};
 
+mod facts;
 mod plain;
+mod traffic;
 
-/// The warning of every trio: a pcap does not count lost frames.
-const NO_COUNTS: WarningKind = WarningKind::DropsUnknown { partly: false };
+/// The fact of every trio: a pcap does not count lost frames.
+const NO_COUNTS: FactKind = FactKind::DropsUnknown { partly: false };
 
 /// `tests/data` of the repo.
 fn data() -> PathBuf {
@@ -61,9 +64,9 @@ fn same(mut run: Run) -> Run {
     run
 }
 
-/// Kinds of the run-level warnings, in order.
-fn run_warnings(run: &Run) -> Vec<WarningKind> {
-    run.warnings
+/// Kinds of the facts of the whole run, in order.
+fn run_facts(run: &Run) -> Vec<FactKind> {
+    run.facts
         .iter()
         .filter(|w| w.net.is_none())
         .map(|w| w.kind)
@@ -132,7 +135,7 @@ fn run_folder_layout_gives_the_trio_run() {
     let src = trio::read(&pcap, None, None).unwrap();
     assert_eq!(src.console_file, Some(dir.join("tx_100.bin.log")));
     let run = open(&pcap).unwrap();
-    assert_eq!(run.warnings, [Warning::run(NO_COUNTS)]);
+    assert_eq!(run.facts, [Fact::of_run(NO_COUNTS)]);
     assert_eq!(
         run.table_file.as_deref(),
         Some(dir.join("tables/tx_100.bin").as_path())
@@ -147,8 +150,8 @@ fn run_folder_layout_without_table_or_log_warns() {
     let pcap = copy_run_folder_case(&dir, false, true);
     assert_eq!(trio::find_table(&pcap), trio::table_path(&pcap));
     assert_eq!(
-        run_warnings(&open(&pcap).unwrap()),
-        [WarningKind::NoTable, NO_COUNTS]
+        run_facts(&open(&pcap).unwrap()),
+        [FactKind::NoTable, NO_COUNTS]
     );
 
     let dir = scratch("run_folder_no_log");
@@ -158,8 +161,8 @@ fn run_folder_layout_without_table_or_log_warns() {
     assert_eq!(trio::find_console(&pcap), trio::console_path(&pcap));
     assert_eq!(trio::read(&pcap, None, None).unwrap().console_file, None);
     assert_eq!(
-        run_warnings(&open(&pcap).unwrap()),
-        [WarningKind::NoConsole, NO_COUNTS]
+        run_facts(&open(&pcap).unwrap()),
+        [FactKind::NoConsole, NO_COUNTS]
     );
 }
 
@@ -183,7 +186,7 @@ fn old_trio_names_win_over_the_run_folder_layout() {
     assert_eq!(trio::find_table(&pcap), dir.join("tx_100.table.bin"));
     assert_eq!(trio::find_console(&pcap), dir.join("tx_100.console.log"));
     let run = open(&pcap).unwrap();
-    assert_eq!(run.warnings, [Warning::run(NO_COUNTS)]);
+    assert_eq!(run.facts, [Fact::of_run(NO_COUNTS)]);
 }
 
 #[test]
@@ -197,13 +200,8 @@ fn old_trio_never_takes_run_folder_names() {
     assert_eq!(trio::find_table(&pcap), trio::table_path(&pcap));
     assert_eq!(trio::find_console(&pcap), trio::console_path(&pcap));
     assert_eq!(
-        run_warnings(&open(&pcap).unwrap()),
-        [
-            WarningKind::NoTable,
-            WarningKind::NoConsole,
-            NO_COUNTS,
-            WarningKind::SpeedUnknown
-        ]
+        run_facts(&open(&pcap).unwrap()),
+        [FactKind::NoTable, FactKind::NoConsole, NO_COUNTS]
     );
 }
 
@@ -234,7 +232,7 @@ fn table_and_log_are_found_each_in_its_own_layout() {
     assert_eq!(trio::find_table(&pcap), dir.join("tx_100.table.bin"));
     assert_eq!(trio::find_console(&pcap), dir.join("tx_100.bin.log"));
     let run = open(&pcap).unwrap();
-    assert_eq!(run.warnings, [Warning::run(NO_COUNTS)]);
+    assert_eq!(run.facts, [Fact::of_run(NO_COUNTS)]);
     // the run folder's table with the trio's log
     let dir = scratch("mixed_old_log");
     let pcap = copy_run_folder_case(&dir, true, false);
@@ -246,7 +244,7 @@ fn table_and_log_are_found_each_in_its_own_layout() {
     assert_eq!(trio::find_table(&pcap), dir.join("tables/tx_100.bin"));
     assert_eq!(trio::find_console(&pcap), dir.join("tx_100.console.log"));
     let run = open(&pcap).unwrap();
-    assert_eq!(run.warnings, [Warning::run(NO_COUNTS)]);
+    assert_eq!(run.facts, [Fact::of_run(NO_COUNTS)]);
 }
 
 #[test]
@@ -301,16 +299,12 @@ fn run_folder_table_that_cannot_be_checked_is_an_error_naming_it() {
 #[test]
 fn open_trio_gives_the_reference_run() {
     let run = open(&data().join("tx_100.pcap")).unwrap();
-    assert_eq!(run.warnings, [Warning::run(NO_COUNTS)]);
+    assert_eq!(run.facts, [Fact::of_run(NO_COUNTS)]);
     assert_eq!(run.channels.len(), 1);
     let ch = &run.channels[0];
-    assert_eq!(ch.net, Net::A);
+    assert_eq!(ch.net, Some(Net::A));
     assert_eq!(ch.iface, "pcap");
     assert_eq!(ch.frames.len(), 2240);
-    let fit = ch.fit.unwrap();
-    assert_eq!(fit.entry, 0);
-    assert!((fit.drift_ppm + 0.157).abs() < 0.01, "{}", fit.drift_ppm);
-    assert!((fit.spread_ns - 1570).abs() <= 1, "{}", fit.spread_ns);
     let counts: Vec<(u16, usize)> = ch.vls.iter().map(|r| (r.vl_id, r.frames.len())).collect();
     assert_eq!(counts, [(0x11, 640), (0x12, 320), (0x13, 1280)]);
     assert_eq!(run.meta.tpm, Some(3000));
@@ -346,18 +340,15 @@ fn trio_without_table_gives_channels_only() {
     let dir = scratch("no_table");
     let pcap = copy_case(&dir, &["pcap", "console.log"]);
     let run = open(&pcap).unwrap();
-    assert_eq!(run_warnings(&run), [WarningKind::NoTable, NO_COUNTS]);
+    assert_eq!(run_facts(&run), [FactKind::NoTable, NO_COUNTS]);
     assert!(run.table.is_none());
     let ch = &run.channels[0];
-    assert_eq!(ch.net, Net::A);
-    assert!(ch.fit.is_none());
-    // VLs from the 0x03 rule, no slots
+    assert_eq!(ch.net, Some(Net::A));
+    // VLs from the addresses of the frames
     let counts: Vec<(u16, usize)> = ch.vls.iter().map(|r| (r.vl_id, r.frames.len())).collect();
     assert_eq!(counts, [(0x11, 640), (0x12, 320), (0x13, 1280)]);
-    assert!(ch.vls.iter().all(|r| r.slots.is_empty()));
     // speed from the console: 100 Mb/s, 80 ns per byte of preamble, frame, FCS and IFG
     assert_eq!(run.meta.speed_mbps, Some(100));
-    assert_eq!(run.count(WarningKind::SpeedUnknown), 0);
     for f in &ch.frames {
         assert_eq!(f.wire_ns, Some((i64::from(f.captured) + 24) * 80));
     }
@@ -370,13 +361,8 @@ fn trio_without_table_and_console_has_unknown_speed() {
     let pcap = copy_case(&dir, &["pcap"]);
     let run = open(&pcap).unwrap();
     assert_eq!(
-        run_warnings(&run),
-        [
-            WarningKind::NoTable,
-            WarningKind::NoConsole,
-            NO_COUNTS,
-            WarningKind::SpeedUnknown
-        ]
+        run_facts(&run),
+        [FactKind::NoTable, FactKind::NoConsole, NO_COUNTS]
     );
     assert!(run.channels[0].frames.iter().all(|f| f.wire_ns.is_none()));
     assert_eq!(same(pack_and_open(&pcap)), same(run.clone()));
@@ -387,13 +373,10 @@ fn trio_without_console_has_unknown_lb() {
     let dir = scratch("no_console");
     let pcap = copy_case(&dir, &["pcap", "table.bin"]);
     let run = open(&pcap).unwrap();
-    assert_eq!(run_warnings(&run), [WarningKind::NoConsole, NO_COUNTS]);
+    assert_eq!(run_facts(&run), [FactKind::NoConsole, NO_COUNTS]);
     assert_eq!(run.meta.lb_a_ns, None);
     assert_eq!(run.meta.late_max_a_ns, None);
     assert_eq!(run.meta.lb_source, None);
-    let ch = &run.channels[0];
-    assert_eq!(ch.fit.unwrap().entry, 0);
-    assert!(ch.frames.iter().all(|f| f.slot.is_some()));
     assert_eq!(same(pack_and_open(&pcap)), same(run.clone()));
 }
 
@@ -403,16 +386,13 @@ fn unusable_console_is_warned_in_trio_and_packed_file() {
     let pcap = copy_case(&dir, &["pcap", "table.bin"]);
     fs::write(trio::console_path(&pcap), "es_tx_run: net net=0 lb=0x249\n").unwrap();
     let run = open(&pcap).unwrap();
-    assert_eq!(
-        run_warnings(&run),
-        [WarningKind::ConsoleUnusable, NO_COUNTS]
-    );
+    assert_eq!(run_facts(&run), [FactKind::ConsoleUnusable, NO_COUNTS]);
     assert_eq!(same(pack_and_open(&pcap)), same(run.clone()));
 }
 
 #[test]
 fn console_meta_with_tpm_zero_in_our_file_is_unusable() {
-    // a console source with tpm 0 (unusable timer) gives the same warning as the trio path
+    // a console source with tpm 0 (unusable timer) gives the same fact as the trio path
     let src = trio::read(&data().join("tx_100.pcap"), None, None).unwrap();
     let out = scratch("tpm_zero").join("cap.scope.pcapng");
     let meta = Meta {
@@ -430,59 +410,10 @@ fn console_meta_with_tpm_zero_in_our_file_is_unusable() {
     drop(w);
     let run = open(&out).unwrap();
     assert!(
-        run_warnings(&run).contains(&WarningKind::ConsoleUnusable),
+        run_facts(&run).contains(&FactKind::ConsoleUnusable),
         "{:?}",
-        run_warnings(&run)
+        run_facts(&run)
     );
-}
-
-/// `tx_100.pcap` without the frames of its last period (39).
-fn cut_last_period(dst: &Path) -> usize {
-    let d = fs::read(data().join("tx_100.pcap")).unwrap();
-    let u32_at = |p: usize| u32::from_le_bytes(d[p..p + 4].try_into().unwrap());
-    let stamp = |p: usize| i64::from(u32_at(p)) * 1_000_000_000 + i64::from(u32_at(p + 4));
-    let first = stamp(24);
-    // period 39 starts 39 x 128 ms after the first frame (entry 0); the last entry of period 38
-    // is well before that, and drift over 5 s is under 1 us
-    let cut = first + 39 * 128_000_000 - 100_000;
-    let mut out = d[..24].to_vec();
-    let (mut pos, mut dropped) = (24, 0);
-    while pos < d.len() {
-        let end = pos + 16 + u32_at(pos + 8) as usize;
-        if stamp(pos) < cut {
-            out.extend_from_slice(&d[pos..end]);
-        } else {
-            dropped += 1;
-        }
-        pos = end;
-    }
-    fs::write(dst, out).unwrap();
-    dropped
-}
-
-#[test]
-fn cut_last_period_lists_its_slots_as_missing() {
-    let dir = scratch("cut_period");
-    let pcap = copy_case(&dir, &["table.bin", "console.log"]);
-    assert_eq!(cut_last_period(&pcap), 56);
-    let check = |run: &Run| {
-        let ch = &run.channels[0];
-        assert_eq!(ch.frames.len(), 2240 - 56);
-        assert_eq!(run.count(WarningKind::Missing), 56);
-        let empty: Vec<u32> = ch
-            .vls
-            .iter()
-            .flat_map(|r| r.slots.iter())
-            .filter(|s| s.frame.is_none())
-            .map(|s| s.period)
-            .collect();
-        assert_eq!(empty, vec![39; 56]);
-    };
-    let run = open(&pcap).unwrap();
-    check(&run);
-    let packed = pack_and_open(&pcap);
-    check(&packed);
-    assert_eq!(same(packed), same(run));
 }
 
 #[test]
@@ -493,35 +424,32 @@ fn truncated_pcap_warns_with_the_frames_read() {
     fs::write(&pcap, &d[..d.len() - 10]).unwrap();
     let run = open(&pcap).unwrap();
     assert_eq!(
-        run_warnings(&run),
-        [WarningKind::FileTruncated { frames: 2239 }, NO_COUNTS]
+        run_facts(&run),
+        [FactKind::FileTruncated { frames: 2239 }, NO_COUNTS]
     );
     assert_eq!(run.channels[0].frames.len(), 2239);
 }
 
-/// Asserts that `run` has `tx_100`'s frames as a channel without slots and one run-wide
-/// `TableUnusable` warning whose text names `file` and `what`.
+/// Asserts that `run` has `tx_100`'s frames and one run-wide `TableUnusable` whose text names `file` and `what`.
 fn assert_unusable_table(run: &Run, file: &str, what: &str) {
     assert!(run.table.is_none());
     assert_eq!(
         run.table_file.as_deref().and_then(Path::file_name),
         Some(std::ffi::OsStr::new(file))
     );
-    let kinds = run_warnings(run);
+    let kinds = run_facts(run);
     let bad: Vec<_> = kinds
         .iter()
         .filter_map(|k| match k {
-            WarningKind::TableUnusable(e) => Some(e.to_string()),
+            FactKind::TableUnusable(e) => Some(e.to_string()),
             _ => None,
         })
         .collect();
     assert_eq!(bad.len(), 1, "{kinds:?}");
     assert!(bad[0].contains(what), "{}", bad[0]);
-    assert!(!kinds.contains(&WarningKind::NoTable), "{kinds:?}");
+    assert!(!kinds.contains(&FactKind::NoTable), "{kinds:?}");
     let ch = &run.channels[0];
     assert_eq!(ch.frames.len(), 2240);
-    assert!(ch.vls.iter().all(|r| r.slots.is_empty()));
-    assert_eq!(ch.fit, None);
 }
 
 /// `tx_100`'s table changed by `edit`.
@@ -532,7 +460,7 @@ fn bad_table(edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
 }
 
 #[test]
-fn wrong_table_version_opens_with_a_warning_naming_the_table_file() {
+fn a_table_of_another_version_is_a_fact_that_names_its_file() {
     let dir = scratch("bad_table");
     let pcap = copy_case(&dir, &["pcap", "console.log"]);
     fs::write(trio::table_path(&pcap), bad_table(|t| t[5] = 3)).unwrap();
@@ -544,7 +472,7 @@ fn wrong_table_version_opens_with_a_warning_naming_the_table_file() {
 }
 
 #[test]
-fn table_that_is_not_a_table_or_cut_opens_with_a_warning() {
+fn a_table_that_is_none_or_cut_is_a_fact() {
     let dir = scratch("junk_table");
     let pcap = copy_case(&dir, &["pcap", "console.log"]);
     fs::write(trio::table_path(&pcap), b"junk").unwrap();
@@ -562,26 +490,34 @@ fn table_that_is_not_a_table_or_cut_opens_with_a_warning() {
 }
 
 #[test]
-fn table_entry_outside_the_period_opens_with_a_warning_naming_the_entry() {
+fn a_table_with_an_entry_at_any_time_opens_as_any_other() {
     let dir = scratch("entry_time");
-    let pcap = copy_case(&dir, &["pcap", "console.log"]);
-    // entry 1's time (u32 BE, after the port records) at 128 ms
-    let t = bad_table(|t| {
-        let be = |at: usize, n: usize| {
-            t[at..at + n]
-                .iter()
-                .fold(0usize, |v, &b| v << 8 | usize::from(b))
-        };
-        let at = be(60, 4) + 56 * be(50, 2) + 8;
-        t[at..at + 4].copy_from_slice(&128_000u32.to_be_bytes());
-    });
-    fs::write(trio::table_path(&pcap), t).unwrap();
-    let run = open(&pcap).unwrap();
-    assert_unusable_table(&run, "tx_100.table.bin", "entry 1 at 128000 us");
+    let pcap = copy_case(&dir, &["pcap", "table.bin", "console.log"]);
+    let rows = |run: &Run| -> Vec<_> {
+        let rows = run.channels[0].vls.iter();
+        rows.map(|v| (v.vl_id, v.bag_ns, v.lmax, v.frames.len()))
+            .collect()
+    };
+    let right = open(&pcap).unwrap();
+    for time_us in [128_000, u32::MAX] {
+        // the time of the last entry, whose record ends the table
+        let table = bad_table(|t| {
+            let at = t.len() - 8;
+            t[at..at + 4].copy_from_slice(&time_us.to_be_bytes());
+        });
+        fs::write(trio::table_path(&pcap), table).unwrap();
+        for run in [open(&pcap).unwrap(), pack_and_open(&pcap)] {
+            let entries = &run.table.as_ref().unwrap().entries;
+            assert_eq!(entries.last().unwrap().time_us, time_us);
+            assert_eq!(run_facts(&run), run_facts(&right));
+            assert_eq!(rows(&run), rows(&right));
+        }
+        fs::remove_file(trio::packed_path(&pcap)).unwrap();
+    }
 }
 
 #[test]
-fn wrong_table_in_our_file_opens_with_a_warning_naming_our_file() {
+fn a_wrong_table_in_our_file_is_a_fact_that_names_our_file() {
     let dir = scratch("bad_table_block");
     let out = dir.join("bad.scope.pcapng");
     let mut src = trio::read(&data().join("tx_100.pcap"), None, None).unwrap();
@@ -624,7 +560,7 @@ fn only_a_packed_trio_can_miss_its_console_log() {
     // a captured file never had one; without the board's values nothing is said about them
     let src = trio::read(&data().join("tx_100.pcap"), None, None).unwrap();
     let dir = scratch("no_lb_tags");
-    for (from_trio, want) in [(false, vec![]), (true, vec![WarningKind::NoConsole])] {
+    for (from_trio, want) in [(false, vec![]), (true, vec![FactKind::NoConsole])] {
         let meta = Meta {
             speed_mbps: Some(100),
             from_trio,
@@ -642,9 +578,8 @@ fn only_a_packed_trio_can_miss_its_console_log() {
         w.finish(&Stats::default()).unwrap();
         let run = open(&out).unwrap();
         let want = [want, vec![NO_COUNTS]].concat();
-        assert_eq!(run_warnings(&run), want, "packed: {from_trio}");
+        assert_eq!(run_facts(&run), want, "packed: {from_trio}");
         assert_eq!(run.meta.lb_source, None);
-        assert_eq!(run.allowed_jitter_ns(Net::A), Some(196_960));
     }
 }
 
@@ -690,15 +625,17 @@ fn iface(name: &str, net: Net, frames: Option<u64>, drops: Option<u64>) -> Iface
         net: Some(net),
         frames,
         drops,
+        link_losses: None,
+        damaged: None,
     }
 }
 
-/// The `Drops` warnings of a run: (network, n).
-fn drops_warnings(run: &Run) -> Vec<(Option<Net>, u64)> {
-    run.warnings
+/// The `Drops` of a run: (network, n).
+fn drops_facts(run: &Run) -> Vec<(Option<Net>, u64)> {
+    run.facts
         .iter()
         .filter_map(|w| match w.kind {
-            WarningKind::Drops { n } => Some((w.net, n)),
+            FactKind::Drops { n } => Some((w.net, n)),
             _ => None,
         })
         .collect()
@@ -726,18 +663,31 @@ fn stats_with_no_drops_reach_the_run() {
             stop_utc_ns: Some(STOP),
         })
     );
-    assert_eq!(drops_warnings(&run), []);
-    // the idle B channel (the table schedules nothing on B) adds no warning at all
+    assert_eq!(drops_facts(&run), []);
+    // the idle B channel (the table schedules nothing on B) adds no fact at all
     assert_eq!(run.channels.len(), 2);
     assert_eq!(
         (run.channels[1].net, run.channels[1].frames.len()),
-        (Net::B, 0)
+        (Some(Net::B), 0)
     );
-    assert_eq!(run.warnings, []);
+    assert_eq!(run.facts, []);
 }
 
 #[test]
-fn drops_on_one_interface_give_a_run_wide_warning() {
+fn the_frames_tell_the_network_before_the_metadata() {
+    let src = trio::read(&data().join("tx_100.pcap"), None, None).unwrap();
+    let out = scratch("other_net").join("cap.scope.pcapng");
+    let mut w = Writer::create(&out, &src.meta, &[Some(Net::B)], None).unwrap();
+    w.add_interface("cap0").unwrap();
+    let ch = &src.channels[0];
+    w.write_frame(0, ch.stamps[0], &ch.data[ch.ranges[0].clone()])
+        .unwrap();
+    w.finish(&Stats::default()).unwrap();
+    assert_eq!(open(&out).unwrap().channels[0].net, Some(Net::A));
+}
+
+#[test]
+fn drops_on_one_interface_are_a_fact_of_its_network() {
     let f = captured(
         "drops5",
         Some(Stats {
@@ -750,16 +700,27 @@ fn drops_on_one_interface_give_a_run_wide_warning() {
     let run = open(&f).unwrap();
     let st = run.stats.as_ref().unwrap();
     assert_eq!(st.ifaces[1], iface("port2", Net::B, Some(0), Some(5)));
-    assert_eq!(st.drops(), Some(vec![(Some(Net::A), 0), (Some(Net::B), 5)]));
-    assert_eq!(drops_warnings(&run), [(Some(Net::B), 5)]);
-    // and nothing else
-    assert_eq!(run.warnings.len(), 1);
-    let w = run
-        .warnings
-        .iter()
-        .find(|w| matches!(w.kind, WarningKind::Drops { .. }))
-        .unwrap();
-    assert_eq!((w.t_ns, w.frame), (0, None));
+    let drops = FactKind::Drops { n: 5 };
+    assert_eq!(run.facts, [Fact::of_net(drops, Some(Net::B))]);
+}
+
+#[test]
+fn an_interface_that_the_drops_leave_out_has_unknown_ones() {
+    let f = captured(
+        "drops_of_one",
+        Some(Stats {
+            frames: vec![2240, 0],
+            drops: vec![0],
+            stop_utc_ns: Some(STOP),
+            clocks: None,
+        }),
+    );
+    let run = open(&f).unwrap();
+    let ifaces = run.stats.as_ref().unwrap().ifaces.iter();
+    let drops: Vec<_> = ifaces.map(|i| (i.net, i.drops)).collect();
+    assert_eq!(drops, [(Some(Net::A), Some(0)), (Some(Net::B), None)]);
+    let unknown = FactKind::DropsUnknown { partly: true };
+    assert_eq!(run.facts, [Fact::of_net(unknown, Some(Net::B))]);
 }
 
 #[test]
@@ -784,8 +745,7 @@ fn stats_without_the_drops_tag_have_unknown_drops() {
             stop_utc_ns: Some(STOP),
         })
     );
-    assert_eq!(run.stats.as_ref().unwrap().drops(), None);
-    assert_eq!(drops_warnings(&run), []);
+    assert_eq!(drops_facts(&run), []);
 }
 
 #[test]
@@ -814,7 +774,7 @@ fn trio_and_its_packed_file_have_no_stats() {
     let packed = pack_and_open(&pcap);
     assert!(packed.meta.from_trio);
     assert_eq!(packed.stats, None);
-    assert_eq!(drops_warnings(&packed), []);
+    assert_eq!(drops_facts(&packed), []);
 }
 
 #[test]

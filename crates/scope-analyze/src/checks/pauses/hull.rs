@@ -6,7 +6,8 @@
 //! A frame is a point: the time e of its entry in us and its stamp s in ns. Under a slope a, in ns
 //! per us, its delay is s - a e, and the spread is the largest delay less the smallest. These two
 //! lie on the upper and the lower hull of the points, so the hulls alone give the slope of the
-//! smallest spread. The offset of the map moves every delay alike and is not kept.
+//! smallest spread. The offset of the map moves every delay alike and is not kept. Where a
+//! placement is told, the rate has bounds and an entry can have several frames (TOR-TXCAP-148).
 //!
 //! All numbers are exact. Stamps below 2^63 ns in magnitude and times below 2^55 us keep every
 //! product below 2^121; every step is still checked, and one out of range gives `None`.
@@ -14,6 +15,7 @@
 use std::cmp::Ordering;
 
 use crate::NS_PER_US;
+use crate::checks::tolerances::RateBounds;
 
 /// Parts per billion in one ns per us.
 const PPB_PER_NS_IN_US: i128 = 1_000_000;
@@ -22,7 +24,7 @@ const HUNDREDTHS: i128 = 100;
 
 /// A placed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Point {
+pub(in crate::checks) struct Point {
     /// The time of its entry, us.
     pub e_us: i64,
     /// Its stamp, ns.
@@ -48,6 +50,21 @@ impl Slope {
 
     /// The slope 0.
     pub(super) const LEVEL: Slope = Slope { p: 0, q: 1 };
+
+    /// The smallest and the largest slope with a rate within `bounds`.
+    ///
+    /// Implements: TOR-TXCAP-148
+    fn ends(bounds: &RateBounds) -> [Slope; 2] {
+        let slope = |clock: i64, es: i64| Slope {
+            // Two numbers of 64 bits: exact.
+            p: i128::from(clock).saturating_mul(i128::from(NS_PER_US)),
+            q: es,
+        };
+        [
+            slope(bounds.stamps_slow, bounds.es_fast),
+            slope(bounds.stamps_fast, bounds.es_slow),
+        ]
+    }
 
     /// The slope of the chord from `from` to `to`; `None` unless `to` has the later entry.
     pub(super) fn chord(from: Point, to: Point) -> Option<Slope> {
@@ -138,6 +155,72 @@ pub(crate) struct ClockMap {
 }
 
 impl ClockMap {
+    /// The clock map of `frames`, whose entries never go back, with a rate within `bounds`: the
+    /// smallest spread such a rate gives and, of the rates that give it, the one nearest to 0;
+    /// `None` without a frame.
+    ///
+    /// The spread falls and then rises with the rate, as for [`Hull::clock_map`], but several
+    /// frames may lie on one entry, and then a whole range of rates can give the smallest spread:
+    /// all of them where every frame lies on one entry.
+    ///
+    /// Implements: TOR-TXCAP-148
+    pub(in crate::checks) fn within(
+        frames: impl IntoIterator<Item = Point>,
+        bounds: &RateBounds,
+    ) -> Option<ClockMap> {
+        let hull = Hull::of_frames(frames)?;
+        let [least, most] = Slope::ends(bounds);
+        let mut walk = Walk::new(&hull)?;
+        while is_first(walk.next_slope(), Some(least))? {
+            walk.advance()?;
+        }
+        let mut slope = least;
+        while walk.rise()? < 0 {
+            let next = walk.next_slope();
+            if !is_first(next, Some(most))? {
+                slope = most;
+                break;
+            }
+            slope = next?;
+            walk.advance()?;
+        }
+        if walk.rise()? == 0 {
+            // The spread is level from here to the next edge.
+            let next = walk.next_slope();
+            let end = if is_first(next, Some(most))? {
+                next?
+            } else {
+                most
+            };
+            if slope.order(Slope::NOMINAL)?.is_lt() {
+                slope = if Slope::NOMINAL.order(end)?.is_lt() {
+                    Slope::NOMINAL
+                } else {
+                    end
+                };
+            }
+        }
+        let spread = slope.spread(walk.highest, walk.lowest)?;
+        Some(ClockMap { slope, spread })
+    }
+
+    /// The spread of the frames under the map.
+    pub(crate) fn spread(&self) -> Spread {
+        self.spread
+    }
+
+    /// The entry time, rounded down to a whole us, at which a frame stamped `s_ns` has the delay of
+    /// `other`: at an entry at this time or before it its delay is that or more, at a later one
+    /// less. `None` when it is out of range or the map does not rise.
+    pub(in crate::checks) fn entry_us(&self, other: Point, s_ns: i64) -> Option<i64> {
+        let Slope { p, q } = self.slope;
+        let after_ns = i128::from(s_ns).checked_sub(i128::from(other.s_ns))?;
+        let after_us = after_ns
+            .checked_mul(i128::from(q))?
+            .checked_div_euclid(Some(p).filter(|&p| p > 0)?)?;
+        other.e_us.checked_add(i64::try_from(after_us).ok()?)
+    }
+
     /// The rate r in hundredths of ppb, rounded to the nearest, half away from zero.
     ///
     /// Implements: TOR-TXCAP-107
@@ -145,8 +228,8 @@ impl ClockMap {
         let Slope { p, q } = self.slope;
         let divisor = i128::from(q);
         // excess / divisor is the rate in ppb, the divisor above 0. The map of frames has the slope
-        // 1000 or that of a chord, a difference of two `i64` over an `i64`, so every step is below
-        // 2^103: exact for all stamps and times.
+        // 1000, one of the bounds of `within` or that of a chord, a difference of two `i64` over an
+        // `i64`, so every step is below 2^103: exact for all stamps and times.
         let excess = p
             .saturating_sub(divisor.saturating_mul(i128::from(NS_PER_US)))
             .saturating_mul(PPB_PER_NS_IN_US);
@@ -283,6 +366,26 @@ impl Hull {
             upper: Chain::new(Ordering::Greater),
             lower: Chain::new(Ordering::Less),
         }
+    }
+
+    /// The hull of `frames`, whose entries never go back: of those on one entry the largest stamp
+    /// is a point of the upper side and the smallest one of the lower. `None` when an entry goes
+    /// back.
+    ///
+    /// Implements: TOR-TXCAP-148
+    fn of_frames(frames: impl IntoIterator<Item = Point>) -> Option<Hull> {
+        let mut hull = Hull::new();
+        let mut frames = frames.into_iter().peekable();
+        while let Some(first) = frames.next() {
+            let (mut lowest, mut highest) = (first, first);
+            while let Some(same) = frames.next_if(|frame| frame.e_us == first.e_us) {
+                lowest.s_ns = lowest.s_ns.min(same.s_ns);
+                highest.s_ns = highest.s_ns.max(same.s_ns);
+            }
+            hull.upper.push(highest)?;
+            hull.lower.push(lowest)?;
+        }
+        Some(hull)
     }
 
     /// The points of the upper hull in the order of their entries.

@@ -58,13 +58,13 @@ pub fn run(a: &Args) -> ExitCode {
     }
 }
 
-/// A line per capture (`es-1: capture FILE, 12 s`) and per reservation (`es-1, es-2: reserved by
+/// A line per capture (`es-1: capture NAME, 12 s`) and per reservation (`es-1, es-2: reserved by
 /// WHO: WHY (ID, 61 s)`, with `, connection lost` when its holder is gone and may come back), the
 /// captures first; last one per End System whose cards are not put back yet, which is not free either.
 fn lines(status: &Status) -> Vec<String> {
     let captures = status.captures.iter().map(|c| {
         let secs = c.elapsed_ms / 1000;
-        format!("{}: capture {}, {secs} s", c.end_system, c.file)
+        format!("{}: capture {}, {secs} s", c.end_system, c.capture)
     });
     let reservations = status.reservations.iter().map(|r| {
         let secs = r.held_ms / 1000;
@@ -98,17 +98,19 @@ mod tests {
             captures: Vec::new(),
             last: Vec::new(),
             reservations: Vec::new(),
+            max_capture_mb: 2000,
             owed: Vec::new(),
         };
         assert_eq!(lines(&empty), Vec::<String>::new());
         let status = Status {
             captures: vec![Running {
-                file: "x.scope.pcapng".into(),
+                capture: "x".into(),
                 end_system: "es-1".into(),
                 ports: vec!["cap0".into()],
                 elapsed_ms: 12_900,
                 frames: [].into(),
-                bytes: 0,
+                size: 0,
+                max_mb: 2000,
                 errors: Vec::new(),
             }],
             reservations: vec![
@@ -129,6 +131,7 @@ mod tests {
                     lost: true,
                 },
             ],
+            max_capture_mb: 2000,
             owed: vec![Owed {
                 end_system: "es-4".into(),
                 why: "its cards are not put back yet".into(),
@@ -138,7 +141,7 @@ mod tests {
         assert_eq!(
             lines(&status),
             [
-                "es-1: capture x.scope.pcapng, 12 s",
+                "es-1: capture x, 12 s",
                 "es-1, es-2: reserved by deploy: new agent version (5f3a91c2-1, 61 s)",
                 "es-3: reserved by alice@laptop: board test (5f3a91c2-2, 5 s, connection lost)",
                 "es-4: its cards are not put back yet",

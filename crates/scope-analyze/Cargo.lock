@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "scope-analyze"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "scope-decode",
  "serde_json",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "scope-decode"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "serde"

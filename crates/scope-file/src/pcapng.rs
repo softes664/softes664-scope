@@ -6,7 +6,7 @@
 //!
 //! Written little-endian: SHB, `meta`, `table` (optional), one IDB per interface, EPBs, `stats`
 //! at the end. Every block is written and flushed whole, so an interrupted file stays readable up
-//! to its last block; the reader reads up to the last whole block and warns `FileTruncated`.
+//! to its last block; the reader reads up to the last whole block with the fact `FileTruncated`.
 //! [`Growing`] reads the capture recorder's file while it is written.
 
 use std::fmt;
@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
-use scope_core::model::{Meta, Net, RawChannel, Warning, WarningKind};
+use scope_core::model::{Fact, FactKind, Meta, Net, RawChannel};
 
 use crate::blocks::{self, BlockError, Stats, pad4, u16_at, u32_at};
 
@@ -39,7 +39,7 @@ pub struct Capture {
     /// `None` when the writer was interrupted before `finish`.
     pub stats: Option<Stats>,
     /// `FileTruncated` when the file ends inside a block.
-    pub warnings: Vec<Warning>,
+    pub facts: Vec<Fact>,
 }
 
 /// Why a pcapng file cannot be read.
@@ -159,11 +159,12 @@ pub const EPB: u32 = 6;
 pub const BYTE_ORDER_MAGIC: u32 = 0x1A2B_3C4D;
 
 /// Option codes.
-const OPT_END: u16 = 0;
-const SHB_USERAPPL: u16 = 4;
-const IF_NAME: u16 = 2;
+pub(crate) const OPT_END: u16 = 0;
+pub(crate) const OPT_COMMENT: u16 = 1;
+pub(crate) const SHB_USERAPPL: u16 = 4;
+pub(crate) const IF_NAME: u16 = 2;
 const IF_MACADDR: u16 = 6;
-const IF_TSRESOL: u16 = 9;
+pub(crate) const IF_TSRESOL: u16 = 9;
 
 /// Bytes of the shortest block: its type and its two lengths.
 const MIN_BLOCK_LEN: usize = 12;
@@ -220,7 +221,7 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
         ours: false,
         channels: Vec::new(),
         stats: None,
-        warnings: Vec::new(),
+        facts: Vec::new(),
     };
     let mut nets: Vec<Option<Net>> = Vec::new();
     let mut tsresol: Vec<u8> = Vec::new();
@@ -234,8 +235,8 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
             .filter(|&len| u32_at(data, pos + len - 4) as usize == len);
         let Some(len) = whole else {
             let frames = cap.channels.iter().map(|c| c.stamps.len() as u64).sum();
-            cap.warnings
-                .push(Warning::run(WarningKind::FileTruncated { frames }));
+            cap.facts
+                .push(Fact::of_run(FactKind::FileTruncated { frames }));
             break;
         };
         let body = &data[pos + 8..pos + len - 4];
@@ -249,7 +250,7 @@ pub fn read(data: &[u8]) -> Result<Capture, PcapngError> {
             }
             EPB => {
                 let p = packet(body, pos as u64, &tsresol)?;
-                cap.channels[p.iface].push(p.stamp_ns, p.bytes);
+                cap.channels[p.iface].push_cut(p.stamp_ns, p.bytes, p.original);
             }
             t @ (PB | SPB) => return Err(PcapngError::PacketBlock(t)),
             blocks::BLOCK_TYPE => {
@@ -290,6 +291,8 @@ struct Packet<'a> {
     iface: usize,
     stamp_ns: i64,
     bytes: &'a [u8],
+    /// Its length before its capture cut it.
+    original: u32,
     /// Where the options begin in the body.
     options_at: usize,
 }
@@ -316,6 +319,7 @@ fn packet<'a>(body: &'a [u8], at: u64, tsresol: &[u8]) -> Result<Packet<'a>, Pca
         iface,
         stamp_ns: stamp_ns(ts, res),
         bytes,
+        original: u32_at(body, 16),
         options_at: 20 + caplen + pad4(caplen),
     })
 }
@@ -398,7 +402,7 @@ fn interface(body: &[u8], iface: u32) -> Result<(RawChannel, u8), PcapngError> {
 }
 
 /// Appends an option (code, value, padding).
-fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
+pub(crate) fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
     let len = u16::try_from(value.len()).unwrap_or(u16::MAX);
     body.extend_from_slice(&code.to_le_bytes());
     body.extend_from_slice(&len.to_le_bytes());
@@ -406,7 +410,8 @@ fn push_option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
     body.resize(body.len() + pad4(usize::from(len)), 0);
 }
 
-fn end_options(body: &mut Vec<u8>) {
+/// Appends `opt_endofopt`.
+pub(crate) fn end_options(body: &mut Vec<u8>) {
     body.extend_from_slice(&[0; 4]);
 }
 
@@ -516,6 +521,21 @@ impl<W: Write> Writer<W> {
     /// `InvalidInput` for an unknown interface, a negative stamp or a frame of 4 GiB or more;
     /// I/O errors of the output.
     pub fn write_frame(&mut self, iface: u32, stamp_ns: i64, bytes: &[u8]) -> io::Result<()> {
+        self.write_cut_frame(iface, stamp_ns, bytes, 0)
+    }
+
+    /// As [`Self::write_frame`], for a frame of `original` bytes of which its capture kept `bytes`; an
+    /// `original` below their number counts as that.
+    ///
+    /// # Errors
+    /// Those of [`Self::write_frame`].
+    pub fn write_cut_frame(
+        &mut self,
+        iface: u32,
+        stamp_ns: i64,
+        bytes: &[u8],
+        original: u32,
+    ) -> io::Result<()> {
         let i = iface as usize;
         if i >= self.frames.len() {
             return Err(invalid(format!(
@@ -531,7 +551,7 @@ impl<W: Write> Writer<W> {
         epb.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
         epb.extend_from_slice(&(ts as u32).to_le_bytes());
         epb.extend_from_slice(&len.to_le_bytes());
-        epb.extend_from_slice(&len.to_le_bytes());
+        epb.extend_from_slice(&original.max(len).to_le_bytes());
         epb.extend_from_slice(bytes);
         epb.resize(epb.len() + pad4(bytes.len()), 0);
         self.put(&blocks::wrap(EPB, &epb))?;
@@ -543,12 +563,6 @@ impl<W: Write> Writer<W> {
     #[must_use]
     pub fn frames(&self) -> &[u64] {
         &self.frames
-    }
-
-    /// The output (e.g. to look at an unfinished file).
-    #[must_use]
-    pub fn get_ref(&self) -> &W {
-        &self.out
     }
 
     /// Writes the `stats` block and returns the output.

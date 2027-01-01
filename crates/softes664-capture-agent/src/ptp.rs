@@ -68,14 +68,14 @@ fn time_at(answer: &[u8], at: usize) -> Result<i64, OsError> {
 /// The samples of an answer.
 ///
 /// # Errors
-/// A time that is none: ns of a second or more, a clock of the host below 0, one beyond 64 bits.
+/// A time that is none: ns of a second or more, a clock below 0 or from 2^63 ns on.
 ///
-/// Implements: TOR-CAPAG-021, TOR-CAPAG-032
+/// Implements: TOR-CAPAG-021, TOR-CAPAG-032, TOR-CAPAG-035
 pub fn samples(answer: &[u8; BYTES]) -> Result<[ClockSample; CLOCK_SAMPLES], OsError> {
     let times = answer.get(SAMPLES_AT..).unwrap_or_default();
-    let host = |sample: &[u8], at| {
+    let clock = |of: &str, sample: &[u8], at| {
         let ns = time_at(sample, at)?;
-        u64::try_from(ns).map_err(|_| wrong(format!("the clock of the host at {ns} ns")))
+        u64::try_from(ns).map_err(|_| wrong(format!("the clock of the {of} at {ns} ns")))
     };
     let samples: Vec<ClockSample> = times
         .as_chunks::<SAMPLE_BYTES>()
@@ -84,9 +84,9 @@ pub fn samples(answer: &[u8; BYTES]) -> Result<[ClockSample; CLOCK_SAMPLES], OsE
         .take(CLOCK_SAMPLES)
         .map(|sample| {
             Ok(ClockSample {
-                host_before_ns: host(sample, 0)?,
-                card_ns: time_at(sample, TIME_BYTES)?,
-                host_after_ns: host(sample, 2 * TIME_BYTES)?,
+                host_before_ns: clock("host", sample, 0)?,
+                card_ns: clock("card", sample, TIME_BYTES)?,
+                host_after_ns: clock("host", sample, 2 * TIME_BYTES)?,
             })
         })
         .collect::<Result<_, OsError>>()?;

@@ -109,12 +109,12 @@ fn end(report: &mut Report, recording: &Recording, o: &Options) {
     }
     if o.want_status != 0 {
         if totals.is_some() {
-            report.fail("the file has a statistics block, though the recorder gave up");
+            report.fail("the file has its closing block, though the recorder gave up");
         }
         return;
     }
     if !recording.whole {
-        report.fail("the file is not whole: it does not end with its statistics block");
+        report.fail("the file is not whole: it does not end with its closing block");
     }
     if totals.is_some() {
         for (key, count, want) in counts {

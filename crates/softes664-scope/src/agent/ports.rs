@@ -122,23 +122,6 @@ fn pci_id(text: &str) -> Option<u16> {
         .flatten()
 }
 
-/// The MAC of interface `name` under the sysfs root `sysfs` (`address`, `aa:bb:cc:dd:ee:ff`);
-/// `None` when it is unreadable or not six hex octets.
-#[must_use]
-pub fn mac(sysfs: &Path, name: &str) -> Option<[u8; 6]> {
-    let text = fs::read_to_string(dir(sysfs, name).join("address")).ok()?;
-    let mut octets = [0u8; 6];
-    let mut parts = text.trim().split(':');
-    for o in &mut octets {
-        let part = parts.next()?;
-        if part.len() != 2 || !part.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        *o = u8::from_str_radix(part, 16).ok()?;
-    }
-    parts.next().is_none().then_some(octets)
-}
-
 /// An interface name that is safe as one path component.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -188,30 +171,5 @@ mod tests {
         assert_eq!(state("down0"), (true, false));
         assert_eq!(state("bare"), (true, false));
         assert_eq!(state("gone"), (false, false));
-    }
-
-    #[test]
-    fn mac_from_fake_sysfs() {
-        let sys = tempfile::tempdir().unwrap();
-        let net = sys.path().join("class/net");
-        for (port, address) in [
-            ("good", Some("00:1b:21:3c:4d:5e\n")),
-            ("upper", Some("00:1B:21:3C:4D:5E")),
-            ("short", Some("00:1b:21:3c:4d\n")),
-            ("junk", Some("zz:1b:21:3c:4d:5e\n")),
-            ("long", Some("00:1b:21:3c:4d:5e:66\n")),
-            ("bare", None),
-        ] {
-            fs::create_dir_all(net.join(port)).unwrap();
-            if let Some(a) = address {
-                fs::write(net.join(port).join("address"), a).unwrap();
-            }
-        }
-        let good = Some([0x00, 0x1b, 0x21, 0x3c, 0x4d, 0x5e]);
-        assert_eq!(mac(sys.path(), "good"), good);
-        assert_eq!(mac(sys.path(), "upper"), good);
-        for port in ["short", "junk", "long", "bare", "absent"] {
-            assert_eq!(mac(sys.path(), port), None, "{port}");
-        }
     }
 }

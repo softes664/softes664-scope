@@ -4,7 +4,7 @@
 //! Every refusal of the set-up: its cause named, no file left, a file already there as it was.
 
 use super::*;
-use crate::config::cases::{REPEATED, malformed};
+use crate::config::cases::{REPEATED, SENDING, malformed};
 use crate::output::OutputFile;
 use crate::sim::{Event, Trouble};
 use crate::system::PciIds;
@@ -28,12 +28,13 @@ fn a_configuration_file_not_of_the_form_refuses_with_nothing_changed() {
     run.assert_nothing_changed();
 }
 
-/// TVP-CAPAG-005 and 006: a file without the line, a file without any.
+/// TVP-CAPAG-005 and 006: a file without the line, a file without any; and one whose line of the card is
+/// for sending.
 ///
 /// Verifies: TOR-CAPAG-010 (fails), TOR-CAPAG-003 (holds)
 #[test]
 fn no_line_of_the_card_and_the_mode_refuses() {
-    for config in [lines(1, 3), String::new()] {
+    for config in [lines(1, 3), String::new(), SENDING.to_owned()] {
         for mode in [None, Some(Mode::Adapter)] {
             let run = run_with(Host::new(), mode, &config);
             run.assert_refused(&[CARD, "adapter"]);
@@ -198,6 +199,7 @@ fn cause_of(call: Call) -> &'static str {
     match call {
         // TVP-CAPAG-044 (b).
         Call::OsRelease => "reading the name of the operating system failed",
+        Call::BootId => "reading the boot id of the system failed",
         Call::IsRight(_) => "setting",
         Call::Look | Call::Create => "making the output file failed",
         Call::Link | Call::Card | Call::Clock => "start read failed",
@@ -225,6 +227,27 @@ fn every_call_that_fails_refuses() {
             run.assert_refused(&[&format!("refused: {}", cause_of(*call))]);
             assert_eq!(run.host().there, There::Nothing, "{call:?}");
             assert_eq!(run.calls()[..=i], calls[..=i], "{call:?}");
+        }
+    }
+}
+
+/// The boot id is asked for before the mode is known, so a request without one needs it too.
+///
+/// Verifies: TOR-CAPAG-035 (fails), TOR-CAPAG-035 (holds), TOR-CAPAG-003 (holds)
+#[test]
+fn a_boot_id_that_is_none_refuses_unless_mode_host_is_requested() {
+    for mode in [None, Some(Mode::Adapter), Some(Mode::Host)] {
+        let mut host = Host::new();
+        host.boot_id = "0123\n";
+        host.card.queues = 2;
+        let run = run(host, mode);
+        if mode == Some(Mode::Host) {
+            assert_eq!(run.recording().boot, None);
+            assert!(!run.has(Call::BootId));
+        } else {
+            run.assert_refused(&["boot id", "0123"]);
+            assert_eq!(run.host().card.queues, 2, "nothing is changed");
+            assert!(!run.has(Call::Create));
         }
     }
 }

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 use super::*;
-use crate::gui::timeline::tests::came_back::{came_back, slots_on_the_way_back};
-use scope_core::model::{Channel, CopySkew, Fit, Frame, FrameKind, Meta, Net, Slot, VlRow};
+use scope_core::model::{Channel, Frame, FrameKind, Meta, Net, VlRow};
+use scope_file::results::Results;
+
+use crate::gui::timeline::tests::schedule::layer;
 
 #[test]
 fn snap_tolerance_is_six_px() {
@@ -90,19 +92,6 @@ fn diff_at_the_ends_of_the_range_does_not_overflow() {
 }
 
 #[test]
-fn diff_formatting_ns_us_ms() {
-    assert_eq!(fmt_diff(0), "0 ns");
-    assert_eq!(fmt_diff(640), "640 ns");
-    assert_eq!(fmt_diff(-999), "−999 ns");
-    assert_eq!(fmt_diff(1_000), "1.000 us");
-    assert_eq!(fmt_diff(-12_345), "−12.345 us");
-    assert_eq!(fmt_diff(999_999), "999.999 us");
-    assert_eq!(fmt_diff(1_000_000), "1.000 000 ms");
-    assert_eq!(fmt_diff(4_000_120), "4.000 120 ms");
-    assert_eq!(fmt_diff(-5_123_456_789), "−5123.456 789 ms");
-}
-
-#[test]
 fn marker_text() {
     assert_eq!(fmt_marker(None), UNSET);
     assert_eq!(fmt_marker(Some(12_402_000)), "12.402 000 ms");
@@ -128,52 +117,32 @@ fn frame(t_ns: i64, vl: u16, wire_ns: Option<i64>) -> Frame {
         frag_k: 1,
         frag_n: 1,
         udp: None,
-        slot: None,
-        late_ns: Some(0),
-        twin: None,
-        copy_skew_ns: None,
         from_host: false,
+        record: 0,
     }
 }
 
 const WIRE: Option<i64> = Some(6_720);
 const TO_FCS: i64 = 5_760;
 
-fn slot(t_ns: i64) -> Slot {
-    Slot {
-        t_ns,
-        period: 0,
-        entry: 0,
-        frame: None,
-        outside: false,
-    }
-}
-
-/// A channel with VL rows `(vl, frame indices, slot times)`.
-fn channel(net: Net, frames: Vec<Frame>, vls: &[(u16, Vec<u32>, Vec<i64>)]) -> Channel {
+/// A channel with VL rows `(vl, frame indices)`.
+fn channel(net: Net, frames: Vec<Frame>, vls: &[(u16, Vec<u32>)]) -> Channel {
     Channel {
-        net,
+        net: Some(net),
         iface: format!("if{net:?}"),
-        fit: Some(Fit {
-            offset_ns: 0,
-            drift_ppm: 0.0,
-            spread_ns: 0,
-            entry: 0,
-        }),
         frames,
         vls: vls
             .iter()
-            .map(|(vl, fr, slots)| VlRow {
+            .map(|(vl, fr)| VlRow {
                 vl_id: *vl,
-                bag_ns: 1_000_000,
-                lmax: 128,
-                slots: slots.iter().map(|&t| slot(t)).collect(),
+                bag_ns: Some(1_000_000),
+                lmax: Some(128),
                 frames: fr.clone(),
             })
             .collect(),
         data: Vec::new(),
-        twins: None,
-        ends: scope_core::model::Ends::default(),
+        link_losses: Vec::new(),
+        file: None,
     }
 }
 
@@ -182,18 +151,16 @@ fn run(channels: Vec<Channel>) -> Run {
         meta: Meta::default(),
         table: None,
         channels,
-        warnings: Vec::new(),
+        facts: Vec::new(),
+        aligned: None,
         stats: None,
         table_file: None,
-        origin_channel: None,
-        copy_skew: CopySkew::NotApplicable,
-        periods_used: false,
+        table_sha256: None,
     }
 }
 
-/// Channel 0 (A): VL 17 frames at 1 us and 30 us (the second of unknown wire time) with slots at
-/// 0 and 29 us; VL 18 frame at 12 us with a slot at 11.5 us. Channel 1 (B): VL 17 frame at
-/// 20 us, slot at 19 us.
+/// Channel 0 (A): VL 17 frames at 1 us and 30 us (the second of unknown wire time); VL 18
+/// frame at 12 us. Channel 1 (B): VL 17 frame at 20 us.
 fn two_channels() -> (Run, TimelineIndex) {
     let a = channel(
         Net::A,
@@ -202,18 +169,21 @@ fn two_channels() -> (Run, TimelineIndex) {
             frame(12_000, 18, WIRE),
             frame(30_000, 17, None),
         ],
-        &[
-            (17, vec![0, 2], vec![0, 29_000]),
-            (18, vec![1], vec![11_500]),
-        ],
+        &[(17, vec![0, 2]), (18, vec![1])],
     );
-    let b = channel(
-        Net::B,
-        vec![frame(20_000, 17, WIRE)],
-        &[(17, vec![0], vec![19_000])],
-    );
+    let b = channel(Net::B, vec![frame(20_000, 17, WIRE)], &[(17, vec![0])]);
+    let on_a = [
+        (0, 17, Some((0, 1_000))),
+        (12, 18, Some((1, 500))),
+        (29, 17, Some((2, 1_000))),
+    ];
+    let on_b = [(19, 17, Some((0, 1_000)))];
+    let layers = [layer(&a, &on_a, &[]), layer(&b, &on_b, &[])];
     let r = run(vec![a, b]);
-    let ix = TimelineIndex::new(&r);
+    let mut ix = TimelineIndex::new(&r, &Results::default());
+    for (channel, layer) in ix.channels.iter_mut().zip(layers) {
+        channel.layer = Some(layer);
+    }
     (r, ix)
 }
 
@@ -357,10 +327,10 @@ fn place_hits_minimum_width_boxes_where_they_are_drawn() {
     let a = channel(
         Net::A,
         vec![frame(0, 17, WIRE), frame(1_000_000, 17, WIRE)],
-        &[(17, vec![0, 1], Vec::new())],
+        &[(17, vec![0, 1])],
     );
     let r = run(vec![a]);
-    let ix = TimelineIndex::new(&r);
+    let ix = TimelineIndex::new(&r, &Results::default());
     let v = ViewWindow {
         v0_ns: 0,
         span_ns: 2_000_000_000,
@@ -377,9 +347,9 @@ fn place_hits_minimum_width_boxes_where_they_are_drawn() {
     let one = run(vec![channel(
         Net::A,
         vec![frame(0, 17, WIRE)],
-        &[(17, vec![0], Vec::new())],
+        &[(17, vec![0])],
     )]);
-    let ix1 = TimelineIndex::new(&one);
+    let ix1 = TimelineIndex::new(&one, &Results::default());
     assert_eq!(
         place(&one, &ix1, row, &[true], v, W, v.t_of(1.9, W)),
         TO_FCS
@@ -445,10 +415,10 @@ fn step_finds_an_fcs_end_behind_a_later_start() {
     let a = channel(
         Net::A,
         vec![long, frame(10_000, 18, WIRE)],
-        &[(17, vec![0], Vec::new()), (18, vec![1], Vec::new())],
+        &[(17, vec![0]), (18, vec![1])],
     );
     let r = run(vec![a]);
-    let ix = TimelineIndex::new(&r);
+    let ix = TimelineIndex::new(&r, &Results::default());
     let fcs = frame_edges(0, Some(100_000), 1_000)[1];
     let row = Some(RowKind::Channel(0));
     assert_eq!(step(&r, &ix, row, 10_000 + TO_FCS, true), Some(fcs));
@@ -489,10 +459,10 @@ fn edge_at_finds_an_fcs_end_behind_a_later_start() {
     let a = channel(
         Net::A,
         vec![long, frame(10_000, 18, WIRE)],
-        &[(17, vec![0], Vec::new()), (18, vec![1], Vec::new())],
+        &[(17, vec![0]), (18, vec![1])],
     );
     let r = run(vec![a]);
-    let ix = TimelineIndex::new(&r);
+    let ix = TimelineIndex::new(&r, &Results::default());
     let fcs = frame_edges(0, Some(100_000), 1_000)[1];
     assert_eq!(edge_at(&r, &ix, RowKind::Channel(0), fcs), Some(Edge::End));
 }
@@ -506,10 +476,10 @@ fn vl_17_and_18() -> (Run, TimelineIndex) {
             frame(12_000, 18, WIRE),
             frame(30_000, 17, WIRE),
         ],
-        &[(17, vec![0, 2], Vec::new()), (18, vec![1], Vec::new())],
+        &[(17, vec![0, 2]), (18, vec![1])],
     );
     let r = run(vec![a]);
-    let ix = TimelineIndex::new(&r);
+    let ix = TimelineIndex::new(&r, &Results::default());
     (r, ix)
 }
 
@@ -618,24 +588,15 @@ fn vl_row_of_finds_the_frame_row() {
 // ---------------------------------------------------------------- tx_100
 
 #[test]
-fn tx100_place_snaps_to_slot_and_frame_end() {
+fn tx100_place_snaps_to_the_frame_end() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/tx_100.pcap");
-    let run = scope_file::open::open(&path).expect("tx_100 opens");
-    let ix = TimelineIndex::new(&run);
+    let run = scope_file::open(&path).expect("tx_100 opens");
+    let ix = TimelineIndex::new(&run, &Results::default());
     let ch = &run.channels[0];
     let row = Some(RowKind::Vl(0, 0));
     let open = [true];
-    let slot = ch.vls[0].slots[3].t_ns;
     let f = &ch.frames[ch.vls[0].frames[3] as usize];
-    // 2 us over 1000 px around the slot: 2 ns per px, tolerance 12 ns
-    let v = ViewWindow {
-        v0_ns: slot - 1_000,
-        span_ns: 2_000,
-    };
-    assert!(f.t_ns - slot > 100, "the frame starts well after its slot");
-    assert_eq!(place(&run, &ix, row, &open, v, W, slot + 7), slot);
-    assert_eq!(place(&run, &ix, row, &open, v, W, slot - 7), slot);
     // just right of the frame's box, at a 20 us view: the end of the FCS
     let v = ViewWindow {
         v0_ns: f.t_ns - 10_000,
@@ -702,20 +663,4 @@ fn get_returns_time_and_row() {
     m.set(Which::M2, 7, Some(RowKind::Vl(0, 1)));
     assert_eq!(m.get(Which::M2), (Some(7), Some(RowKind::Vl(0, 1))));
     assert_eq!(m.get(Which::M1), (None, None));
-}
-
-#[test]
-fn a_marker_finds_every_slot_when_the_channel_came_back_to_its_time() {
-    let r = came_back();
-    let mut found = 0;
-    for row in &r.channels[0].vls {
-        for s in slots_on_the_way_back(row) {
-            for by in [-900, 0, 900] {
-                let at = nearest_slot(&row.slots, s.t_ns + by, 1_000);
-                assert_eq!(at, Some(s.t_ns), "VL {} {by} ns beside", row.vl_id);
-            }
-            found += 1;
-        }
-    }
-    assert!(found > 30, "{found}");
 }

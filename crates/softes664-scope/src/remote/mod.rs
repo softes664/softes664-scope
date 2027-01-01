@@ -3,13 +3,12 @@
 // softes664-scope: capture and visualization tool of softes664
 //! The capture agent seen from both ends: the line protocol (`proto`) shared by the agent and its
 //! clients, the client (`client`) with the agent's address (`address`) and the ssh tunnel
-//! (`tunnel`), whose ssh is a child process (`process`).
+//! (`tunnel`).
 
 pub mod address;
 pub mod client;
 #[cfg(test)]
 pub mod fake_ssh;
-mod process;
 pub mod proto;
 mod tunnel;
 

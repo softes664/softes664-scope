@@ -67,12 +67,27 @@ fn a_sample_is_the_clock_of_the_card_between_two_of_the_host() {
     assert_eq!(samples[4].card_ns, 1_798_000_004_000_000_005);
 }
 
-/// Verifies: TOR-CAPAG-032 (holds)
+/// Verifies: TOR-CAPAG-032 (holds), TOR-CAPAG-032 (fails), TOR-CAPAG-035 (holds),
+/// TOR-CAPAG-021 (fails)
 #[test]
-fn a_clock_of_the_card_before_its_zero_is_negative() {
-    // The sign of the seconds is that of the whole, the ns count up: -2 s + 0.25 s.
-    let samples = samples(&answer((1, 0), (-2, 250_000_000), (1, 1))).unwrap();
-    assert_eq!(samples[0].card_ns, -1_750_000_000);
+fn a_time_lies_from_0_to_below_2_63_ns() {
+    // 2^63 ns are 9223372036.854775808 s; `answer` counts four s up.
+    let first = (0, 0);
+    let last = (9_223_372_032, 854_775_807);
+    let beyond = (last.0, last.1 + 1);
+    // The sign of the seconds is that of the whole, the ns count up: 1 ns before 0.
+    let before = (-1, 999_999_999);
+    for time in [first, last] {
+        let samples = samples(&answer(time, time, time)).unwrap();
+        assert_eq!(samples[0].card_ns, samples[0].host_after_ns);
+    }
+    let largest = samples(&answer(last, last, last)).unwrap()[4];
+    assert_eq!(largest.card_ns, (1 << 63) - 1);
+    for wrong in [beyond, before] {
+        samples(&answer(wrong, first, first)).unwrap_err();
+        samples(&answer(first, wrong, first)).unwrap_err();
+        samples(&answer(first, first, wrong)).unwrap_err();
+    }
 }
 
 /// Verifies: TOR-CAPAG-032 (fails), TOR-CAPAG-021 (fails)

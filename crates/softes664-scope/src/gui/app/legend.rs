@@ -7,13 +7,12 @@
 use std::sync::Arc;
 
 use egui::{
-    Color32, FontId, Galley, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
-    WidgetInfo,
+    Color32, FontId, Galley, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, WidgetInfo,
 };
 
 use super::{App, PANEL_LINE_H};
 use crate::gui::palette as pal;
-use crate::gui::timeline::{self as tl, Shown};
+use crate::gui::timeline as tl;
 
 /// The word at the start of the line.
 const WORD: &str = "Legend";
@@ -29,9 +28,10 @@ pub(super) const PANEL_H: f32 = LINE_H + 2.0 * LINE_PAD as f32 + PANEL_LINE_H;
 const MARK_GAP: f32 = 14.0;
 /// Size of most marks, px.
 const MARK: Vec2 = Vec2::new(10.0, 10.0);
-/// Size of the marks of the ends of the capture: as high as the others, and wide enough for the
-/// stripes and the dashes to show.
-const ENDS_MARK: Vec2 = Vec2::new(14.0, 10.0);
+/// Size of the mark of a lost link: as high as the others, and wide enough for the stripes to show.
+const LOST_MARK: Vec2 = Vec2::new(14.0, 10.0);
+/// Size of the outline of a frame that is not there: its sides begin and end with a dash.
+const EMPTY_MARK: Vec2 = Vec2::new(13.0, 10.0);
 
 /// Height of a row of the list, px.
 const ROW_H: f32 = 25.0;
@@ -45,88 +45,98 @@ const LIST_GAP: f32 = 16.0;
 const WINDOW_GAP: f32 = 4.0;
 const LIST_RADIUS: u8 = 6;
 
+/// What the open run shows beyond its frames.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each stands for itself: what a file has"
+)]
+struct Shown {
+    /// A result of the analyzer.
+    result: bool,
+    /// The schedule of the table, as a result lays it over the frames.
+    schedule: bool,
+    /// The area of a lost link.
+    lost: bool,
+    /// Frames that the capture host sent.
+    from_host: bool,
+}
+
 /// One mark with its meaning.
 struct Entry {
     size: Vec2,
     /// Paints the mark in a rectangle of `size`.
     paint: fn(&Painter, Rect),
     text: &'static str,
-    /// Whether a file whose ends show this has the entry.
     needed: fn(Shown) -> bool,
 }
 
-impl Entry {
-    /// An entry that every file has.
-    const fn usual(size: Vec2, paint: fn(&Painter, Rect), text: &'static str) -> Self {
-        Self {
-            size,
-            paint,
-            text,
-            needed: |_| true,
-        }
-    }
-}
-
 /// All entries, in the order of the line and of the list.
-static ENTRIES: [Entry; 10] = [
-    Entry::usual(
-        Vec2::new(25.0, 10.0),
-        paint_frame,
-        "preamble · captured frame · FCS · IFG (light = computed)",
-    ),
-    Entry::usual(
-        MARK,
-        |p, r| fill(p, r, pal::ALERT_DARK),
-        "late, or copy missing on the other network",
-    ),
-    Entry::usual(
-        MARK,
-        |p, r| fill(p, r, pal::APART_DARK),
-        "copies too far apart or with different SNs",
-    ),
-    Entry::usual(
-        MARK,
-        |p, r| fill(p, r, pal::RED_DARK),
-        "wrong SN or frame field",
-    ),
-    Entry::usual(MARK, |p, r| fill(p, r, pal::UNPARSED_DARK), "not parsed"),
-    Entry::usual(
-        MARK,
-        |p, r| fill(p, r, pal::JITTER_SWATCH),
-        "allowed jitter",
-    ),
-    Entry::usual(MARK, |p, r| triangle(p, r, pal::SLOT), "slot"),
-    Entry::usual(
-        MARK,
-        |p, r| triangle(p, r, pal::SLOT_MISSING),
-        "slot without frame",
-    ),
+static ENTRIES: [Entry; 9] = [
     Entry {
-        size: ENDS_MARK,
-        paint: tl::paint_hatched,
-        text: "no frames of this network",
-        needed: |shown| shown.areas,
+        size: Vec2::new(25.0, 10.0),
+        paint: paint_frame,
+        text: "preamble · captured frame · FCS · IFG (light = computed)",
+        needed: |_| true,
     },
     Entry {
-        size: ENDS_MARK,
+        size: MARK,
+        paint: |p, r| fill(p, r, pal::RED_DARK),
+        text: "fault",
+        needed: |shown| shown.result,
+    },
+    Entry {
+        size: MARK,
+        paint: |p, r| fill(p, r, pal::UNPARSED_DARK),
+        text: "check not made, other traffic, or not parsed",
+        needed: |shown| shown.result,
+    },
+    Entry {
+        size: MARK,
+        paint: |p, r| fill(p, r, pal::UNPARSED_DARK),
+        text: "other traffic, or not parsed",
+        needed: |shown| !shown.result,
+    },
+    Entry {
+        size: MARK,
         paint: |p, r| {
-            fill(p, r, pal::AT_END_DARK);
-            tl::dashed_border(p, r);
+            fill(p, r, pal::UNPARSED_DARK);
+            let outline = Stroke::new(1.0, pal::HOST_MARK);
+            p.rect_stroke(r, 0.0, outline, StrokeKind::Inside);
         },
-        text: "no copy or message cut at the edge of the capture: not a fault",
-        needed: |shown| shown.frames,
+        text: "sent by the capture host",
+        needed: |shown| shown.from_host,
+    },
+    Entry {
+        size: MARK,
+        paint: |p, r| {
+            p.add(tl::slot_shape(r));
+        },
+        text: "time in the table",
+        needed: |shown| shown.schedule,
+    },
+    Entry {
+        size: EMPTY_MARK,
+        paint: |p, r| tl::dashed_border(p, r, pal::MISSED),
+        text: "missed",
+        needed: |shown| shown.schedule,
+    },
+    Entry {
+        size: EMPTY_MARK,
+        paint: |p, r| tl::dashed_border(p, r, pal::NOT_RECORDED),
+        text: "lost with the link",
+        needed: |shown| shown.schedule,
+    },
+    Entry {
+        size: LOST_MARK,
+        paint: tl::paint_hatched,
+        text: "link lost: no frames",
+        needed: |shown| shown.lost,
     },
 ];
 
 fn fill(p: &Painter, r: Rect, colour: Color32) {
     p.rect_filled(r, 0.0, colour);
-}
-
-/// The slot marker: a triangle that points down.
-fn triangle(p: &Painter, r: Rect, colour: Color32) {
-    let tip = Pos2::new(r.center().x, r.bottom());
-    let corners = vec![r.left_top(), r.right_top(), tip];
-    p.add(Shape::convex_polygon(corners, colour, Stroke::NONE));
 }
 
 /// A frame: preamble, captured bytes, FCS and the empty IFG.
@@ -153,7 +163,12 @@ pub(super) fn line_id() -> Id {
 impl App {
     /// The entries for the open run.
     fn entries(&self) -> impl Iterator<Item = &'static Entry> + use<> {
-        let shown = self.doc.as_ref().map_or_default(|d| d.index.ends);
+        let shown = self.doc.as_ref().map_or_default(|doc| Shown {
+            result: doc.results.any(),
+            schedule: doc.index.channels.iter().any(|c| c.layer.is_some()),
+            lost: doc.index.channels.iter().any(|c| !c.losses.is_empty()),
+            from_host: doc.index.channels.iter().any(|c| c.from_host),
+        });
         ENTRIES.iter().filter(move |e| (e.needed)(shown))
     }
 
@@ -168,7 +183,7 @@ impl App {
         let left = (row.center().x - width / 2.0).round();
         let line = Rect::from_x_y_ranges(left..=left + width, row.y_range());
 
-        // the texts for a screen reader, which has no pointer to open the list with
+        // the texts in egui's tree of the window, where the tests read them
         let on_line = ui.interact(line, line_id(), Sense::hover());
         on_line.widget_info(|| {
             let texts: Vec<&str> = self.entries().map(|e| e.text).collect();

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
+use scope_file::capture::User;
+
 use super::*;
 use crate::gui::capture::machine::Machine as M;
-use crate::gui::capture::table::labels;
 use crate::gui::capture::words;
 
 /// The network, the port, the link and the tick of each channel.
@@ -71,8 +72,8 @@ fn the_only_end_system_is_chosen() {
     let mut m = connecting();
     m.on(Report::Connected {
         ports: vec![port("eth3", "es-2", Network::A, true)],
-        tables: Vec::new(),
         taken: Vec::new(),
+        max_capture_mb: 2000,
         found: nothing(),
     });
     assert_eq!(m.end_system.as_deref(), Some("es-2"));
@@ -112,16 +113,24 @@ fn start_carries_the_ticked_channels() {
     let mut m = ready();
     m.note = "first run".into();
     let asked = start_job(&mut m.clone());
-    assert_eq!(asked.dir, Path::new("/out"), "where its file goes");
     assert_eq!(asked.end_system, "es-1", "what is reserved");
-    assert_eq!(asked.table, *good_table(100));
-    let request = asked.request;
-    assert_eq!(request.ports, ["eth1", "eth2"]);
-    assert_eq!(request.note.as_deref(), Some("first run"));
-    assert_eq!(request.periods, None, "the dialog sends no periods");
+    let start = Start {
+        ports: vec!["eth1".into(), "eth2".into()],
+        speed_mbps: 100,
+        reservation: None,
+        max_mb: None,
+    };
+    assert_eq!(asked.start, start);
+    let mut place = place();
+    let user = User {
+        note: Some("first run".into()),
+        ..User::default()
+    };
+    place.hold(Some(good_table(100).bytes()), &user);
+    assert_eq!(asked.place, place, "table and note stay here");
 
     m.toggle(Network::A);
-    assert_eq!(start_job(&mut m).request.ports, ["eth2"]);
+    assert_eq!(start_job(&mut m).start.ports, ["eth2"]);
     assert_eq!(m.phase, Phase::Starting);
     assert_eq!(m.start(), None, "no second start");
 }
@@ -163,32 +172,17 @@ fn the_table_gives_the_speed_and_its_errors() {
     let mut m = connected();
     m.choose_end_system("es-1");
     assert_eq!((m.speed_mbps(), m.can_start()), (None, false));
-    m.choose_table("/w/new.bin");
-    assert_eq!(
-        (m.speed_mbps(), m.can_start()),
-        (None, false),
-        "not read yet"
-    );
-    let read = |path: &str, mbps| Report::Table {
-        path: path.into(),
-        read: Ok(good_table(mbps)),
-    };
-    m.on(read("/w/new.bin", 100));
-    assert_eq!((m.speed_mbps(), m.can_start()), (Some(100), true));
-    // another table: the late answer for the first one does not count
-    m.choose_table("/w/old.bin");
-    m.on(read("/w/new.bin", 100));
-    assert_eq!(m.speed_mbps(), None);
-    m.on(read("/w/old.bin", 10));
-    assert_eq!(m.speed_mbps(), Some(10));
-    choose_table(&mut m, "/w/new.bin", Err(error("why")));
-    assert_eq!(
-        m.table.as_ref().unwrap().state,
-        TableState::Bad(error("why"))
-    );
+    assert_eq!(m.start(), None, "none is chosen");
+    for mbps in [100, 10] {
+        choose_table(&mut m, "new.bin", Ok(good_table(mbps)));
+        assert_eq!((m.speed_mbps(), m.can_start()), (Some(mbps), true));
+        assert_eq!(start_job(&mut m.clone()).start.speed_mbps, mbps);
+    }
+    choose_table(&mut m, "new.bin", Err(error("why")));
     assert_eq!((m.speed_mbps(), m.can_start()), (None, false));
+    assert_eq!(m.start(), None);
     // a table belongs to its End System
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     m.choose_end_system("es-1");
     assert!(m.table.is_some(), "the same one again");
     m.choose_end_system("es-2");
@@ -201,10 +195,7 @@ fn a_table_of_this_computer_is_read_at_once() {
     m.choose_end_system("es-1");
     m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
     let t = m.table.as_ref().unwrap();
-    assert_eq!(
-        (t.name.as_str(), &t.origin),
-        ("tx_100.table.bin", &Origin::Here)
-    );
+    assert_eq!(t.path, data("tx_100.table.bin"));
     assert_eq!((m.speed_mbps(), m.can_start()), (Some(100), true));
 
     let tmp = tempfile::tempdir().unwrap();
@@ -222,53 +213,62 @@ fn a_table_of_this_computer_is_read_at_once() {
         (tmp.path().join("none.bin"), "This file cannot be read."),
     ] {
         m.set_table(ChosenTable::here(&path));
-        match &m.table.as_ref().unwrap().state {
-            TableState::Bad(lines) => {
-                assert_eq!(lines[0], Line::error(why));
-                let folder = path.parent().unwrap().display().to_string();
-                assert!(lines.iter().all(|l| !l.text.contains(&folder)), "{lines:?}");
-            }
-            state => panic!("{state:?}"),
-        }
+        let lines = m.table.as_ref().unwrap().read.as_ref().unwrap_err();
+        assert_eq!(lines[0], Line::error(why));
+        let folder = path.parent().unwrap().display().to_string();
+        assert!(lines.iter().all(|l| !l.text.contains(&folder)), "{lines:?}");
         assert!(!m.can_start());
     }
 }
 
+/// The file is read again at every Start: the capture runs at its speed of that moment, which the row of
+/// the channels shows then, and those very bytes go beside the recordings.
 #[test]
-fn tables_of_one_name_show_the_folder_that_differs() {
-    let names = |paths: &[&str]| {
-        let tables: Vec<TableInfo> = paths.iter().map(|p| table_info(p, 0)).collect();
-        labels(&tables)
-    };
-    let label = |name: &str, detail: &str| (name.to_owned(), detail.to_owned());
-    assert_eq!(
-        names(&[
-            "/w/a/tables/x.bin",
-            "/w/b/tables/x.bin",
-            "/w/b/tables/y.bin"
-        ]),
-        [label("x.bin", "a"), label("x.bin", "b"), label("y.bin", "")]
-    );
-    // no one folder at the same height: the whole path
-    assert_eq!(
-        names(&["/a/x.bin", "/a/a/x.bin", "/b/x.bin"])[0],
-        label("x.bin", "/a/x.bin")
-    );
+fn every_start_reads_the_table_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("t.bin");
+    fs::write(&file, table_of(100)).unwrap();
+    let mut m = connected();
+    m.choose_end_system("es-1");
+    m.set_table(ChosenTable::here(&file));
+    for bytes in [table_of(100), table_of(10)] {
+        fs::write(&file, &bytes).unwrap();
+        let mbps = CaptureTable::decode(bytes.clone()).unwrap().speed_mbps();
+        let asked = start_job(&mut m);
+        assert_eq!((asked.start.speed_mbps, m.speed_mbps()), (mbps, Some(mbps)));
+        let mut chosen = place();
+        chosen.hold(Some(&bytes), &User::default());
+        assert_eq!(asked.place, chosen);
+        m.on(Report::Refused(Vec::new()));
+    }
 }
 
-/// The folder that differs may stand at another height for each of them.
+/// The file is gone at the Start, or no table any more: nothing is sent, and it is as if such a file had
+/// been chosen. Another choice helps.
 #[test]
-fn no_two_tables_have_the_same_label() {
-    for paths in [
-        &["/r/z/k/x.bin", "/r/k/m/x.bin", "/r/n/m/x.bin"][..],
-        &["/a/x.bin", "/a/a/x.bin", "/b/x.bin", "/b/a/x.bin"],
-        &["/x.bin", "/a/x.bin", "/a/b/x.bin"],
+fn a_table_that_is_gone_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("t.bin");
+    for (now, why) in [
+        (None, "This file cannot be read."),
+        (Some("no table"), "This file is not a configuration table."),
     ] {
-        let tables: Vec<TableInfo> = paths.iter().map(|p| table_info(p, 0)).collect();
-        let mut all = labels(&tables);
-        all.sort();
-        all.dedup();
-        assert_eq!(all.len(), paths.len(), "{paths:?}: {all:?}");
+        fs::write(&file, table_of(100)).unwrap();
+        let mut m = connected();
+        m.choose_end_system("es-1");
+        m.set_table(ChosenTable::here(&file));
+        fs::remove_file(&file).unwrap();
+        if let Some(now) = now {
+            fs::write(&file, now).unwrap();
+        }
+        assert!(m.can_start(), "nobody has looked yet");
+        assert_eq!((m.start(), &m.phase), (None, &Phase::Ready));
+        assert_eq!(m.table, Some(ChosenTable::here(&file)));
+        let lines = m.table.as_ref().unwrap().read.as_ref().unwrap_err();
+        assert_eq!(lines[0], Line::error(why));
+        assert_eq!((m.can_start(), m.speed_mbps()), (false, None));
+        m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
+        assert!(m.start().is_some());
     }
 }
 
@@ -284,7 +284,7 @@ fn whole_capture_through_the_phases() {
     for (ms, frames) in [(1_000, 44), (65_500, 900)] {
         m.on(Report::Status(running(ms, frames, &[])));
         assert_eq!(m.phase, phase(ms), "the agent's elapsed time");
-        assert_eq!((m.frames["eth1"], m.bytes), (frames, frames * 200 / 2));
+        assert_eq!((m.frames["eth1"], m.size), (Some(frames), frames * 200 / 2));
     }
     let dir = PathBuf::from("/out");
     assert_eq!(m.stop(), Some(Job::Stop));
@@ -297,18 +297,18 @@ fn whole_capture_through_the_phases() {
             elapsed: Duration::from_secs(66)
         }
     );
-    m.on(Report::Stopped(totals(1000, &[])));
-    assert_eq!(m.frames["eth1"], 1000);
-    let dest = dir.join(FILE);
+    m.on(Report::Stopped(finished(1000, &[])));
+    assert_eq!(m.frames["eth1"], Some(1000));
+    let dest = dir.join(RECORDING);
     let fetching = Report::Fetching {
         size: 5000,
-        dest: dest.clone(),
+        files: vec![dest.clone()],
     };
     m.on(fetching);
     assert!(matches!(m.phase, Phase::Fetching { size: 5000, .. }));
     m.on(Report::Fetched {
         path: dest.clone(),
-        card: Vec::new(),
+        beside: Vec::new(),
     });
     assert_eq!(m.take_opened(), Some(dest));
     assert_eq!(m.take_opened(), None, "opened once");
@@ -331,10 +331,10 @@ fn a_port_failure_shows_once() {
 fn a_copied_file_with_a_card_left_says_both() {
     let mut m = resumed();
     m.stop().unwrap();
-    let path = PathBuf::from("/out").join(FILE);
+    let path = PathBuf::from("/out").join(RECORDING);
     m.on(Report::Fetched {
         path: path.clone(),
-        card: vec![Line::error("A card."), Line::note("Its cause.")],
+        beside: vec![Line::error("A card."), Line::note("Its cause.")],
     });
     assert_eq!((m.take_opened(), &m.phase), (Some(path), &Phase::Idle));
     let lines = [
@@ -342,7 +342,7 @@ fn a_copied_file_with_a_card_left_says_both() {
         Line::note("Its cause."),
         Line::good(words::SAVED),
     ];
-    assert_eq!(m.address_lines, lines);
+    assert_eq!(m.lines(Steady::now()), lines);
     m.connect().unwrap();
     assert_eq!(m.address_lines, []);
 }
@@ -358,15 +358,15 @@ const EARLY: [&str; 2] = [
 fn a_copied_file_with_a_channel_that_stopped_early_says_so() {
     let mut m = resumed();
     m.stop().unwrap();
-    m.on(Report::Stopped(totals(
+    m.on(Report::Stopped(finished(
         7,
         &[("eth1", "the clock of the card moved")],
     )));
     assert_eq!(m.address_lines, [], "only when the copy has ended");
-    let path = PathBuf::from("/out").join(FILE);
+    let path = PathBuf::from("/out").join(RECORDING);
     m.on(Report::Fetched {
         path: path.clone(),
-        card: Vec::new(),
+        beside: Vec::new(),
     });
     assert_eq!((m.take_opened(), &m.phase), (Some(path), &Phase::Idle));
     let lines = [
@@ -374,7 +374,7 @@ fn a_copied_file_with_a_channel_that_stopped_early_says_so() {
         Line::note(EARLY[1]),
         Line::good(words::SAVED),
     ];
-    assert_eq!(m.address_lines, lines);
+    assert_eq!(m.lines(Steady::now()), lines);
     m.connect().unwrap();
     assert_eq!(m.address_lines, []);
 }
@@ -388,21 +388,23 @@ fn every_channel_that_stopped_early_is_named() {
             port("eth1", "es-1", Network::B, true),
             port("eth2", "es-1", Network::A, true),
         ],
-        tables: tables(),
         taken: Vec::new(),
+        max_capture_mb: 2000,
         found: Found::Ended {
             line: Line::good(words::ENDED_AWAY),
             size: 5000,
-            dest: "/out/a".into(),
-            totals: Some(totals(7, &[("dock0", "c"), ("eth1", "b"), ("eth2", "a")])),
         },
     });
+    m.on(Report::Stopped(finished(
+        7,
+        &[("dock0", "c"), ("eth1", "b"), ("eth2", "a")],
+    )));
     assert_eq!(texts_of(&m.address_lines), [words::ENDED_AWAY]);
     m.on(Report::Fetched {
         path: "/out/a".into(),
-        card: Vec::new(),
+        beside: Vec::new(),
     });
-    let lines = texts_of(&m.address_lines);
+    let lines = told(&m);
     let early = |name| format!("{name} stopped recording early: later frames are missing.");
     let (a, b, gone) = (early("Channel A"), early("Channel B"), early("Port dock0"));
     assert_eq!(lines, [&a, "A.", &b, "B.", &gone, "C.", words::SAVED]);
@@ -427,18 +429,17 @@ fn a_channel_that_failed_only_at_the_stop_has_words_of_its_own() {
                 port("eth1", "es-1", Network::B, true),
                 port("eth2", "es-1", Network::A, true),
             ],
-            tables: tables(),
             taken: Vec::new(),
+            max_capture_mb: 2000,
             found: Found::Ended {
                 line: Line::good(words::ENDED_AWAY),
                 size: 5000,
-                dest: "/out/a".into(),
-                totals: Some(totals_at_stop(7, &failed, at_stop)),
             },
         });
+        m.on(Report::Stopped(failed_at_stop(7, &failed, at_stop)));
         m.on(Report::Fetched {
             path: "/out/a".into(),
-            card: Vec::new(),
+            beside: Vec::new(),
         });
         let want = [
             Line::error(first),
@@ -447,8 +448,33 @@ fn a_channel_that_failed_only_at_the_stop_has_words_of_its_own() {
             Line::note("B."),
             Line::good(words::SAVED),
         ];
-        assert_eq!(m.address_lines, want, "{at_stop:?}");
+        assert_eq!(m.lines(Steady::now()), want, "{at_stop:?}");
     }
+}
+
+/// A channel whose file could not be counted to its end has not failed: only its losses are not known.
+#[test]
+fn a_channel_that_was_not_counted_says_only_that() {
+    let mut m = resumed();
+    let running = Running {
+        frames: [("eth1".to_owned(), None)].into(),
+        ..running(66_000, 900, &[])
+    };
+    m.on(Report::Status(running));
+    assert_eq!(fmt_frames(m.frames["eth1"]), "frames unknown");
+    m.stop().unwrap();
+    m.on(Report::Stopped(Box::new(Finished {
+        frames: [("eth1".to_owned(), None), ("eth2".to_owned(), Some(9))].into(),
+        drops: [("eth1".to_owned(), None), ("eth2".to_owned(), Some(0))].into(),
+        ..Finished::default()
+    })));
+    m.on(Report::Fetched {
+        path: "/out/a".into(),
+        beside: Vec::new(),
+    });
+    let unknown = "Channel A: lost frames are not known.";
+    let lines = [Line::error(unknown), Line::good(words::SAVED)];
+    assert_eq!(m.lines(Steady::now()), lines);
 }
 
 /// A file that was not copied does not make the channel forgotten, and the next capture has none
@@ -457,7 +483,7 @@ fn a_channel_that_failed_only_at_the_stop_has_words_of_its_own() {
 fn a_channel_that_stopped_early_is_told_without_the_file_too() {
     let mut m = resumed();
     m.stop().unwrap();
-    m.on(Report::Stopped(totals(
+    m.on(Report::Stopped(finished(
         7,
         &[("eth1", "the clock of the card moved")],
     )));
@@ -470,10 +496,10 @@ fn a_channel_that_stopped_early_is_told_without_the_file_too() {
     m.connect().unwrap();
     answer(&mut m, found(running(1_000, 1, &[])));
     m.stop().unwrap();
-    m.on(Report::Stopped(totals(7, &[])));
+    m.on(Report::Stopped(finished(7, &[])));
     m.on(Report::Fetched {
         path: "/out/a".into(),
-        card: Vec::new(),
+        beside: Vec::new(),
     });
     assert_eq!(m.address_lines, []);
 }
@@ -571,22 +597,19 @@ fn without_home_start_says_so() {
 #[test]
 fn a_new_session_keeps_what_still_holds() {
     let mut m = ready();
+    let table = m.table.clone();
     m.toggle(Network::B);
     assert!(m.disconnect());
-    assert_eq!(m.phase, Phase::Idle);
-    assert_eq!(
-        m.table, None,
-        "a table of the machine goes with the session"
-    );
+    assert_eq!((&m.phase, &m.table), (&Phase::Idle, &table));
     assert!(!m.disconnect());
     m.connect().unwrap();
     answer(&mut m, nothing());
     assert_eq!(m.end_system.as_deref(), Some("es-1"));
     assert!(!rows(&m)[1].3, "channel B stays unticked");
-    m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
-    assert!(m.disconnect());
-    assert_eq!(m.phase, Phase::Idle);
-    assert!(m.table.is_some(), "a table of this computer stays");
+    assert_eq!(m.table, table);
+    assert!(m.can_start(), "with the table chosen before the Connect");
+    m.on(Report::Failed(error("Lost.")));
+    assert_eq!((&m.phase, &m.table), (&Phase::Idle, &table));
     // another machine without that End System
     m.connect().unwrap();
     m.on(Report::Connected {
@@ -594,8 +617,8 @@ fn a_new_session_keeps_what_still_holds() {
             port("eth7", "es-7", Network::A, true),
             port("eth8", "es-8", Network::A, true),
         ],
-        tables: Vec::new(),
         taken: Vec::new(),
+        max_capture_mb: 2000,
         found: nothing(),
     });
     assert_eq!((m.end_system, m.table), (None, None));
@@ -611,11 +634,43 @@ fn display_helpers() {
     assert_eq!(fmt_size(12_340_000), "12.3 MB");
     assert_eq!(fmt_size(2_000_000_000), "2.0 GB");
     assert_eq!(
-        (fmt_frames(1), fmt_frames(0)),
+        (fmt_frames(Some(1)), fmt_frames(Some(0))),
         ("1 frame".into(), "0 frames".into())
     );
     assert!((progress(0, 100) - 0.0).abs() < f32::EPSILON);
     assert!((progress(50, 100) - 0.5).abs() < f32::EPSILON);
     assert!((progress(200, 100) - 1.0).abs() < f32::EPSILON);
-    assert!((progress(0, 0) - 1.0).abs() < f32::EPSILON);
+    assert!((progress(0, 0) - 0.0).abs() < f32::EPSILON, "not known yet");
+}
+
+// --- the user's own commands ---
+
+/// While a command of the last capture goes on no other capture starts; a relative path has no folder to run in.
+#[test]
+fn a_command_at_work_or_without_its_full_path_holds_up_the_next_capture() {
+    let mut m = ready();
+    m.before = "~/es-1/on.sh sabre 100".into();
+    m.after = "make off".into();
+    assert!(m.can_start());
+    m.before = "./on.sh".into();
+    assert_eq!((m.can_start(), m.start()), (false, None));
+    (m.before, m.after) = (" ".into(), "es-1/off".into());
+    assert!(!m.can_start());
+    m.after = "/es-1/off".into();
+    m.work = true;
+    assert!(!m.can_start());
+    m.work = false;
+
+    let asked = start_job(&mut m);
+    assert_eq!(
+        (asked.before, asked.after),
+        (None, Some("/es-1/off".into()))
+    );
+    m.after.clear();
+    assert!(m.at_work(), "before the answer to the Start");
+    m.on(Report::Refused(Vec::new()));
+    assert!(!m.at_work());
+    assert!(m.disconnect() && !m.address_locked());
+    m.work = true;
+    assert!(m.address_locked() && m.target().is_some());
 }

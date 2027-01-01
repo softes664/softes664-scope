@@ -83,6 +83,10 @@ impl SimClock {
 
 /// The card with its driver.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "states of the card and of its kernel that a test sets each by itself"
+)]
 pub(crate) struct Igb {
     /// The name of the driver.
     pub(crate) driver: &'static str,
@@ -124,6 +128,13 @@ pub(crate) struct Igb {
     pub(crate) clock: SimClock,
     /// The restarts of the port so far.
     pub(crate) restarts: u32,
+    /// Whether the kernel is one before Linux 7.0, which gives all names and statistics there are,
+    /// whatever number was asked for.
+    pub(crate) gives_all: bool,
+    /// The statistics it has besides those of igb.
+    pub(crate) more_statistics: usize,
+    /// Whether such a kernel has written behind the room of a request.
+    pub(crate) overrun: bool,
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
@@ -166,6 +177,9 @@ impl Igb {
                 at_ns: 0,
             },
             restarts: 0,
+            gives_all: false,
+            more_statistics: 0,
+            overrun: false,
         }
     }
 
@@ -196,7 +210,7 @@ impl Igb {
     }
 
     /// The names of a set, `ETH_SS_STATS` or `ETH_SS_FEATURES`.
-    pub(super) fn names(&self, set: u32) -> Vec<String> {
+    pub(crate) fn names(&self, set: u32) -> Vec<String> {
         if set == 4 {
             let hidden = |name: &str| self.without == Some(name);
             return FEATURES
@@ -216,6 +230,7 @@ impl Igb {
                 );
             }
         }
+        names.extend((0..self.more_statistics).map(|number| format!("more_{number}")));
         names
     }
 
@@ -302,25 +317,27 @@ impl Igb {
                 put(bytes, 8, &u32::try_from(asked).unwrap().to_ne_bytes());
                 put(bytes, 12, &dump[..asked]);
             }
-            // ETHTOOL_GSTRINGS: none when another number is asked for.
+            // ETHTOOL_GSTRINGS: none when another number is asked for, but see `gives_all`.
             0x1B => {
                 let names = self.names(word(bytes, 4));
-                let given = Igb::given(word(bytes, 8), names.len());
+                let given = self.given(word(bytes, 8), names.len());
                 put(bytes, 8, &given.to_ne_bytes());
                 for (i, name) in names.iter().take(size(given)).enumerate() {
-                    put(bytes, 12 + 32 * i, name.as_bytes());
+                    let mut field = name.clone().into_bytes();
+                    field.resize(32, 0);
+                    self.give(bytes, 12 + 32 * i, &field);
                 }
             }
             // ETHTOOL_GSTATS: the same rule; without values the card is not read either.
             0x1D => {
                 let names = self.names(1);
-                let given = Igb::given(word(bytes, 4), names.len());
+                let given = self.given(word(bytes, 4), names.len());
                 put(bytes, 4, &given.to_ne_bytes());
                 if given != 0 {
                     self.refresh();
                 }
                 for (i, name) in names.iter().take(size(given)).enumerate() {
-                    put(bytes, 8 + 8 * i, &self.statistic(name).to_ne_bytes());
+                    self.give(bytes, 8 + 8 * i, &self.statistic(name).to_ne_bytes());
                 }
             }
             // ETHTOOL_GSSET_INFO: one set at a time.
@@ -364,12 +381,22 @@ impl Igb {
     }
 
     /// How many of `there` values the kernel gives when `asked` are asked for.
-    fn given(asked: u32, there: usize) -> u32 {
+    fn given(&self, asked: u32, there: usize) -> u32 {
         let there = u32::try_from(there).unwrap();
-        if asked == 0 || asked == there {
+        if self.gives_all || asked == 0 || asked == there {
             there
         } else {
             0
+        }
+    }
+
+    /// Writes `value`, one of all there are. A kernel that gives all does not know the room: what
+    /// would lie behind it is only noted here.
+    fn give(&mut self, bytes: &mut [u8], at: usize, value: &[u8]) {
+        if self.gives_all && at + value.len() > bytes.len() {
+            self.overrun = true;
+        } else {
+            put(bytes, at, value);
         }
     }
 

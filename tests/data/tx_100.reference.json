@@ -2,7 +2,7 @@
   "case": "tx_100",
   "source": {
     "description": "computed by the project's Python reference check of the board run",
-    "table": "The board ran this schedule from a configuration table of format version 4; tx_100.table.bin is the same table in format version 5. The two differ in 11 bytes: the format version, the CRC-32, byte 14 of each of the three port records (reserved in version 5, the transmit mode in version 4) and three letters of port 0's name. No value here comes from these bytes: the reference run on the version 5 table, its version field read as 4, gives the same frames, run values and frame counts per VL; the timing line and the empty failure list are the checker's on the version 4 table, kept as they were (its timing fit reads the VL records and schedule entries, which are the same bytes)."
+    "table": "The board ran this schedule from a configuration table of format version 4; tx_100.table.bin is the same table in format version 6. The two differ in 11 bytes: the format version, the CRC-32, byte 14 of each of the three port records (0 in version 6, the transmit mode in version 4) and three letters of port 0's name. No value here comes from these bytes: the reference run on the version 5 table, its version field read as 4, gives the same frames, run values and frame counts per VL; the timing line and the empty failure list are the checker's on the version 4 table, kept as they were (its timing fit reads the VL records and schedule entries, which are the same bytes). The version 6 table differs from the version 5 one in byte 5 alone, the version byte that run replaced."
   },
   "run": {
     "tpm": 3000,

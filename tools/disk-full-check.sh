@@ -8,16 +8,15 @@
 # agent itself runs as the calling user, beside the installed service, with a configuration, a data
 # folder and a socket of its own in a temp folder. No board and no real port are used: the stand-in
 # for the capture recorder (deployed next to this script by tools/deploy-disk-full-check.sh) writes
-# tx_100 (1.5 MB) as fast as it can on a fake port `cap0` with link up. Its file is in captures/ too:
-# it fills the tmpfs long before the agent has taken all of its frames over, so both writes fail.
-# perl talks to the socket.
-# Expected (docs/agent-protocol.md): `status` lists two errors of the running capture (the recorder
-# that stopped, and the failed write), `stop` fails with an `error`, and the file is left as
-# <file>.failed, which `files` does not list. The recorder's own file, cut where the disk was full,
-# may hold frames that the capture file misses: it is kept as <name>-A.pcapng.failed, the `error`
-# names it, and `files` lists it. A rename needs no room in the tmpfs, so it has to work in a full
-# one: a file that keeps its hidden name (.<name>-A.rec) is a FAIL, and the `error` says why.
+# tx_100 (1.5 MB) as fast as it can on a fake port `cap0` with link up, once the capture has
+# started, so the tmpfs is full in a moment. perl talks to the socket.
+# Expected (docs/agent-protocol.md): `status` names the port whose recorder stopped, `stop` answers
+# `stopped` with the port in `failed`, and the recording, cut where the disk was full, is kept as
+# <capture>-A.pcapng.failed, which `files` lists. A rename needs no room in the tmpfs, so it has
+# to work in a full one. The agent's note <capture>.capture.json needs some: it is among the
+# `files`, or `missing` in the answer to `stop` says why it is not. No hidden file is left.
 # Prints each check and PASS or FAIL; exit 0 on PASS, 1 on FAIL. Cleans up in any case.
+# shellcheck disable=SC2016,SC2034,SC2329 # conditions of `check`; `cleanup` is called by the trap
 set -u
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
 user=${SUDO_USER:?run with sudo from your own account}
@@ -25,8 +24,7 @@ group=$(id -g "$user")
 here=$(cd "$(dirname "$0")" && pwd)
 bin=/usr/local/bin/softes664-scope
 fake=$here/fake_recorder
-table=$here/tx_100.table.bin
-for f in "$bin" "$fake" "$table"; do
+for f in "$bin" "$fake"; do
     [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }
 done
 
@@ -74,8 +72,9 @@ mount -t tmpfs -o "size=512k,uid=$user,gid=$group,mode=0755" tmpfs "$captures" |
 
 # setpriv, not sudo: sudo passes no signal on from its own process group, so `cleanup` could not end
 # the agent. The time limit ends it should this script be killed.
-SCOPE_FAKE="cap0=nopace" setpriv --reuid "$user" --regid "$group" --init-groups timeout 120 \
-    "$bin" agent --config "$work/agent.toml" 2>"$work/agent.err" &
+# No frame before the file `gate` is there: a disk that is full before `started` refuses the start.
+SCOPE_FAKE="cap0=nopace,from:$work/gate" setpriv --reuid "$user" --regid "$group" --init-groups \
+    timeout 120 "$bin" agent --config "$work/agent.toml" 2>"$work/agent.err" &
 agent=$!
 for _ in $(seq 50); do
     [ -S "$work/agent.sock" ] && break
@@ -93,19 +92,16 @@ ask() {
         print scalar <$s>;' "$work/agent.sock"
 }
 
-started=$(ask '{"cmd":"start","ports":["cap0"],"table_b64":"'"$(base64 "$table" |
-    tr -d '\n')"'","speed_mbps":100}')
-file=$(printf '%s' "$started" | sed -n 's/.*"file":"\([^"]*\)".*/\1/p')
+started=$(ask '{"cmd":"start","ports":["cap0"],"speed_mbps":100}')
+capture=$(printf '%s' "$started" | sed -n 's/.*"capture":"\([^"]*\)".*/\1/p')
+: >"$work/gate"
 for _ in $(seq 40); do
     status=$(ask '{"cmd":"status"}')
-    case $status in *'"errors":["'*'","'*) break ;; esac
+    case $status in *"the recorder stopped"*) break ;; esac
     sleep 0.2
 done
-# Time for a third error, which must not come.
-sleep 3
-status=$(ask '{"cmd":"status"}')
 running=$(ask '{"cmd":"files"}')
-stopped=$(ask '{"cmd":"stop","file":"'"$file"'"}')
+stopped=$(ask '{"cmd":"stop","capture":"'"$capture"'"}')
 files=$(ask '{"cmd":"files"}')
 
 echo "--- answers"
@@ -119,24 +115,21 @@ check() {
     if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; fail=1; fi
 }
 none='{"ev":"files","files":[]}'
-# The recorder's own file, and `files` with it alone.
-own=${file%.scope.pcapng}-A.pcapng.failed
-size=$(($(wc -c <"$captures/$own")))
-only='{"ev":"files","files":[{"name":"'$own'","size":'$size'}]}'
-check "capture started" '[[ $started == *"\"ev\":\"started\""* ]]'
-check "two errors of the running capture" \
-    '[[ $status =~ \"errors\":\[\"([^\"\\]|\\.)*\",\"([^\"\\]|\\.)*\"\] ]]'
-check "the recorder has stopped" '[[ $status == *"port cap0: the recorder stopped: "* ]]'
-check "the write of the capture file has failed" '[[ $status == *"writing $file: "* ]]'
+own=$capture-A.pcapng.failed
+note=$capture.capture.json
+check "capture started" '[[ $started == *"\"ev\":\"started\""* ]] && [ -n "$capture" ]'
+check "status names the port whose recorder has stopped" \
+    '[[ $status == *"\"errors\":[\"port cap0: the recorder stopped: "* ]]'
 check "files does not list the running capture" '[ "$running" = "$none" ]'
-check "stop fails with an error" '[[ $stopped == *"\"ev\":\"error\",\"cmd\":\"stop\""* ]]'
-check "file set aside as .failed" '[ -n "$file" ] && [ -e "$captures/$file.failed" ]'
-check "no plain capture file left" '! ls "$captures" | grep -q "\.scope\.pcapng$"'
-check "the recorder's file kept as -A.pcapng.failed, not empty" \
-    '[ -n "$file" ] && [ -s "$captures/$own" ]'
-check "stop names the recorder's file" '[[ $stopped == *" own file is kept as captures/$own"* ]]'
-check "files lists the recorder's file alone" '[ "$files" = "$only" ]'
-check "no hidden file of the recorder left" '! ls -A "$captures" | grep -q "\.rec$"'
+check "stop answers stopped and names the port" \
+    '[[ $stopped == *"\"ev\":\"stopped\""*"\"failed\":{\"cap0\":\"the recorder stopped: "* ]]'
+check "the recording is kept as -A.pcapng.failed, not empty" '[ -s "$captures/$own" ]'
+check "files lists it" \
+    '[[ $files == *"{\"name\":\"$own\",\"size\":$(($(wc -c <"$captures/$own")))}"* ]]'
+check "files lists the note, or stop says why it is not written" \
+    '[[ $files == *"\"name\":\"$note\""* ||
+        $stopped == *"\"missing\":{\"note\":\"the note $note "* ]]'
+check "no hidden file left" '! ls -A "$captures" | grep -q "^\."'
 check "no recorder left" '! pgrep -u "$user" -f "$fake" >/dev/null'
 if [ $fail = 0 ]; then echo PASS; else echo FAIL; echo "--- agent stderr"; tail -20 "$work/agent.err"; fi
 exit $fail

@@ -120,9 +120,12 @@ const GAP: i64 = 107_300_000;
 const RESTART: Fault = Fault::Restart {
     at_ns: AT,
     gap_ns: GAP,
+    lost_net: None,
+    lost: None,
 };
 
-/// The frames of `fs` with their times counted from `from`, without their `nth`, as of one run.
+/// The frames of `fs` with their times counted from `from`, without their `nth` and the numbers of
+/// their messages, as of one run.
 fn counted_from(fs: &[Planned], from: i64) -> Vec<Planned> {
     fs.iter()
         .map(|p| Planned {
@@ -130,6 +133,7 @@ fn counted_from(fs: &[Planned], from: i64) -> Vec<Planned> {
             nth: None,
             due_ns: p.due_ns.map(|t| t - from),
             run: 0,
+            message: synth::Message { n: 0, ..p.message },
             ..p.clone()
         })
         .collect()
@@ -167,6 +171,8 @@ fn restart_removes_a_frame_planned_at_its_time() {
         let got = run(vec![Fault::Restart {
             at_ns,
             gap_ns: 1_000_000,
+            lost_net: None,
+            lost: None,
         }]);
         for net in [Net::A, Net::B] {
             let before = |p: &&Planned| p.net == net && p.vl == VL17 && p.t_ns <= at;
@@ -208,7 +214,10 @@ fn restart_sees_the_frames_as_the_faults_before_it_left_them() {
     };
     assert!(matches!(
         scenario(4, vec![RESTART, lost]).frames(),
-        Err(ScenarioError::NoFrame { fault: 1, .. })
+        Err(ScenarioError::Fault {
+            fault: 1,
+            cause: Cause::NoFrame { .. }
+        })
     ));
 }
 
@@ -216,7 +225,12 @@ fn restart_sees_the_frames_as_the_faults_before_it_left_them() {
 fn a_second_restart_counts_the_run_from_the_first() {
     // 600 ms is past the 512 ms of the first schedule, but within the one sent again
     let at_ns = 600_000_000;
-    let second = Fault::Restart { at_ns, gap_ns: 0 };
+    let second = Fault::Restart {
+        at_ns,
+        gap_ns: 0,
+        lost_net: None,
+        lost: None,
+    };
     let got = run(vec![RESTART, second]);
     let one = run(vec![RESTART]).planned;
     let (before, again): (Vec<_>, Vec<_>) =
@@ -364,13 +378,7 @@ fn length_pads_or_cuts_and_keeps_the_sn_last() {
             len: (ETH_HDR + IP_HDR + UDP_HDR) as u16,
         }],
     );
-    assert_eq!(
-        short.frames(),
-        Err(ScenarioError::Field {
-            fault: 0,
-            field: "len"
-        })
-    );
+    assert_eq!(short.frames(), Err(Cause::Field("len").of(0)));
 }
 
 #[test]
@@ -386,6 +394,7 @@ fn length_of_a_short_message_leaves_its_padding_out_of_the_lengths() {
         let f = Scenario {
             table: table.clone(),
             periods: 1,
+            data: Data::Offsets,
             faults: vec![Fault::Length {
                 net: Nets::A,
                 vl: VL17,
@@ -453,13 +462,7 @@ fn length_of_a_fragment_keeps_the_udp_length() {
             .frames()
         };
         assert_eq!(at_min(min).unwrap().planned.len(), base.len());
-        assert_eq!(
-            at_min(min - 1),
-            Err(ScenarioError::Field {
-                fault: 0,
-                field: "len"
-            })
-        );
+        assert_eq!(at_min(min - 1), Err(Cause::Field("len").of(0)));
     }
 }
 
@@ -504,10 +507,10 @@ fn a_broken_checksum_stays_broken_after_later_edits() {
         delta: 1,
     };
     for later in [extra, ip_len] {
-        let got = run(vec![broken, later]);
+        let got = run(vec![broken.clone(), later.clone()]);
         assert!(!ip_valid(get(&got.planned, Net::A, VL17, nth)), "{later:?}");
         // the same edit alone keeps the header valid
-        let alone = run(vec![later]);
+        let alone = run(vec![later.clone()]);
         assert!(
             ip_valid(get(&alone.planned, Net::A, VL17, nth)),
             "{later:?}"
@@ -603,7 +606,7 @@ fn fcs_bad_marks_the_frame_and_keeps_its_bytes() {
         vl: VL17,
         nth: 20,
     };
-    let (b, g) = edited_a(fault, VL17, 20);
+    let (b, g) = edited_a(fault.clone(), VL17, 20);
     assert!(g.bad_fcs && !b.bad_fcs);
     assert_eq!(g.bytes, b.bytes);
     let t = run(vec![fault]).touched;
@@ -693,9 +696,8 @@ fn wrong_net_onto_a_vl_already_there_overlaps() {
             e,
             ScenarioError::Overlap {
                 net: Net::B,
-                vl: VL17,
-                next_vl: VL17,
-                ..
+                first: Named { vl: VL17, .. },
+                next: Named { vl: VL17, .. }
             }
         ),
         "{e:?}"
@@ -748,7 +750,7 @@ fn an_added_frame_is_never_due() {
         count: 3,
     };
     for (fault, n) in [(extra, 1), (burst, 3)] {
-        let got = run(vec![fault]).planned;
+        let got = run(vec![fault.clone()]).planned;
         let (added, own): (Vec<_>, Vec<_>) = got.iter().partition(|p| p.nth.is_none());
         assert_eq!(added.len(), n);
         assert!(added.iter().all(|p| p.due_ns.is_none()), "{fault:?}");
@@ -782,6 +784,8 @@ fn a_frame_is_due_in_the_run_of_the_end_system_it_belongs_to() {
     let second = Fault::Restart {
         at_ns: AT + GAP + 100_000_000,
         gap_ns: 50_000_000,
+        lost_net: None,
+        lost: None,
     };
     let got = run(vec![late, RESTART, second]).planned;
     let starts = [0, AT + GAP, AT + GAP + 150_000_000];

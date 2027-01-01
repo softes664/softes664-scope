@@ -21,14 +21,13 @@ fn ports_of_two_end_systems_are_refused() {
 }
 
 #[test]
-fn a_port_without_link_starts_and_the_file_names_the_end_system() {
+fn a_port_without_link_starts_and_the_note_names_the_end_system() {
     let env = Env::new("pa=idle;pb=idle");
     let server = env.serve();
     let mut c = server.connect();
     env.set_sys("pa", "operstate", "down");
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
-    assert!(file.ends_with("Z-es-2.scope.pcapng"), "{file}");
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
-    let meta = env.capture(&file).meta.unwrap();
-    assert_eq!(meta.board.as_deref(), Some("es-2"));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
+    assert!(capture.ends_with("Z-es-2"), "{capture}");
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
+    assert_eq!(env.note(&capture).end_system, "es-2");
 }

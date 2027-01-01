@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! "From this computer…": the file chooser's answer comes later, and counts only while the place
+//! "Choose file…": the file chooser's answer comes later, and counts only while the place
 //! it was asked for is still there.
 
 use super::*;
@@ -9,7 +9,7 @@ use crate::gui::capture::form::Action;
 use crate::gui::chooser::tests::{StandIn, show};
 use crate::gui::chooser::{Chooser, What};
 
-/// The open dialog, ready to start with a table of the capture machine, with its chooser.
+/// The open dialog, ready to start with a table, with its chooser.
 struct Desk {
     ctx: egui::Context,
     d: Dialog,
@@ -50,7 +50,7 @@ impl Desk {
         show(&mut self.chooser, &self.ctx);
     }
 
-    /// "From this computer…" pressed: the chooser is open.
+    /// "Choose file…" pressed: the chooser is open.
     fn ask(&mut self) {
         self.act(Action::TableHere);
         self.pass();
@@ -73,8 +73,7 @@ fn the_chosen_table_is_taken() {
     desk.act(Action::Toggle(Network::B));
     desk.act(Action::EndSystem("es-1".into()));
     let table = desk.choose().unwrap();
-    assert_eq!(table.name, "tx_100.table.bin");
-    assert_eq!(table.origin, Origin::Here);
+    assert_eq!(table.path, data("tx_100.table.bin"));
     assert!(table.good().is_some());
 }
 
@@ -135,7 +134,11 @@ fn an_answer_whose_place_is_gone_is_dropped() {
         desk.d.m = ready();
         desk.d.show_window();
         desk.ask();
-        assert_eq!(desk.choose().unwrap().origin, Origin::Here, "{how}");
+        assert_eq!(
+            desk.choose().unwrap().path,
+            data("tx_100.table.bin"),
+            "{how}"
+        );
     }
     assert!(kept.is_empty(), "taken although {kept:?}");
 }

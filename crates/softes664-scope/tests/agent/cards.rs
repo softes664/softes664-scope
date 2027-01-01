@@ -133,8 +133,8 @@ fn a_card_that_changes_later_does_not_end_the_agent() {
     let env = Env::new("pa=idle");
     let (_server, mut c) = env.client();
     wrong_card(&env, "pb");
-    let file = started_file(c.cmd(&start_line(&["pa"])));
-    c.stop(&file);
+    let capture = started(c.cmd(&start_line(&["pa"])));
+    c.stop(&capture);
 }
 
 /// A clock that comes while the agent looks again lets it start; until then it has touched nothing.
@@ -155,8 +155,8 @@ fn a_fault_that_goes_away_lets_the_agent_start() {
     recordable_card(&env.dir.path().join("sys/class/net/pa"));
     server.serves().unwrap();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa"])));
-    c.stop(&file);
+    let capture = started(c.cmd(&start_line(&["pa"])));
+    c.stop(&capture);
 }
 
 /// A signal ends the wait at once, as it ends an agent that serves.

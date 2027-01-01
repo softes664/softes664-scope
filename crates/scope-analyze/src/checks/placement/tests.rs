@@ -33,6 +33,7 @@ fn at_records(recs: &[Rec], at: &[(usize, &str)]) -> Outcome {
     Outcome {
         failures: at.iter().map(failure).collect(),
         blocked_by: None,
+        ..Outcome::default()
     }
 }
 

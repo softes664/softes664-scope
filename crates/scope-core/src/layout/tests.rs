@@ -201,16 +201,18 @@ fn vl_short_message_gets_padding_and_sn_last() {
 }
 
 #[test]
-fn vl_truncated_record_says_so_and_keeps_the_sn() {
-    // IPv4 claims 200 bytes, the record has 68: payload shown to the SN, marked truncated
+fn a_total_length_beyond_the_record_gives_the_payload_that_is_there() {
+    // IPv4 claims 200 bytes, the record has 68: the payload ends at the SN, and nothing is said of the rest
     let body = udp(0x1234, 0x5678, &[0xAA; 25]);
     let rec = vl_record(&body, 200, 0, false, 68, 9);
     let groups = layout(&rec, FrameKind::Data);
     assert_covers_once(&groups, rec.len());
     assert!(!has(&groups, "Padding"));
     let payload = field(&groups, "UDP payload");
-    assert_eq!(payload.bytes, 42..67);
-    assert!(payload.value.contains("truncated"), "{}", payload.value);
+    assert_eq!(
+        (payload.bytes.clone(), payload.value.as_str()),
+        (42..67, "25 B")
+    );
     assert_eq!(field(&groups, "Sequence Number").value, "9");
 }
 
@@ -475,19 +477,60 @@ fn a_vl_record_cut_after_its_ipv4_header_shows_the_headers_and_the_sn() {
 }
 
 #[test]
-fn a_vl_record_with_ipv4_options_keeps_its_udp_group_at_byte_34() {
+fn the_udp_header_of_a_vl_record_stands_after_the_ipv4_options() {
     let mut rec = cut_vl_record(68);
     rec[14] = 0x46;
+    rec.splice(34..34, [1; 4]);
+    rec[17] = 57;
     let mut all = vl_header_rows("4 / 24 B");
+    all[8] = ("IPv4", "Total length", 16, 18, "57");
     all.extend([
-        ("UDP", "Source port", 34, 36, "4660"),
-        ("UDP", "Destination port", 36, 38, "22136"),
-        ("UDP", "Length", 38, 40, "33"),
-        ("UDP", "Checksum", 40, 42, "0x0000 (not used)"),
-        ("UDP payload", "UDP payload", 42, 67, "25 B"),
-        ("Sequence Number", "Sequence Number", 67, 68, "9"),
+        ("IPv4", "Options", 34, 38, "4 B"),
+        ("UDP", "Source port", 38, 40, "4660"),
+        ("UDP", "Destination port", 40, 42, "22136"),
+        ("UDP", "Length", 42, 44, "33"),
+        ("UDP", "Checksum", 44, 46, "0x0000 (not used)"),
+        ("UDP payload", "UDP payload", 46, 71, "25 B"),
+        ("Sequence Number", "Sequence Number", 71, 72, "9"),
     ]);
     assert_eq!(rows(&layout(&rec, FrameKind::Data)), want(&all));
+    // a later fragment has its payload there
+    rec[20] = 0x20;
+    rec[21] = 1;
+    let groups = layout(&rec, FrameKind::Data);
+    assert_covers_once(&groups, rec.len());
+    assert!(!has(&groups, "Source port"));
+    assert_eq!(field(&groups, "UDP payload").bytes, 38..71);
+    // header lengths that cannot be: below 20 B, and beyond the record
+    for ihl in [0x44, 0x4F] {
+        let mut rec = cut_vl_record(68);
+        rec[14] = ihl;
+        let groups = layout(&rec, FrameKind::Data);
+        assert_covers_once(&groups, rec.len());
+        assert!(!has(&groups, "Options"));
+        assert_eq!(field(&groups, "Source port").bytes, 34..36);
+    }
+}
+
+#[test]
+fn tftp_after_ipv4_options_has_its_opcode_and_file_name() {
+    let mut rec = plain_ipv4_record(&udp(0x1234, 69, b"\0\x01f.bin\0octet\0"), IPPROTO_UDP);
+    rec.splice(34..34, [1; 8]);
+    rec[14] = 0x47;
+    let groups = layout(&rec, FrameKind::Other(Proto::Tftp));
+    assert_covers_once(&groups, rec.len());
+    assert_eq!(field(&groups, "Options").bytes, 34..42);
+    assert_eq!(field(&groups, "Destination port").value, "69");
+    let opcode = field(&groups, "Opcode");
+    assert_eq!(
+        (opcode.bytes.clone(), opcode.value.as_str()),
+        (50..52, "1 RRQ")
+    );
+    assert_eq!(field(&groups, "File name").value, "f.bin");
+    // cut inside the opcode
+    let groups = layout(&rec[..51], FrameKind::Other(Proto::Tftp));
+    assert_covers_once(&groups, 51);
+    assert!(!has(&groups, "Opcode"));
 }
 
 #[test]

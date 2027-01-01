@@ -25,7 +25,7 @@
 //! | `--recording` | the recorder's file |
 //! | `--status` | the exit status the recorder ended with |
 //! | `--sent` | a schedule file and the log `txs` wrote for it (`tools/sender/txs.c`); once per sending, in the order they were sent. `txs` must have ended with exit status 0, since its log does not tell a frame without a stamp from one not sent |
-//! | `--want-status` | the exit status expected (0). With 1 the file must have no statistics block, and a last block that is cut is no fault |
+//! | `--want-status` | the exit status expected (0). With 1 the file must have no closing block, and a last block that is cut is no fault |
 //! | `--config` | the recorder's configuration file: the set-up line of the file must hold one of its lines |
 //! | `--from` | frames launched before this time may be missing at the start: the last ones before it are recorded without a gap |
 //! | `--until` | frames launched after this time may be missing at the end: the first ones after it are recorded without a gap |

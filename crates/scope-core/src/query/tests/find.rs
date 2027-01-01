@@ -25,7 +25,6 @@ fn an_empty_query_matches_every_frame_in_time_order() {
             fr(&r, 0, 5),
         ]
     );
-    assert_eq!(matches(&r, "net A t -1..10000ns").len(), 6, "no slot");
 }
 
 #[test]
@@ -33,8 +32,13 @@ fn target_gives_its_time_and_channel() {
     let r = two_nets();
     assert_eq!(fr(&r, 1, 2).t_ns(), 2500);
     assert_eq!(fr(&r, 1, 2).channel(), 1);
-    assert_eq!(sl(&r, 1, 1, 0).t_ns(), 4000);
-    assert_eq!(sl(&r, 1, 1, 0).channel(), 1);
+    let entry = Target::Slot {
+        channel: 1,
+        vl_row: 1,
+        slot: 0,
+        t_ns: 4000,
+    };
+    assert_eq!((entry.t_ns(), entry.channel()), (4000, 1));
 }
 
 #[test]
@@ -181,178 +185,6 @@ fn terms_are_anded() {
 }
 
 #[test]
-fn bare_warn_gives_each_warned_frame_and_slot_once() {
-    let r = two_nets();
-    assert_eq!(
-        matches(&r, "warn"),
-        vec![
-            fr(&r, 1, 0),
-            fr(&r, 0, 1),
-            fr(&r, 0, 2),
-            sl(&r, 0, 0, 1),
-            fr(&r, 1, 1),
-            fr(&r, 1, 2),
-            fr(&r, 1, 3),
-            fr(&r, 1, 4),
-            fr(&r, 0, 3),
-            sl(&r, 1, 0, 2),
-            fr(&r, 0, 4),
-            sl(&r, 1, 1, 0),
-            fr(&r, 0, 5),
-        ]
-    );
-}
-
-#[test]
-fn a_slot_sorts_after_a_frame_at_the_same_time() {
-    let r = two_nets();
-    assert_eq!(
-        matches(&r, "warn net A t 2000ns"),
-        vec![fr(&r, 0, 2), sl(&r, 0, 0, 1)]
-    );
-}
-
-#[test]
-fn one_frame_with_two_warnings_is_one_target() {
-    let r = two_nets();
-    assert_eq!(
-        matches(&r, "warn late,unmatched"),
-        vec![fr(&r, 0, 2), fr(&r, 0, 3)]
-    );
-    assert_eq!(matches(&r, "warn late"), vec![fr(&r, 0, 3)]);
-}
-
-#[test]
-fn each_warning_key_finds_what_it_names() {
-    let r = two_nets();
-    assert_eq!(matches(&r, "warn unparsed"), vec![fr(&r, 0, 4)]);
-    assert_eq!(matches(&r, "warn other"), matches(&r, "other"));
-    assert_eq!(matches(&r, "warn incomplete_message"), vec![fr(&r, 1, 0)]);
-    assert_eq!(matches(&r, "warn copy_skew"), vec![fr(&r, 1, 0)]);
-    assert_eq!(
-        matches(&r, "warn network_from_interface"),
-        vec![fr(&r, 1, 1)]
-    );
-}
-
-#[test]
-fn a_warning_with_a_payload_is_found_by_its_key() {
-    let mut r = two_nets();
-    let ch = r.channels.clone();
-    r.warnings.extend([
-        on_frame(WarningKind::SnRejected { psn: 20 }, Net::A, 0, &ch, 2),
-        on_frame(WarningKind::SnRestart, Net::B, 1, &ch, 1),
-        on_frame(WarningKind::NetworksMixed { frames: 3 }, Net::B, 1, &ch, 3),
-    ]);
-    assert_eq!(matches(&r, "warn sn_rejected"), vec![fr(&r, 0, 2)]);
-    assert_eq!(matches(&r, "warn sn_restart"), vec![fr(&r, 1, 1)]);
-    assert_eq!(matches(&r, "warn networks_mixed"), vec![fr(&r, 1, 3)]);
-}
-
-#[test]
-fn a_frame_check_warning_is_found_by_its_key() {
-    let kinds = [
-        (WarningKind::FrameShort, "frame_short"),
-        (WarningKind::FrameLong { lmax: 128 }, "frame_long"),
-        (WarningKind::SourceMac { mac: [2; 6] }, "source_mac"),
-        (
-            WarningKind::IpChecksum {
-                found: 1,
-                expected: 2,
-            },
-            "ip_checksum",
-        ),
-        (
-            WarningKind::IpLength {
-                total: 96,
-                room: 92,
-            },
-            "ip_length",
-        ),
-        (
-            WarningKind::IpDestination { addr: [10; 4] },
-            "ip_destination",
-        ),
-        (WarningKind::UdpPorts, "udp_ports"),
-    ];
-    for (kind, key) in kinds {
-        let mut r = two_nets();
-        let ch = r.channels.clone();
-        r.warnings.push(on_frame(kind, Net::B, 1, &ch, 1));
-        assert_eq!(matches(&r, &format!("warn {key}")), vec![fr(&r, 1, 1)]);
-    }
-}
-
-#[test]
-fn copy_sn_differs_is_found_on_its_frame() {
-    let mut r = two_nets();
-    let ch = r.channels.clone();
-    r.warnings.push(Warning {
-        other: Some((0, 2)),
-        ..on_frame(WarningKind::CopySnDiffers, Net::B, 1, &ch, 1)
-    });
-    assert_eq!(matches(&r, "warn copy_sn_differs"), vec![fr(&r, 1, 1)]);
-}
-
-#[test]
-fn host_frame_is_one_per_channel_host_is_every_host_frame() {
-    let r = two_nets();
-    assert_eq!(
-        matches(&r, "warn host_frame"),
-        vec![fr(&r, 0, 1), fr(&r, 1, 2)]
-    );
-    assert_eq!(matches(&r, "host").len(), 3);
-}
-
-#[test]
-fn missing_and_copy_missing_give_slot_targets() {
-    let r = two_nets();
-    assert_eq!(
-        matches(&r, "warn missing"),
-        vec![sl(&r, 1, 0, 2), sl(&r, 1, 1, 0)]
-    );
-    assert_eq!(matches(&r, "warn copy_missing"), vec![sl(&r, 0, 0, 1)]);
-    assert_eq!(
-        matches(&r, "warn missing,copy_missing"),
-        vec![sl(&r, 0, 0, 1), sl(&r, 1, 0, 2), sl(&r, 1, 1, 0)]
-    );
-}
-
-#[test]
-fn slot_targets_are_filtered_by_vl_net_and_t() {
-    let r = two_nets();
-    let q = "warn missing,copy_missing";
-    assert_eq!(matches(&r, &format!("{q} vl 19")), vec![sl(&r, 1, 1, 0)]);
-    assert_eq!(
-        matches(&r, &format!("{q} vl 17")),
-        vec![sl(&r, 0, 0, 1), sl(&r, 1, 0, 2)]
-    );
-    assert_eq!(matches(&r, &format!("{q} net A")), vec![sl(&r, 0, 0, 1)]);
-    assert_eq!(
-        matches(&r, &format!("{q} t 2500..3500ns")),
-        vec![sl(&r, 1, 0, 2)]
-    );
-    assert_eq!(matches(&r, &format!("{q} t 4000ns")), vec![sl(&r, 1, 1, 0)]);
-    assert_eq!(matches(&r, &format!("{q} t 4001ns")), vec![]);
-}
-
-#[test]
-fn sn_len_and_traffic_words_exclude_slots() {
-    let r = two_nets();
-    assert_eq!(matches(&r, "warn missing sn 0..255"), vec![]);
-    assert_eq!(matches(&r, "warn missing len >=0"), vec![]);
-    assert_eq!(matches(&r, "warn missing vlframes"), vec![]);
-    assert_eq!(
-        matches(&r, "warn sn 1..3"),
-        vec![fr(&r, 1, 0), fr(&r, 0, 2), fr(&r, 1, 1), fr(&r, 0, 3)]
-    );
-    assert_eq!(
-        matches(&r, "warn vlframes"),
-        vec![fr(&r, 1, 0), fr(&r, 0, 2), fr(&r, 1, 1), fr(&r, 0, 3)]
-    );
-}
-
-#[test]
 fn an_unknown_vl_lists_the_vls_present() {
     let r = two_nets();
     let e = find(&r, &parse("vl 17,20").unwrap()).unwrap_err();
@@ -373,7 +205,6 @@ fn an_unknown_vl_lists_the_vls_present() {
 fn an_unknown_network_lists_the_networks_present() {
     let mut r = two_nets();
     r.channels.truncate(1);
-    r.warnings.retain(|w| w.channel.is_none_or(|c| c == 0));
     let e = find(&r, &parse("vl 20 net B").unwrap()).unwrap_err();
     assert_eq!(
         e,

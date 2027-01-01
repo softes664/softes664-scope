@@ -25,6 +25,8 @@ pub(super) fn mismatch_lists() -> u64 {
 /// The counts of the searches that share what is remembered or held.
 #[derive(Debug, Default)]
 pub(super) struct Counts {
+    /// The searches from the first segment on.
+    pub searches: u64,
     /// The regions searched.
     pub searched: u64,
     /// The placements found with other pieces of a region left to search.
@@ -36,6 +38,11 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    /// Counts a search from the first segment on.
+    pub(super) fn searches_all(&mut self) {
+        self.searches = self.searches.saturating_add(1);
+    }
+
     /// Counts a region searched.
     pub(super) fn searches_region(&mut self) {
         self.searched = self.searched.saturating_add(1);

@@ -14,7 +14,7 @@ const BIG: u64 = 16 << 20;
 
 const HELLO: &str = r#"{"cmd":"hello"}"#;
 
-/// A capture file of `size` zero bytes in `captures/`.
+/// A recording of `size` zero bytes in `captures/`.
 fn put_capture(env: &Env, name: &str, size: u64) {
     fs::create_dir_all(env.captures()).unwrap();
     let f = fs::File::create(env.captures().join(name)).unwrap();
@@ -28,7 +28,7 @@ fn stale_socket(path: &Path) {
     until("nobody listens", || UnixStream::connect(path).err());
 }
 
-/// A connection that has asked for `file` and read only the `data` line of the answer.
+/// A connection that has asked for `capture` and read only the `data` line of the answer.
 fn stalled_fetch(server: &Server, file: &str) -> Client {
     let mut c = server.connect();
     assert_eq!(c.cmd(&fetch_line(file)), Event::Data { size: BIG });
@@ -151,11 +151,11 @@ fn a_socket_that_may_not_be_opened_is_refused_and_kept() {
 #[test]
 fn requests_behind_a_stalled_fetch_wait_for_it() {
     let env = Env::new("");
-    put_capture(&env, "big.scope.pcapng", BIG);
-    put_capture(&env, "small.scope.pcapng", 3);
+    put_capture(&env, "big-A.pcapng", BIG);
+    put_capture(&env, "small-A.pcapng", 3);
     let server = env.serve();
-    let mut stalled = stalled_fetch(&server, "big.scope.pcapng");
-    stalled.send(&delete_line("small.scope.pcapng"));
+    let mut stalled = stalled_fetch(&server, "big-A.pcapng");
+    stalled.send(&delete_line("small-A.pcapng"));
     for _ in 0..50 {
         stalled.send(STATUS);
     }
@@ -165,14 +165,14 @@ fn requests_behind_a_stalled_fetch_wait_for_it() {
         assert!(matches!(other.cmd(STATUS), Event::Status { .. }));
     }
     // The agent has not taken the `delete`: the connection's one answer is the fetch.
-    assert!(env.captures().join("small.scope.pcapng").exists());
+    assert!(env.captures().join("small-A.pcapng").exists());
 
     assert_eq!(stalled.payload(BIG).unwrap().len() as u64, BIG);
     assert!(matches!(stalled.ev(), Event::Done { .. }));
     assert_eq!(
         stalled.ev(),
         Event::Deleted {
-            file: "small.scope.pcapng".into()
+            file: "small-A.pcapng".into()
         }
     );
     for _ in 0..50 {
@@ -183,10 +183,10 @@ fn requests_behind_a_stalled_fetch_wait_for_it() {
 #[test]
 fn an_unread_fetch_does_not_delay_the_status_of_another() {
     let env = Env::new("");
-    put_capture(&env, "big.scope.pcapng", BIG);
+    put_capture(&env, "big-A.pcapng", BIG);
     let server = env.serve();
     let mut other = server.connect();
-    let _stalled = stalled_fetch(&server, "big.scope.pcapng");
+    let _stalled = stalled_fetch(&server, "big-A.pcapng");
     let ev = other.cmd(STATUS);
     assert!(matches!(ev, Event::Status { .. }), "{ev:?}");
 }
@@ -196,14 +196,14 @@ fn stop_must_name_the_running_capture() {
     let env = Env::new("cap0=idle");
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["cap0"])));
-    let other = "20260101T000000Z-x.scope.pcapng";
+    let capture = started(c.cmd(&start_line(&["cap0"])));
+    let other = "20260101T000000Z-x";
     let msg = error_msg(c.cmd(&stop_line(other)), "stop");
     assert_eq!(msg, format!("{other} is not a running capture"));
     let msg = error_msg(c.cmd(r#"{"cmd":"stop"}"#), "stop");
-    assert!(msg.contains("`file`"), "{msg}");
-    assert_eq!(c.running().file, file);
-    let stop = stop_line(&file);
+    assert!(msg.contains("`capture`"), "{msg}");
+    assert_eq!(c.running().capture, capture);
+    let stop = stop_line(&capture);
     let ev = c.cmd(&stop);
     assert!(matches!(ev, Event::Stopped { .. }), "{ev:?}");
     assert_eq!(error_msg(c.cmd(&stop), "stop"), "no capture runs");
@@ -253,20 +253,20 @@ fn takes_hello(server: &Server) -> Option<Client> {
     }
 }
 
+/// More than 64 KiB.
 #[test]
 fn a_line_too_long_is_skipped_on_its_connection_only() {
     let env = Env::new("");
     let server = env.serve();
     let (mut a, mut b) = (server.connect(), server.connect());
+    // spaces before the command: the longest line that is taken
+    let hello = format!("{HELLO:>width$}", width = (64 << 10) - 1);
+    assert!(matches!(a.cmd(&hello), Event::Hello { .. }));
     let mut w = a.r.get_ref();
-    let chunk = vec![b'x'; 1 << 20];
-    for _ in 0..32 {
-        w.write_all(&chunk).unwrap();
-    }
+    let part = vec![b'x'; 40 << 10];
+    w.write_all(&part).unwrap();
     assert_serves(&mut b);
-    for _ in 0..33 {
-        w.write_all(&chunk).unwrap();
-    }
+    w.write_all(&part).unwrap();
     a.send("");
     let msg = error_msg(a.ev(), "");
     assert!(msg.contains("longer than"), "{msg}");
@@ -277,14 +277,14 @@ fn a_line_too_long_is_skipped_on_its_connection_only() {
 #[test]
 fn a_connection_closed_in_a_fetch_frees_its_file_and_its_slot() {
     let env = Env::new("");
-    put_capture(&env, "big.scope.pcapng", BIG);
+    put_capture(&env, "big-A.pcapng", BIG);
     let server = env.serve();
     let mut clients: Vec<Client> = (0..15).map(|_| server.connect()).collect();
     for c in &mut clients {
         assert_serves(c);
     }
-    let stalled = stalled_fetch(&server, "big.scope.pcapng");
-    let delete = delete_line("big.scope.pcapng");
+    let stalled = stalled_fetch(&server, "big-A.pcapng");
+    let delete = delete_line("big-A.pcapng");
     let msg = error_msg(clients[0].cmd(&delete), "delete");
     assert!(msg.contains("in use"), "{msg}");
 
@@ -309,16 +309,16 @@ fn deleted(c: &mut Client, delete: &str) -> Option<()> {
 #[test]
 fn a_client_that_stops_reading_is_closed_after_the_write_timeout() {
     let env = Env::new("");
-    put_capture(&env, "big.scope.pcapng", BIG);
+    put_capture(&env, "big-A.pcapng", BIG);
     let socket = env.socket();
     let mut cmd = env.server_command(&socket);
     cmd.env("SCOPE_TEST_WRITE_TIMEOUT_MS", "200");
     let mut server = Server::spawn(cmd, &socket);
     server.serves().unwrap();
     let mut idle = server.connect();
-    let mut stalled = stalled_fetch(&server, "big.scope.pcapng");
+    let mut stalled = stalled_fetch(&server, "big-A.pcapng");
 
-    let delete = delete_line("big.scope.pcapng");
+    let delete = delete_line("big-A.pcapng");
     until("the fetch ends", || deleted(&mut idle, &delete));
     let cut = stalled.payload(BIG).unwrap_err();
     assert_eq!(cut.kind(), std::io::ErrorKind::UnexpectedEof, "{cut}");
@@ -329,11 +329,8 @@ fn a_missing_file_has_a_fixed_text() {
     let env = Env::new("");
     let server = env.serve();
     let mut c = server.connect();
-    let name = "gone.scope.pcapng";
+    let name = "gone-A.pcapng";
     for (cmd, line) in [("fetch", fetch_line(name)), ("delete", delete_line(name))] {
-        assert_eq!(
-            error_msg(c.cmd(&line), cmd),
-            "gone.scope.pcapng: no such file"
-        );
+        assert_eq!(error_msg(c.cmd(&line), cmd), "gone-A.pcapng: no such file");
     }
 }

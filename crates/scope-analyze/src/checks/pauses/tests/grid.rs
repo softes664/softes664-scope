@@ -12,6 +12,7 @@ use super::super::search::{REMEMBERED_BYTES, Remembered, fitting};
 use super::super::segments::{Segment, long_enough, segments};
 use super::super::{PlacementError, Seen, Tolerances};
 use super::captures::one_of;
+use super::kit::assert_doubt;
 use super::oracle::{self, Text};
 use super::*;
 
@@ -31,10 +32,10 @@ const SEEDS: Range<u64> = 0..3000;
 const MANY_SEEDS: Range<u64> = 0..1_000_000;
 
 /// A capture and what it is judged by.
-struct Capture {
-    schedule: Schedule,
-    tolerances: Tolerances,
-    frames: Vec<Seen>,
+pub(super) struct Capture {
+    pub schedule: Schedule,
+    pub tolerances: Tolerances,
+    pub frames: Vec<Seen>,
 }
 
 /// A number from 0 to `most`.
@@ -44,7 +45,7 @@ fn up_to(random: &mut Random, most: i64) -> i64 {
 
 /// A random capture of 2 to `most_segments` segments, 3 at most for a schedule of many entries:
 /// delays of 0 to Ls on a clock from standing still to faster than the schedule.
-fn capture(random: &mut Random, most_segments: u32) -> Capture {
+pub(super) fn capture(random: &mut Random, most_segments: u32) -> Capture {
     let vls = one_of(random, &SCHEDULES);
     let schedule = Schedule::new(entries_of(vls).unwrap());
     let bag_ns = 1000 * i64::from(vls.iter().map(|vl| vl.0).min().unwrap());
@@ -106,6 +107,8 @@ struct Outcomes {
     exact: u64,
     none: u64,
     not_unique: u64,
+    /// Of these the captures with a pause of one size only.
+    certain: u64,
     /// Placements found with other pieces of a region left to search: a few in a million captures.
     in_pieces: u64,
 }
@@ -128,6 +131,7 @@ fn compare_search(seeds: Range<u64>) -> Outcomes {
             segments: &cut,
             tolerances,
             drops: true,
+            left_out: &[],
         };
         let want = text.placement();
         match &want {
@@ -138,13 +142,17 @@ fn compare_search(seeds: Range<u64>) -> Outcomes {
                 outcomes.exact += u64::from(oracle::order(spread, limit).is_eq());
             }
             Ok(None) => outcomes.none += 1,
-            Err(()) => outcomes.not_unique += 1,
+            Err(()) => {
+                outcomes.not_unique += 1;
+                let in_doubt = assert_doubt(&text, frames).len();
+                outcomes.certain += u64::from(in_doubt + 1 < cut.len());
+            }
         }
         let want = want.map_err(|()| PlacementError::NotUnique);
         let ready: Vec<Segment> = Segment::all(&cut, schedule).unwrap();
         for most in [REMEMBERED_BYTES, 0, 160, 400] {
             let mut remembered = Remembered::new(most);
-            let found = fitting(schedule, &ready, tolerances, &mut remembered);
+            let found = fitting(schedule, &ready, tolerances, &mut remembered, None);
             let found = found.map(|found| found.map(|f| (f.opening, f.sizes)));
             assert_eq!(found, want, "{seed} {most}: {tolerances:?} {frames:?}");
             outcomes.in_pieces += remembered.counts.found_in_pieces;
@@ -177,6 +185,7 @@ fn compare_nearest(seeds: Range<u64>) {
             segments: &cut,
             tolerances: &tolerances,
             drops: false,
+            left_out: &[],
         };
         let want = text.nearest();
         let ready: Vec<Segment> = Segment::all(&cut, &schedule).unwrap();
@@ -189,13 +198,13 @@ fn compare_nearest(seeds: Range<u64>) {
     }
 }
 
-/// Verifies TOR-TXCAP-050, 093 and 099 against their text where a spread is often exactly Ls.
+/// Verifies TOR-TXCAP-050, 093, 099 and 159 against their text where a spread is often exactly Ls.
 #[test]
 fn captures_on_a_grid_have_the_placement_of_the_text() {
     let outcomes = compare_search(SEEDS);
     assert!(outcomes.fit > 300 && outcomes.exact > 100, "{outcomes:?}");
     assert!(
-        outcomes.none > 300 && outcomes.not_unique > 300,
+        outcomes.none > 300 && outcomes.not_unique > 300 && outcomes.certain > 100,
         "{outcomes:?}"
     );
 }

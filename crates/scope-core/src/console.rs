@@ -36,8 +36,7 @@ pub struct Console {
     pub a: NetLimits,
     /// Network B (`net net=1`).
     pub b: NetLimits,
-    /// No `run` line or `tpm` 0: Lb and `late_max` are unknown (the run gets a `ConsoleUnusable`
-    /// warning).
+    /// No `run` line or `tpm` 0: Lb and `late_max` are unknown (the fact `ConsoleUnusable`).
     pub unusable: bool,
 }
 

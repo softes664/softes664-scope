@@ -125,11 +125,8 @@ fn extra_and_burst_follow_only_a_frame_that_ends_a_message() {
         },
     ] {
         assert_eq!(
-            scenario(4, vec![fault]).frames(),
-            Err(ScenarioError::Field {
-                fault: 0,
-                field: "after_nth"
-            }),
+            scenario(4, vec![fault.clone()]).frames(),
+            Err(Cause::Field("after_nth").of(0)),
             "{fault:?}"
         );
     }
@@ -171,14 +168,7 @@ fn extra_needs_a_time_after_its_frame() {
         )
         .frames()
         .unwrap_err();
-        assert_eq!(
-            e,
-            ScenarioError::Field {
-                fault: 0,
-                field: "ns"
-            },
-            "{ns}"
-        );
+        assert_eq!(e, Cause::Field("ns").of(0), "{ns}");
     }
 }
 
@@ -199,10 +189,7 @@ fn extra_comes_before_the_vls_next_frame() {
     // VL 17 sends every 8 ms
     for ns in [8_000_000, 8_500_000, 16_500_000] {
         let e = extra(20, ns).unwrap_err();
-        let field = ScenarioError::Field {
-            fault: 0,
-            field: "ns",
-        };
+        let field = Cause::Field("ns").of(0);
         assert_eq!(e, field, "{ns}");
     }
     let got = extra(20, 7_000_000).unwrap();
@@ -259,13 +246,7 @@ fn a_burst_past_the_latest_time_is_refused() {
         count: 2,
     };
     let e = scenario(4, vec![shift, burst]).frames().unwrap_err();
-    assert_eq!(
-        e,
-        ScenarioError::Field {
-            fault: 1,
-            field: "count"
-        }
-    );
+    assert_eq!(e, Cause::Field("count").of(1));
 }
 
 #[test]

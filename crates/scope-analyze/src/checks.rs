@@ -14,6 +14,8 @@ use crate::cli::Options;
 use crate::limits::Limits;
 use crate::out::{Failure, Results};
 use crate::pcapng::Capture;
+use crate::result::codes::When;
+use crate::result::reasons::Reasons;
 
 mod board;
 mod datagrams;
@@ -28,12 +30,19 @@ mod placement;
 pub(crate) mod testkit;
 mod timing;
 mod tolerances;
+mod unfit;
 mod values;
 
-pub use board::{Board, BoardFrame};
+pub use board::{Board, BoardFrame, select};
+pub(crate) use board::{Destinations, source};
 pub(crate) use datagrams::{Datagrams, Ports};
-pub(crate) use pauses::{Placement, PlacementError};
+pub(crate) use pauses::{
+    Certain, Pauses, Placement, PlacementError, Refusal, of_run as placement_of,
+};
 pub(crate) use timing::{HidingStep, hiding_step, unnamed_early_frames};
+pub(crate) use unfit::{Entries, unfit};
+#[cfg(test)]
+pub(crate) use unfit::{cuts_counted, tests::whole};
 
 /// What the checks judge: the options, the decoded inputs, the limits they give, the ES frames
 /// of the capture, their places in the schedule, the ports they may be of and their datagrams.
@@ -41,6 +50,8 @@ pub(crate) use timing::{HidingStep, hiding_step, unnamed_early_frames};
 pub struct Inputs<'a> {
     /// The options of the run.
     pub options: Options,
+    /// Whether the run has a result file, for which the checks give their reasons too.
+    pub detailed: bool,
     /// The configuration table.
     pub table: Table,
     /// The capture.
@@ -58,28 +69,10 @@ pub struct Inputs<'a> {
 }
 
 impl<'a> Inputs<'a> {
-    /// The inputs of a run, with the ES frames of `capture` selected once for `table` and the
-    /// network of `options`, and placed on the entries of the schedule; `limits` are those of these
-    /// inputs ([`inputs::limits`](crate::inputs::limits)).
-    ///
-    /// # Errors
-    /// An input error: the capture has no placement to judge.
+    /// The inputs of a run without a result file: the `limits` of `table` and `capture`
+    /// ([`inputs::limits`](crate::inputs::limits)), the ES frames `board` of the capture
+    /// ([`select`]) and their `placement` ([`placement_of`], or one a test gives).
     pub(crate) fn new(
-        options: Options,
-        table: Table,
-        capture: Capture<'a>,
-        limits: Limits,
-    ) -> Result<Inputs<'a>, PlacementError> {
-        let board = board::select(&table, &capture, options.net);
-        let placement = pauses::of_run(&table, &capture, &limits, &board)?;
-        Ok(Inputs::placed(
-            options, table, capture, limits, board, placement,
-        ))
-    }
-
-    /// Such inputs with the ES frames `board` of `capture` placed by `placement`: that of the run,
-    /// or one a test gives.
-    fn placed(
         options: Options,
         table: Table,
         capture: Capture<'a>,
@@ -91,6 +84,7 @@ impl<'a> Inputs<'a> {
         let datagrams = Datagrams::of_run(&board, &ports, &placement);
         Inputs {
             options,
+            detailed: false,
             table,
             capture,
             limits,
@@ -99,6 +93,23 @@ impl<'a> Inputs<'a> {
             ports,
             datagrams,
         }
+    }
+
+    /// No reason yet; it takes, for a run with a result file, those of the codes that are judged
+    /// with its placement or without one.
+    ///
+    /// Implements: TOR-TXCAP-161
+    pub(crate) fn reasons(&self) -> Reasons {
+        if !self.detailed {
+            return Reasons::default();
+        }
+        Reasons::of_run(match &self.placement {
+            Placement::NoFrame => vec![],
+            Placement::NotTaken(_) => vec![When::Unplaced],
+            Placement::Placed(p) if p.fits => vec![When::Placed, When::Fitting, When::Sure],
+            Placement::Placed(p) if p.pauses.is_empty() => vec![When::Placed, When::Sure],
+            Placement::Placed(_) => vec![When::Placed],
+        })
     }
 }
 
@@ -116,6 +127,18 @@ pub struct Outcome {
     /// the lowest; of the blockers of all checks of a requirement, the lowest that qualifies is
     /// named).
     pub blocked_by: Option<u16>,
+    /// Why it failed and what it could not judge, for the result file.
+    pub reasons: Reasons,
+}
+
+impl Outcome {
+    /// One that found nothing yet on `inputs`.
+    fn of(inputs: &Inputs<'_>) -> Outcome {
+        Outcome {
+            reasons: inputs.reasons(),
+            ..Outcome::default()
+        }
+    }
 }
 
 /// What stands between the texts of the failures of one requirement at one place.
@@ -248,6 +271,7 @@ pub fn run_with(uids: &[u16], registry: &[Check], inputs: &Inputs<'_>) -> Result
     let mut judged = Vec::new();
     let mut blocks: Vec<(u16, Vec<u16>)> = Vec::new();
     let mut not_built = Vec::new();
+    let mut reasons = Reasons::new(inputs.detailed);
     for &uid in uids {
         let mut built = false;
         let mut by = Vec::new();
@@ -256,6 +280,7 @@ pub fn run_with(uids: &[u16], registry: &[Check], inputs: &Inputs<'_>) -> Result
             let outcome = (check.run)(inputs);
             judged.extend(outcome.failures);
             by.extend(outcome.blocked_by);
+            reasons.append(outcome.reasons);
         }
         if !by.is_empty() {
             blocks.push((uid, by));
@@ -290,6 +315,7 @@ pub fn run_with(uids: &[u16], registry: &[Check], inputs: &Inputs<'_>) -> Result
     Results {
         failures,
         values: values::values(inputs),
+        reasons,
     }
 }
 

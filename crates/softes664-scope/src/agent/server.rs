@@ -62,11 +62,14 @@ pub fn run(read: Loaded, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<(), Strin
     let cfg = Config::new(read)?;
     let timeout = crate::remote::test_ms(WRITE_TIMEOUT_ENV, WRITE_TIMEOUT);
     let data = lock_data(&data_dir)?;
+    if let Err(e) = port_lock::let_group_read(&data_dir) {
+        elog!("agent: {e}; no traffic can be sent on such a port");
+    }
     // Only now: another agent on this folder would be the one whose recorders run.
     if !port_lock::wait_for_former(&data_dir, &rx)? {
         return Ok(());
     }
-    let cut = store::take_over(&cfg.captures());
+    store::take_over(&cfg.captures());
     let (place, listener) = Place::take(&socket, data)?;
     let open = Arc::new(AtomicUsize::new(0));
     let accepting = {
@@ -79,7 +82,6 @@ pub fn run(read: Loaded, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<(), Strin
     }
     elog!("agent: serving on {}", socket.display());
     let mut agent = Agent::new(cfg, tx, rx);
-    agent.captures.cut_before(cut);
     agent.serve();
     place.leave();
     // Without their senders the writers write what is queued, then close.
@@ -326,8 +328,8 @@ fn connection(
     Ok(())
 }
 
-/// `line` is a `hello`; a long line is not looked at (a `start` may have 64 MiB), the main thread
-/// answers it.
+/// `line` is a `hello`; a long line is not looked at (one may have 64 KiB), the main thread answers
+/// it.
 fn is_hello(line: &str) -> bool {
     line.len() <= 64 && proto::parse_command(line) == Ok(Command::Hello)
 }

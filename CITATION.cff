@@ -5,10 +5,10 @@ cff-version: 1.2.0
 title: "softes664-scope"
 message: "If you use softes664-scope, please cite the software."
 type: software
-abstract: "A desktop viewer for captures of an ARINC 664 Part 7 End System against the schedule of its configuration table, with a capture agent for the capture host."
+abstract: "Records, checks, displays and generates network traffic of an ARINC 664 Part 7 End System."
 authors:
   - family-names: Tarandevich
     given-names: Konstantin
-version: 0.2.0
+version: 0.3.0
 license: Apache-2.0
 repository-code: "https://github.com/softes664/softes664-scope"

@@ -4,7 +4,8 @@
 //! The mode obtained, the line of the configuration file it chooses, and the start reads.
 
 use super::*;
-use crate::clock::Offset;
+use crate::clock::Reading;
+use crate::driver::KnownDriver;
 use crate::pcapng::walk;
 use crate::sim::{Event, FILTER_ALL, MS, Trouble};
 use crate::system::Stamp;
@@ -192,6 +193,16 @@ fn the_start_read_of_the_clock_is_repeated_for_a_close_sample() {
     }
 }
 
+/// A clock before its zero has no time for the file.
+///
+/// Verifies: TOR-CAPAG-024 (fails), TOR-CAPAG-035 (fails)
+#[test]
+fn a_clock_of_the_card_below_0_at_the_start_read_refuses() {
+    let mut host = Host::new();
+    host.card.clock.set(-1_000_000 * MS.cast_signed(), 0);
+    run(host, None).assert_refused(&["start read", "clock of the card below 0"]);
+}
+
 /// With the 5000 ppb of the line the limit after 10 s is 10 us + 55000 ppb of 10 s, 560 us.
 ///
 /// Verifies: TOR-CAPAG-032 (holds), TOR-CAPAG-032 (fails)
@@ -204,9 +215,10 @@ fn the_check_of_the_clock_begins_with_the_start_reads() {
         let mut run = run(host, None);
         run.recording();
         run.sim.sleep_ns(10_000 * MS);
-        let offset = Offset::of(&run.sim.clock().unwrap()).unwrap();
+        let samples = run.sim.clock().unwrap();
+        let reading = Reading::of(&samples, KnownDriver::Igb).unwrap();
         let mut clock = run.answer.unwrap().clock.unwrap();
-        assert_eq!(clock.follow(offset).is_ok(), holds, "{rate_ppb}");
+        assert_eq!(clock.follow(reading).is_ok(), holds, "{rate_ppb}");
         assert_eq!(clock.tx_timeouts(3), Ok(()));
         assert!(clock.tx_timeouts(4).is_err());
     }

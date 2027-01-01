@@ -1,22 +1,29 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The losses of the link: their marks and their number (TOR-CAPAG-018, 021, 027, 029, 030, 031).
+//! The losses of the link: their marks and their number (TOR-CAPAG-018, 021, 027, 029, 030, 031,
+//! 046).
 //!
 //! Input: the reads of the loss count, in the order they were made: the start read, one read in
-//! each pass, those made with the counters of the card, the end read. Output: the number N of the
-//! mark of each frame and the total K, or the abort when a loss was found too late to place its
-//! mark, the count fell or a number does not fit in 32 bits.
+//! each pass, or two where the first found a loss, those made with the counters of the card, the end
+//! read. Output: the number N of the mark of each frame and the total K, or the abort when the place
+//! of a loss among the frames is not certain, the count fell or a number does not fit in 32 bits.
 //!
 //! In a pass the frames are taken first and the count is read after, so the frames of a pass lie
-//! behind the losses that the read before it found, and before those its own read finds.
+//! behind the losses that the read before it found, and before those its own read finds. Where that
+//! read finds one, frames of before the loss can have come since they were taken: they are taken
+//! again and the link is read again. What the place of the mark rests on then, both taken for
+//! granted: every frame of before the loss can be taken by the second time, and a link that is lost
+//! stays away for longer than the 200 ms in which it has to be found, so that no frame of after the
+//! return is among them. One that is back sooner is mostly seen, by its carrier or by a second loss.
 
 use crate::ends::Abort;
 use crate::system::LinkRead;
 
-/// The longest time from the clock before a read to the clock after the next one in which a loss
-/// can still be placed between the frames (TOR-CAPAG-027).
-const LOSS_FOUND_WITHIN_NS: u64 = 20_000_000;
+/// The longest time from the clock before the last read of the count of a pass to the clock after the
+/// second read of the next one, with which a loss found there can be placed between the frames
+/// (TOR-CAPAG-046). Clock time: that in which the program was held is a part of it.
+const LOSS_FOUND_WITHIN_NS: u64 = 200_000_000;
 /// The name of the loss count in the system.
 const LOSS_COUNT: &str = "carrier_down_count";
 
@@ -25,7 +32,7 @@ const LOSS_COUNT: &str = "carrier_down_count";
 pub struct Losses {
     /// The count of the start read.
     start: u64,
-    /// The last read of a pass, or the start read.
+    /// The last read of the pass before, or the start read.
     last: LinkRead,
     /// The count read last, also with the counters of the card.
     newest: u64,
@@ -51,23 +58,58 @@ impl Losses {
     }
 
     /// Takes the read of a pass, made after its frames were taken and before they are written.
-    /// Returns whether it found a loss.
+    /// Returns whether it found a loss. `look_again` takes the frames that have come since and reads
+    /// the link once more; it is called only when the count is above that of the read before the
+    /// pass.
     ///
     /// # Errors
-    /// The abort when the count fell, or when it rose and the read ended more than 20 ms after the
-    /// read of the pass before began.
+    /// The abort when the count fell, when the second look failed, and when the place of the loss is
+    /// not certain: unless the count rose by one and stands at the second read, the carrier is absent
+    /// at both, and the second read of the count ended at most 200 ms after the last one of the pass
+    /// before began.
     ///
-    /// Implements: TOR-CAPAG-018, TOR-CAPAG-021, TOR-CAPAG-027
-    pub fn pass(&mut self, read: &LinkRead) -> Result<bool, Abort> {
+    /// Implements: TOR-CAPAG-018, TOR-CAPAG-021, TOR-CAPAG-027, TOR-CAPAG-046
+    pub fn pass(
+        &mut self,
+        read: &LinkRead,
+        look_again: impl FnOnce() -> Result<LinkRead, Abort>,
+    ) -> Result<bool, Abort> {
         self.not_fallen(read)?;
         let raised = read.count > self.last.count;
-        let elapsed_ns = read.after_ns.saturating_sub(self.last.before_ns);
-        if raised && elapsed_ns > LOSS_FOUND_WITHIN_NS {
-            return Err(Abort::LossLate { elapsed_ns });
-        }
+        let last = if raised {
+            let again = look_again()?;
+            self.not_fallen(&again)?;
+            self.placed(read, &again)?;
+            again
+        } else {
+            *read
+        };
         self.began = self.last.count;
-        self.last = *read;
+        self.last = last;
         Ok(raised)
+    }
+
+    /// Judges the two reads of a pass that found a loss. Where more than one condition does not hold,
+    /// the time is the cause, since it can have made the others.
+    ///
+    /// # Errors
+    /// The abort for the condition that does not hold.
+    ///
+    /// Implements: TOR-CAPAG-046
+    fn placed(&self, read: &LinkRead, again: &LinkRead) -> Result<(), Abort> {
+        let elapsed_ns = again.after_ns.saturating_sub(self.last.before_ns);
+        let losses = read.count.saturating_sub(self.last.count);
+        if elapsed_ns > LOSS_FOUND_WITHIN_NS {
+            Err(Abort::LossLate { elapsed_ns })
+        } else if losses != 1 {
+            Err(Abort::LossesAtOnce { losses })
+        } else if again.count != read.count {
+            Err(Abort::LostAgain)
+        } else if read.carrier || again.carrier {
+            Err(Abort::LinkBack)
+        } else {
+            Ok(())
+        }
     }
 
     /// Takes the read made with the counters of the card in the window. It finds no loss, the next
@@ -81,8 +123,8 @@ impl Losses {
         self.not_fallen(read)
     }
 
-    /// Takes the end read. Returns whether it found a loss; no frame follows it, so there is no
-    /// bound on its time.
+    /// Takes the end read. Returns whether it found a loss; no frame follows it, so its place is not
+    /// asked for.
     ///
     /// # Errors
     /// The abort when the count fell.

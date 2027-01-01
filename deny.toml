@@ -15,17 +15,12 @@ unmaintained = "all"
 unsound = "all"
 yanked = "deny"
 #
-# The four below are "unmaintained" notices, not vulnerabilities. Each reaches us only through
-# eframe 0.38 (the latest release) on Linux, and none has a safe upgrade. Drop an entry when
-# eframe moves off the crate.
+# The one below is an "unmaintained" notice, not a vulnerability. The crate reaches us only through
+# the window library of eframe 0.38 (the latest release) on Linux and has no safe upgrade. Drop the
+# entry when that library moves off it.
 ignore = [
     # ttf-parser: through ab_glyph, sctk-adwaita and winit (Wayland window decorations).
     { id = "RUSTSEC-2026-0192", reason = "unmaintained; only via eframe 0.38 -> winit on Linux, no upgrade" },
-    # zvariant, zbus_names, zvariant_derive: merged into zbus 6; we get zbus 5 through
-    # accesskit_unix (screen-reader support).
-    { id = "RUSTSEC-2026-0370", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
-    { id = "RUSTSEC-2026-0371", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
-    { id = "RUSTSEC-2026-0372", reason = "unmaintained; only via eframe 0.38 -> accesskit_unix -> zbus 5, no upgrade" },
 ]
 
 [licenses]

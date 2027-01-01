@@ -7,9 +7,12 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
 
+use softes664_capture_agent::clock::Reading as ClockReading;
+use softes664_capture_agent::environment::BootId;
 use softes664_capture_agent::pcapng::{
-    Packet, Section, Totals, enhanced_packet, first_blocks, statistics,
+    ClockBlock, Packet, Section, Totals, clock_block, enhanced_packet, first_blocks, statistics,
 };
 
 use super::*;
@@ -23,29 +26,31 @@ struct Reading {
     dir: tempfile::TempDir,
     lock: Option<File>,
     main: Receiver<Msg>,
-    frames: Receiver<ToWriter>,
+    frames: Arc<AtomicU64>,
     first: Receiver<usize>,
 }
 
 impl Reading {
-    /// The port 1 of the run 7; the writer's queue holds `queue` frames.
-    fn start(queue: usize) -> Self {
+    /// The port 1 of the run 7.
+    fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let lock = port_lock::take(dir.path(), "p").unwrap();
-        Self::start_in(dir, Some(lock), queue)
+        Self::start_in(dir, Some(lock))
     }
 
     /// The same on a port whose recorder is gone before the first look, with `bytes` in its file.
     fn start_late(bytes: &[u8]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        drop(port_lock::take(dir.path(), "p").unwrap());
+        let lock = port_lock::take(dir.path(), "p").unwrap();
+        // not by its end: a child that another test starts just then has a copy
+        lock.unlock().unwrap();
         append(&dir.path().join("rec"), bytes);
-        Self::start_in(dir, None, 100)
+        Self::start_in(dir, None)
     }
 
-    fn start_in(dir: tempfile::TempDir, lock: Option<File>, queue: usize) -> Self {
+    fn start_in(dir: tempfile::TempDir, lock: Option<File>) -> Self {
         let (tell, main) = mpsc::channel();
-        let (to_writer, frames) = mpsc::sync_channel(queue);
+        let frames = Arc::new(AtomicU64::new(0));
         let (first_frame, first) = mpsc::channel();
         let reader = Reader {
             run_id: 7,
@@ -53,7 +58,7 @@ impl Reading {
             path: dir.path().join("rec"),
             lock: Arc::new(Watch::open(dir.path(), "p").unwrap()),
             first_frame: Some(first_frame),
-            frames: to_writer,
+            frames: Arc::clone(&frames),
             main: tell,
         };
         thread::spawn(move || reader.run(thread::spawn(|| {})));
@@ -105,22 +110,9 @@ impl Reading {
         );
     }
 
-    /// The stamps of the frames handed on so far.
-    fn stamps(&self) -> Vec<i64> {
-        let frames = self.frames.try_iter();
-        frames
-            .map(|f| match f {
-                ToWriter::Frame {
-                    iface: 1,
-                    stamp_ns,
-                    data,
-                } => {
-                    assert_eq!(data, [5; 60]);
-                    stamp_ns
-                }
-                _ => panic!("no frame of the port"),
-            })
-            .collect()
+    /// The frames counted so far.
+    fn counted(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
     }
 }
 
@@ -165,11 +157,28 @@ fn totals(card_drops: u64, socket_drops: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// The reading of the clock of the card at `card_ns`.
+fn clock(card_ns: u64) -> Vec<u8> {
+    let boot = BootId::decode("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    let reading = ClockReading {
+        card_ns,
+        read_ns: card_ns + 8,
+        before_ns: card_ns,
+        after_ns: card_ns + 2000,
+    };
+    clock_block(&ClockBlock {
+        reading,
+        link_down: false,
+        boot: &boot,
+    })
+    .unwrap()
+}
+
 /// An empty file is no start; the first two blocks are, and what comes after the end of the
 /// recorder's last look is read too.
 #[test]
 fn a_file_is_read_along_to_its_end() {
-    let mut r = Reading::start(100);
+    let mut r = Reading::start();
     r.write(b"");
     assert!(r.told(EVERY * 4).is_none(), "started by an empty file");
     let head = head();
@@ -177,12 +186,17 @@ fn a_file_is_read_along_to_its_end() {
     assert!(r.told(EVERY * 4).is_none(), "started by a cut block");
     r.write(&head[head.len() - 1..]);
     r.started();
-    r.write(&[frame(1), frame(2)].concat());
+    r.write(&[clock(1), frame(1), clock(2), frame(2)].concat());
     assert_eq!(r.first.recv_timeout(LIMIT), Ok(1));
+    let t0 = Instant::now();
+    while r.counted() < 2 {
+        assert!(t0.elapsed() < LIMIT, "{} counted", r.counted());
+        thread::sleep(EVERY);
+    }
     r.write(&[frame(3), totals(4, 3)].concat());
     r.gone();
     r.ended(FileEnd::Whole { drops: Some(7) });
-    assert_eq!(r.stamps(), [1, 2, 3]);
+    assert_eq!(r.counted(), 3);
     assert!(r.first.try_recv().is_err(), "told once");
 }
 
@@ -205,7 +219,7 @@ fn a_start_seen_after_the_end_is_not_later() {
 /// The port ends only when its lock is free, whatever is in the file.
 #[test]
 fn totals_alone_are_no_end() {
-    let mut r = Reading::start(100);
+    let mut r = Reading::start();
     r.write(&[head(), totals(0, 0)].concat());
     r.started();
     assert!(r.told(EVERY * 4).is_none());
@@ -215,23 +229,28 @@ fn totals_alone_are_no_end() {
 
 #[test]
 fn a_file_without_its_totals_is_cut() {
-    for rest in [vec![], frame(2)[..50].to_vec(), totals(0, 0)[..20].to_vec()] {
-        let mut r = Reading::start(100);
+    for rest in [
+        vec![],
+        frame(2)[..50].to_vec(),
+        totals(0, 0)[..20].to_vec(),
+        clock(2),
+    ] {
+        let mut r = Reading::start();
         r.write(&[head(), frame(1), rest].concat());
         r.started();
         r.gone();
         r.ended(FileEnd::Cut);
-        assert_eq!(r.stamps(), [1]);
+        assert_eq!(r.counted(), 1);
     }
 }
 
 #[test]
 fn a_port_without_a_file_ends_too() {
-    let mut r = Reading::start(1);
+    let mut r = Reading::start();
     r.gone();
     r.ended(FileEnd::Cut);
     // one that is taken away again while it is open
-    let mut r = Reading::start(1);
+    let mut r = Reading::start();
     r.write(b"");
     thread::sleep(EVERY * 3);
     fs::remove_file(r.dir.path().join("rec")).unwrap();
@@ -242,7 +261,7 @@ fn a_port_without_a_file_ends_too() {
 /// Told at once and once, with the frames before it; the end still waits for the recorder.
 #[test]
 fn a_file_that_cannot_be_read_is_told_at_once() {
-    let mut r = Reading::start(100);
+    let mut r = Reading::start();
     r.write(&[head(), frame(1), vec![0; 12], frame(2)].concat());
     r.started();
     let msg = r.told(LIMIT);
@@ -261,7 +280,7 @@ fn a_file_that_cannot_be_read_is_told_at_once() {
     assert!(r.told(EVERY * 4).is_none());
     r.gone();
     r.ended(FileEnd::Unread);
-    assert_eq!(r.stamps(), [1]);
+    assert_eq!(r.counted(), 1);
 }
 
 /// A link in place of the file, a folder.
@@ -270,44 +289,10 @@ fn only_a_file_is_read() {
     let link = |path: &Path| std::os::unix::fs::symlink("/dev/null", path).unwrap();
     let folder = |path: &Path| fs::create_dir(path).unwrap();
     for make in [link as fn(&Path), folder] {
-        let mut r = Reading::start(1);
+        let mut r = Reading::start();
         make(&r.dir.path().join("rec"));
         assert!(matches!(r.told(LIMIT), Some(Msg::ReadFailed { .. })));
         r.gone();
         r.ended(FileEnd::Unread);
     }
-}
-
-/// The writer has said why it gives up; the port ends with its recorder all the same.
-#[test]
-fn a_writer_that_is_gone_is_no_fault_of_the_file() {
-    let mut r = Reading::start(1);
-    let (_, other) = mpsc::sync_channel(1);
-    r.frames = other;
-    r.write(&[head(), frame(1), totals(0, 0)].concat());
-    r.started();
-    assert!(r.told(EVERY * 4).is_none());
-    r.gone();
-    r.ended(FileEnd::Unread);
-}
-
-/// With a writer that is slow the reader waits, and nothing is lost.
-#[test]
-fn a_slow_writer_gets_every_frame() {
-    let mut r = Reading::start(1);
-    let all: Vec<Vec<u8>> = (1..=50).map(frame).collect();
-    r.write(&[head(), all.concat(), totals(0, 0)].concat());
-    r.started();
-    r.gone();
-    assert!(
-        r.told(EVERY * 4).is_none(),
-        "ended before its frames are taken"
-    );
-    let mut got = Vec::new();
-    while got.len() < 50 {
-        got.extend(r.stamps());
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert!(got.iter().copied().eq(1..=50), "{got:?}");
-    r.ended(FileEnd::Whole { drops: Some(0) });
 }

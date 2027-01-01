@@ -48,6 +48,7 @@ fn step(call: Call, before: &[Call]) -> Step {
         | Call::Driver
         | Call::OsRelease
         | Call::KernelRelease
+        | Call::BootId
         | Call::Look => Step::Checks,
         Call::IsRight(_) | Call::Correct(_) => Step::Settings,
         Call::OpenSocket

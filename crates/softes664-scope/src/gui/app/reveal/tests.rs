@@ -7,6 +7,7 @@ use std::path::Path;
 
 use egui::{Event, Pos2, Rect, Vec2};
 use scope_core::model::FrameKind;
+use scope_file::results::Results;
 
 use super::*;
 use crate::gui::app::Doc;
@@ -34,7 +35,7 @@ fn first(run: &Run, want: fn(&scope_core::model::Frame) -> bool) -> u32 {
 #[test]
 fn a_vl_frame_shows_in_its_vl_row_and_other_traffic_in_the_channel_row() {
     let (_, run) = sabre();
-    let index = TimelineIndex::new(&run);
+    let index = TimelineIndex::new(&run, &Results::default());
     let vl = first(&run, |f| matches!(f.kind, FrameKind::Data));
     let row = target_row(&index, &frame_target(&run, 0, vl));
     let RowKind::Vl(0, r) = row else {
@@ -61,9 +62,7 @@ fn a_vl_frame_shows_in_its_vl_row_and_other_traffic_in_the_channel_row() {
 #[test]
 fn a_slot_target_below_the_view_scrolls_its_vl_row_into_view() {
     let (path, run) = sabre();
-    let slots = &run.channels[0].vls[2].slots;
-    let slot = u32::try_from(slots.len() / 2).unwrap();
-    let t_ns = slots[slot as usize].t_ns;
+    let t_ns = 2_000_000_000;
     let mut app = App::blank();
     app.show(Doc::new(&path, run));
     app.open[0] = false;
@@ -72,7 +71,7 @@ fn a_slot_target_below_the_view_scrolls_its_vl_row_into_view() {
         Target::Slot {
             channel: 0,
             vl_row: 2,
-            slot,
+            slot: 5,
             t_ns,
         },
         Reveal::Centre,

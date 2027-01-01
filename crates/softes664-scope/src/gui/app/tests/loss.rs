@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The hidden capture dialog opens by itself when the connection of its capture is lost, and takes
-//! nothing of what the user is doing in the main window.
+//! The hidden capture dialog opens by itself when the connection of its capture is lost or its capture has
+//! ended with something to say, and takes nothing of what the user is doing in the main window.
 
 use super::*;
+use egui::{ViewportCommand, ViewportEvent, ViewportId};
+
+use crate::gui::capture::Dialog;
 use crate::gui::capture::tests::states;
 use crate::gui::chooser::tests::StandIn;
+use crate::order::Which;
 
 /// The viewer on the bench capture with the capture dialog in the state `name`, hidden.
 fn hidden(name: &str) -> Window {
@@ -22,7 +26,11 @@ fn hidden(name: &str) -> Window {
 
 /// The window of the dialog says that the connection was lost.
 fn told(w: &Window) -> bool {
-    let line = "The connection was lost.";
+    says(w, "The connection was lost.")
+}
+
+/// The window of the dialog says `line`.
+fn says(w: &Window, line: &str) -> bool {
     w.bounds(|n| n.value() == Some(line) || n.label() == Some(line))
         .is_some()
 }
@@ -49,6 +57,100 @@ fn a_loss_opens_the_window_once() {
         settle(&mut w);
         assert!(!w.app.capture.open, "{name}: closed, it stays closed");
     }
+}
+
+/// The first recording of a capture that has been copied.
+fn recording() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/tx_100.pcap")
+}
+
+/// Whether the capture is here or not: what went wrong in it is told, once.
+#[test]
+fn an_end_with_something_to_say_opens_the_window_once() {
+    const WHY: &str = "Something went wrong.";
+    let ends: [fn(&mut Dialog); 2] = [
+        |d| states::copied(d, &recording(), &[WHY]),
+        |d| states::not_copied(d, WHY),
+    ];
+    for (is_here, end) in [true, false].into_iter().zip(ends) {
+        let mut w = hidden("fetching");
+        end(&mut w.app.capture);
+        settle(&mut w);
+        assert!(says(&w, WHY), "here: {is_here}");
+        w.click(w.widget("Close").center());
+        settle(&mut w);
+        assert!(!w.app.capture.open, "here: {is_here}");
+    }
+}
+
+#[test]
+fn a_capture_that_ended_well_leaves_the_window_closed() {
+    let mut w = hidden("fetching");
+    states::copied(&mut w.app.capture, &recording(), &[]);
+    settle(&mut w);
+    assert_eq!(w.app.doc.as_ref().unwrap().name, "tx_100.pcap");
+    assert!(!w.app.capture.open);
+}
+
+/// The system asks the window to close, painted or not: whether the viewer refuses.
+fn refuses_close(w: &mut Window, painted: bool) -> bool {
+    let mut raw = egui::RawInput::default();
+    let root = raw.viewports.entry(ViewportId::ROOT).or_default();
+    root.events.push(ViewportEvent::Close);
+    let (app, frame) = (&mut w.app, &mut w.frame);
+    let commands = if painted {
+        let mut out = w.ctx.run_ui(raw, |ui| {
+            eframe::App::logic(app, ui.ctx(), frame);
+            eframe::App::ui(app, ui, frame);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&ViewportId::ROOT].commands.clone()
+    } else {
+        let logic = |ctx: &egui::Context| eframe::App::logic(app, ctx, frame);
+        let out = w.ctx.run_logic(&raw, logic);
+        out.viewport_commands.into_values().flatten().collect()
+    };
+    commands.contains(&ViewportCommand::CancelClose)
+}
+
+/// Its popup says why, or the window of the capture while none runs.
+#[test]
+fn the_viewer_stays_open_while_a_command_is_at_work() {
+    const WHY: &str = "The viewer stays open until the scripts have ended.";
+    for painted in [true, false] {
+        let mut w = hidden("fetching");
+        states::at_work(&mut w.app.capture);
+        assert!(refuses_close(&mut w, painted), "painted: {painted}");
+        settle(&mut w);
+        assert!(says(&w, WHY) && w.app.capture.open);
+
+        let mut w = hidden("fetching");
+        states::script(&mut w.app.capture, Which::After, Some(1), "$ off", &[]);
+        settle(&mut w);
+        assert!(!says(&w, WHY));
+        assert!(refuses_close(&mut w, painted), "painted: {painted}");
+        settle(&mut w);
+        assert!(says(&w, WHY) && !w.app.capture.open);
+        states::commands_ended(&mut w.app.capture);
+        settle(&mut w);
+        assert!(!says(&w, WHY) && !says(&w, "Running after.sh"));
+        assert!(!refuses_close(&mut w, painted), "painted: {painted}");
+    }
+}
+
+/// The recording opens behind the popup of the second script, which stays when it has failed.
+#[test]
+fn the_popup_stands_in_front_of_the_recording() {
+    let mut w = hidden("fetching");
+    states::script(&mut w.app.capture, Which::After, Some(1), "$ off", &[]);
+    states::copied(&mut w.app.capture, &recording(), &[]);
+    settle(&mut w);
+    assert!(w.app.doc.is_some() && !w.app.capture.open);
+    assert!(says(&w, "Running after.sh"));
+    let told = "The script failed: exit status 3.";
+    states::script(&mut w.app.capture, Which::After, None, "$ off", &[told]);
+    settle(&mut w);
+    assert!(says(&w, told) && says(&w, "Close"));
 }
 
 #[test]
@@ -253,8 +355,7 @@ fn a_loss_behind_the_file_chooser_leaves_its_answer() {
     settle(&mut w);
     assert!(told(&w));
     assert_eq!(screen.shown(), [What::Capture], "still open, and no other");
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/tx_100.pcap");
-    screen.choose(Some(&file));
+    screen.choose(Some(&recording()));
     settle(&mut w);
     assert_eq!(w.app.doc.as_ref().unwrap().name, "tx_100.pcap");
     assert!(told(&w));

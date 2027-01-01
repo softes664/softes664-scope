@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! What the tests of the binary give the agent: the stand-in card of a port, the configuration of
-//! the capture recorder and a configuration table. The integration tests compile this file too.
+//! the capture recorder and a configuration table; and what they get from it, a small recording and the
+//! note. The integration tests compile this file too.
 
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
+use scope_core::model::Net;
 use scope_core::table::H_SPEED;
 use scope_file::blocks::{self, Tlv, meta_tag};
+use scope_file::capture::{FORMAT, Note, Port};
 use softes664_capture_agent::driver::KnownDriver;
+use softes664_capture_agent::pcapng::{
+    Packet, Section, Totals, enhanced_packet, first_blocks, statistics,
+};
 
 /// A stand-in card that negotiates its speed, up to 1000 Mb/s (`card` in a fake sysfs, see
 /// `src/agent/speed.rs`), with every mode up to it supported and advertised.
@@ -77,6 +83,61 @@ pub fn table_of(mbps: u32) -> Vec<u8> {
     let mut bytes = include_bytes!("../../../tests/data/tx_100.table.bin").to_vec();
     bytes[H_SPEED..H_SPEED + 4].copy_from_slice(&mbps.to_be_bytes());
     bytes
+}
+
+/// The recording of `port` as the recorder writes it, with `frames` frames of 60 bytes and no loss.
+pub fn recording(port: &str, frames: u8) -> Vec<u8> {
+    let section = Section {
+        interface: port,
+        card: "8086:1521",
+        system: "Linux 7.0",
+        set_up: "softes664-capture/1 card=8086:1521 mode=adapter stamp_acc_ns=1 timebase_ppb=2 \
+                 evidence=T agent=0 config_sha256=0",
+    };
+    let mut file = first_blocks(&section).expect("the first blocks");
+    for n in 1..=frames {
+        let packet = Packet {
+            number: n.into(),
+            stamp_ns: 1_000_000 * u64::from(n),
+            tag: None,
+            data: &[n; 60],
+            losses: 0,
+        };
+        enhanced_packet(&packet, &mut file).expect("a frame");
+    }
+    let totals = Totals {
+        stamp_ns: 1_000_000_000,
+        card_drops: 0,
+        socket_drops: 0,
+        losses: 0,
+        damaged: 0,
+    };
+    file.extend(statistics(&totals).expect("the last block"));
+    file
+}
+
+/// The agent's note of a capture of `es-1` on `ports`.
+pub fn note(ports: &[(Net, &str)]) -> Vec<u8> {
+    let port = |&(network, port): &(Net, &str)| Port {
+        network,
+        port: port.into(),
+        started: "2026-12-26T10:15:00.310Z".into(),
+        ended: Some("2026-12-26T10:16:02.040Z".into()),
+        failed: None,
+    };
+    let note = Note {
+        format: FORMAT,
+        agent: "0.3.0".into(),
+        end_system: "es-1".into(),
+        speed_mbps: 100,
+        ports: ports.iter().map(port).collect(),
+        clocks: None,
+        cards_set: "2026-12-26T10:15:00.120Z".into(),
+        cards_back: Some("2026-12-26T10:16:02.900Z".into()),
+        reached_max_mb: None,
+        agent_toml_sha256: "ab".into(),
+    };
+    serde_json::to_vec(&note).expect("a note")
 }
 
 /// The sample capture `sabre_tx100` with a tag 15 in its `meta` block that says that the computer

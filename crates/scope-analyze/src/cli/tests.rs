@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The command line: the three options in any order, each defect of an argument, the options named
-//! as missing, and what is kept for the identification lines.
+//! as missing, and what is kept for the identification lines; those of the comparison in
+//! `comparison.rs`.
 
 use super::*;
+
+mod comparison;
+mod result;
 
 /// The command line of a run without a defect.
 const GOOD: [&str; 6] = ["--table", "t.bin", "--capture", "x.pcapng", "--net", "A"];
@@ -89,8 +93,17 @@ fn tor_txcap_002_013_the_three_options_are_taken_in_any_order() {
         [2, 1, 0],
     ] {
         let args = os(&order.map(|i| pairs[i]).concat());
-        assert_eq!(parse(&args).check(), Ok(Options { net: Net::A }));
+        assert_eq!(parse(&args).check(), Ok(Run::One(Options { net: Net::A })));
         assert_eq!(shown(&args), (vec!["A".into()], good_files()), "{args:?}");
+    }
+}
+
+#[test]
+fn tor_txcap_013_each_network_is_taken_and_shown() {
+    for (word, net) in [("A", Net::A), ("B", Net::B)] {
+        let args = with("--net", word);
+        assert_eq!(parse(&args).check(), Ok(Run::One(Options { net })));
+        assert_eq!(shown(&args), (vec![word.into()], good_files()));
     }
 }
 
@@ -147,11 +160,15 @@ fn tor_txcap_006_011_013_an_option_given_twice_is_refused_and_each_occurrence_ke
 
 #[test]
 fn tor_txcap_006_two_networks_are_shown_in_the_order_of_the_arguments() {
-    for (first, second) in [("B", "A"), ("A", "B")] {
+    for (first, second, cause) in [
+        ("B", "A", Refusal::Twice(Opt::Net)),
+        ("A", "B", Refusal::Twice(Opt::Net)),
+        ("C", "B", Refusal::Net),
+    ] {
         let mut args = led_by(&["--net", first]);
         args.pop();
         args.push(second.into());
-        assert!(parse(&args).check().is_err());
+        refused_for(&args, cause);
         assert_eq!(shown(&args).0, [first, second]);
     }
 }
@@ -181,10 +198,10 @@ fn tor_txcap_011_an_option_as_the_last_word_is_refused_and_has_no_line() {
 }
 
 #[test]
-fn tor_txcap_013_a_network_other_than_a_is_refused_and_shown_as_given() {
+fn tor_txcap_013_a_network_other_than_a_or_b_is_refused_and_shown_as_given() {
     for value in [
-        "B",
         "a",
+        "b",
         "",
         "A ",
         " A",
@@ -219,6 +236,9 @@ fn tor_txcap_002_011_every_other_word_is_an_unknown_option_and_the_next_one_is_r
         "--mode",
         "--version",
         "--net=A",
+        "--capture-c",
+        "--capture-A",
+        "--capture_a",
         "--Net",
         "-net",
         "net",
@@ -335,7 +355,7 @@ fn tor_txcap_113_a_value_that_is_not_utf8_is_refused_and_kept_as_given() {
 fn tor_txcap_011_the_first_defect_in_the_order_of_the_arguments_is_the_cause() {
     let defects: [(&[&str], Refusal); 6] = [
         (&["--bogus"], Refusal::Unknown { arg: 1 }),
-        (&["--net", "B"], Refusal::Net),
+        (&["--net", "C"], Refusal::Net),
         (&["--table", "a\n"], Refusal::Path(Role::Table)),
         (&["--capture", "a\n"], Refusal::Path(Role::Capture)),
         (
@@ -369,10 +389,10 @@ fn tor_txcap_006_a_missing_option_is_named_beside_every_other_defect() {
         assert!(missing.starts_with("missing option --"), "{text}");
         assert!(text.split(' ').any(|w| w == "--net"), "{text}");
     }
-    let r = refused(&os(&["--net", "B"]));
+    let r = refused(&os(&["--net", "C"]));
     assert_eq!(
         r.to_string(),
-        "option --net value outside its set: A; missing option --table --capture"
+        "option --net value outside its set: A or B; missing option --table --capture"
     );
 }
 

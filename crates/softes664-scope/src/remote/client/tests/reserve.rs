@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::remote::proto::{Command, Reservation, Reserve, Stopped, Totals};
+use crate::remote::proto::{Command, Finished, Reservation, Reserve};
 
 /// A session whose peer answers every command with the next of `answers`, and the commands it got.
 fn recorded(answers: Vec<Event>) -> (Session, Arc<Mutex<Vec<Command>>>) {
@@ -124,44 +124,31 @@ fn a_release_without_an_answer_is_aborted() {
 
 #[test]
 fn the_reservation_goes_with_start_and_stop() {
-    let totals = Totals {
-        frames: [].into(),
-        drops: [].into(),
-        size: 1,
-        ..Totals::default()
-    };
+    let stopped = Event::Stopped(Box::new(Finished {
+        capture: "x".into(),
+        ..Finished::default()
+    }));
     let (mut s, seen) = recorded(vec![
         Event::Started {
-            file: "x.scope.pcapng".into(),
+            capture: "x".into(),
         },
-        Event::Stopped(Stopped {
-            file: "x.scope.pcapng".into(),
-            totals: totals.clone(),
-        }),
-        Event::Stopped(Stopped {
-            file: "x.scope.pcapng".into(),
-            totals,
-        }),
+        stopped.clone(),
+        stopped,
     ]);
-    let table = CaptureTable::read(&data("tx_100.table.bin")).unwrap();
-    let request = Request {
-        ports: vec!["cap0".into()],
-        ..Request::default()
-    };
     let start = Start {
         reservation: Some("a-1".into()),
-        ..request.with(&table)
+        ..start()
     };
     s.start(start, None).unwrap();
-    s.stop("x.scope.pcapng", Some("a-1")).unwrap();
-    s.stop("x.scope.pcapng", None).unwrap();
+    s.stop("x", Some("a-1")).unwrap();
+    s.stop("x", None).unwrap();
     let seen = seen.lock().unwrap();
     let Command::Start(start) = &seen[0] else {
         panic!("{seen:?}")
     };
     assert_eq!(start.reservation.as_deref(), Some("a-1"));
     let stop = |reservation: Option<&str>| Command::Stop {
-        file: "x.scope.pcapng".into(),
+        capture: "x".into(),
         reservation: reservation.map(str::to_owned),
     };
     assert_eq!(seen[1..], [stop(Some("a-1")), stop(None)]);
@@ -181,6 +168,7 @@ fn status_gives_the_reservations() {
         captures: Vec::new(),
         last: Vec::new(),
         reservations: vec![held.clone()],
+        max_capture_mb: 2000,
         owed: Vec::new(),
     }]);
     assert_eq!(s.status(None).unwrap().reservations, [held]);

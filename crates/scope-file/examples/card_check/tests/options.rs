@@ -74,6 +74,10 @@ fn a_recorder_that_gave_up_as_expected_passes() {
     let file = b.file();
     let o = b.check_file(&file[..file.len() - 5], &wanted).passes();
     assert_eq!(o.number("frames_recorded"), 1199);
+    // or a reading of the clock
+    let file = [file, reading()].concat();
+    let o = b.check_file(&file, &wanted).passes();
+    assert_eq!(o.number("frames_recorded"), 1200);
 }
 
 #[test]
@@ -81,7 +85,7 @@ fn another_exit_status_than_expected_fails() {
     let mut b = Bench::new();
     b.check(&["--want-status", "1"]).fails_with(&[
         "exit status 0, not 1",
-        "a statistics block, though the recorder gave up",
+        "its closing block, though the recorder gave up",
     ]);
     b.status = 1;
     b.check(&[]).fails_with(&["exit status 1, not 0"]);

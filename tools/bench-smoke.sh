@@ -6,10 +6,10 @@
 # 5 s of one End System through its capture agent, fetch the file, then `info` on it.
 # Prints each step and stops at the first failure (exit 1).
 #
-# Usage: tools/bench-smoke.sh [--end-system NAME] [--host-table PATH]
+# Usage: tools/bench-smoke.sh [--end-system NAME] [--table FILE]
 #   --end-system NAME   the End System to capture, as the agent names it (default: the only one
 #                       the agent has; `capture` refuses when there are several)
-#   --host-table PATH   table on the host (default: the newest the agent lists)
+#   --table FILE        configuration table on this computer (default: none, at 100 Mb/s)
 #
 # Configuration, each from its variable, else from its key in bench/bench.toml (copy
 # bench/bench.example.toml):
@@ -29,7 +29,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/bench-lib.sh"
 
 usage() {
-    echo "usage: tools/bench-smoke.sh [--end-system NAME] [--host-table PATH]" >&2
+    echo "usage: tools/bench-smoke.sh [--end-system NAME] [--table FILE]" >&2
     exit 2
 }
 
@@ -51,9 +51,9 @@ while [ $# -gt 0 ]; do
             end_system=("--end-system=$2")
             shift 2
             ;;
-        --host-table)
+        --table)
             [ $# -ge 2 ] && [ -n "$2" ] || usage
-            table=(--host-table "$2")
+            table=("--table=$2")
             shift 2
             ;;
         -h | --help)
@@ -66,7 +66,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ ${#table[@]} -eq 0 ]; then
-    table=(--newest-host-table)
+    table=(--speed 100)
 fi
 
 bench=$("$root/tools/bench-target.sh")

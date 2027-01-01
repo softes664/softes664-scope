@@ -24,6 +24,7 @@ use crate::checks::testkit::{
     HOUR_NS, Rec, T0_NS, agent_capture, decoded, encode, inputs_of, least_step_ns, marked_capture,
     marked_file, rec, recs, run, sample, sample_every_ms, sample_most_jitter, set_clock, text,
 };
+use crate::cli::Net;
 
 /// J of the kit's table, ns.
 const SAMPLE_J_NS: i64 = 76_160;
@@ -160,10 +161,11 @@ fn tor_txcap_114_a_pause_of_one_fitting_size_is_not_placed() {
     let inputs = inputs_of(&t, &file).unwrap();
     let frames = seen(&inputs.capture, &inputs.board);
     let text = Text {
-        schedule: &Schedule::new(tx_entries(&t)),
+        schedule: &Schedule::new(tx_entries(&t, Net::A)),
         segments: &segments(&frames),
         tolerances: &Tolerances::of(&inputs.limits, &inputs.capture.setup),
         drops: false,
+        left_out: &[],
     };
     assert_eq!(text.fitting(), [(0, vec![3])]);
 }
@@ -291,7 +293,7 @@ fn tor_txcap_099_114_a_frame_too_soon_comes_before_two_fitting_sizes() {
 #[test]
 fn tor_txcap_012_114_a_run_without_a_placement_keeps_nothing_per_segment_and_entry() {
     let t = sample_every_ms();
-    assert_eq!(Schedule::new(tx_entries(&t)).repeat_len(), 131);
+    assert_eq!(Schedule::new(tx_entries(&t, Net::A)).repeat_len(), 131);
     let all = recs(&run(&t, 4));
     let lists_before = mismatch_lists();
     assert_eq!(taken(&t, &all, &[263]), Ok(Placed));
@@ -321,7 +323,7 @@ fn files_of(frames: &[Seen], acc_ns: i64) -> (Vec<u8>, Vec<u8>) {
     let mut t = only_vl_17(sample_most_jitter());
     t.entries.iter_mut().for_each(|e| e.time_us += 500);
     let t = decoded(&t).table;
-    assert_eq!(tx_entries(&t), entries_of(&[(1000, 500)]).unwrap());
+    assert_eq!(tx_entries(&t, Net::A), entries_of(&[(1000, 500)]).unwrap());
     let periods = u32::try_from(frames.len().div_ceil(t.entries.len())).unwrap();
     let sent = run(&t, periods);
     let stamped = frames.iter().zip(&sent);
@@ -347,7 +349,7 @@ fn tor_txcap_012_114_a_capture_of_a_long_search_fails_at_once() {
         let (table, capture) = files_of(&frames, tolerances.acc_ns);
         let args = ["--table", "t", "--capture", "c", "--net", "A"].map(OsString::from);
         let lists_before = mismatch_lists();
-        let report = crate::run::run(&args, |path| {
+        let report = crate::run::run(&args, |path: &Path| {
             let is_table = path == Path::new("t");
             Ok(if is_table { &table } else { &capture }.clone())
         });

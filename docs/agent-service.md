@@ -30,16 +30,16 @@ The commands below use these names:
 - The **capture recorder**, `softes664-capture-agent`, and its configuration file,
   `capture-recorder.conf`. The agent starts this small program for each port to record its frames
   ([capture-recorder.md](capture-recorder.md)). "Install" below puts both in their place.
-- The configuration table the End System runs, a file of format version 5. A capture runs at its
-  speed. Without a table, give the speed instead (`capture --speed 100`): the viewer then shows the
-  frames without their schedule.
+- The configuration table the End System runs, a file of format version 6, the one that the
+  analyzer judges. A capture runs at its speed. Without a table, give the speed instead
+  (`capture --speed 100`): the viewer then shows the frames without their schedule.
 
 If a network manager runs on the machine, tell it to leave the capture ports alone. Otherwise it may
 send requests of its own to the End System, or change the settings of the card.
 
 ### The cards
 
-The viewer judges each frame by the time the card gave it, so a capture is worth as much as the time
+The analyzer judges each frame by the time the card gave it, so a capture is worth as much as the time
 stamps of the card. The agent therefore records only with a model of card whose stamps were checked.
 Two things decide:
 
@@ -93,15 +93,15 @@ One archive holds all that the capture machine needs: the static Linux build. Do
 [Releases](https://github.com/softes664/softes664-scope/releases/latest) into one folder of the capture
 machine, or download them on your own computer and copy them there with `scp`:
 
-- `softes664-scope-0.2.0-linux-x86_64-musl.tar.gz`, the archive. `0.2.0` is the version;
+- `softes664-scope-0.3.0-linux-x86_64-musl.tar.gz`, the archive. `0.3.0` is the version;
 - `SHA256SUMS-linux-x86_64-musl`, its checksum.
 
 In that folder, check the archive, unpack it and go into the folder it makes:
 
 ```
 sha256sum -c SHA256SUMS-linux-x86_64-musl
-tar -xzf softes664-scope-0.2.0-linux-x86_64-musl.tar.gz
-cd softes664-scope-0.2.0-linux-x86_64-musl
+tar -xzf softes664-scope-0.3.0-linux-x86_64-musl.tar.gz
+cd softes664-scope-0.3.0-linux-x86_64-musl
 ```
 
 The first command prints the name of the archive and `OK`. Now install the program, the recorder and the
@@ -120,6 +120,12 @@ unpacked folder: steps 3 and 5 take a file from it.
 The archive also holds `scope-analyze`, which judges a recording against the configuration table
 ([analyzer.md](analyzer.md)). The agent does not need it. To use it on this machine, install it too:
 `sudo install -m 755 scope-analyze /usr/local/bin/`.
+
+It holds the **traffic sender** too, which sends prepared traffic to an End System out of other ports of this
+machine. A script of its own installs it, after the agent: see [traffic-sender.md](traffic-sender.md#install).
+A port is either for sending or for the agent: never add a port of the sender to `agent.toml`, later either.
+The **traffic generator**, `scope-traffic`, makes the files to send from a configuration table and needs no
+installation: see [traffic-generator.md](traffic-generator.md).
 
 This `softes664-scope` has no viewer. To use the viewer on the capture machine itself, start it from the
 unpacked folder of the other Linux archive, `linux-x86_64`, and do not install that one.
@@ -190,13 +196,13 @@ The other keys may be left out:
 | Key | Without it | What it is |
 |---|---|---|
 | `socket` | `/run/softes664-scope/agent.sock` | where the agent listens. Use no `:` in this path, and no `%`, `$` or `\` if the agent is reached through ssh: `--check` accepts them, but no address can name such a path |
-| `data_dir` | `/var/lib/softes664-scope` | the folder of the captures and of its own tables |
-| `table_roots` | none | more folders with configuration tables (see "Configuration tables") |
+| `data_dir` | `/var/lib/softes664-scope` | the agent keeps the captures there, in the folder `captures/` |
 | `recorder` | `/usr/local/bin/softes664-capture-agent` | the capture recorder. It has to be there |
 | `recorder_config` | `/etc/softes664-scope/capture-recorder.conf` | the recorder's configuration file, with a line for each model of network card that it can record with ([capture-recorder.md](capture-recorder.md)) |
+| `max_capture_mb` | `2000` | the maximum size of one capture in MB (10^6 bytes), a whole number from 1 on: its recordings of A and B together. The agent stops a capture that reaches it ("Room on the disk" under "[Where things are](#where-things-are)") |
 
-Every path is absolute. The file names no speed: a capture runs at the speed in the configuration
-table, or at the one given with `--speed`.
+Every path is absolute. The file names neither a speed nor a configuration table: both come with the
+request for a capture.
 
 Check the file. This starts nothing:
 
@@ -218,7 +224,7 @@ The agent reads the file only when it starts. After a change, restart it:
 
 This step is needed: the agent does not start when it may not read the clock of a port.
 
-Each port stamps frames with its own clock. To compare the copies of a frame on networks A and B,
+Each port stamps frames with its own clock. So that the viewer can show networks A and B on one time axis,
 the agent reads how far the two clocks are apart. It never sets them. The clocks are the devices
 `/dev/ptp0`, `/dev/ptp1` and so on, which by default only root may read. Give the group the right to
 read them with the file `/etc/udev/rules.d/90-ptp-read.rules`:
@@ -237,19 +243,20 @@ ls -l /dev/ptp*
 
 Each device now shows the group `softes664-scope` and `crw-r-----`.
 
-To see whether it works, make a capture of both networks when all is installed ("The first capture").
-It needs a table that sends a VL on both, and frames on both ports. Then run `softes664-scope info FILE`. It prints
-`A/B skew: max ...`. When the clocks could not be compared it prints `A/B skew: not measured (port clock
-offset unknown)`, and the viewer has the grey warning `A/B skew not checked: no offset between the port
-clocks`. The log of the agent then has the reason, such as a port that had no frame. With a table that
-sends no VL on both networks, `info` prints no `A/B skew` line.
+To see whether it works, make a capture of both networks when all is installed ("The first capture"), with
+frames on both ports, and run `softes664-scope info FILE` with one of the two recordings. With the line
+`clocks of A and B: aligned ± 120 ns` the clocks were read, with this error; the summary of the viewer has it too.
+With `fact: clocks of A and B not aligned`, which the viewer says in grey above the timeline, they were not: the
+log of the agent has the reason, such as a port that had no frame.
+How far apart the copies of a frame came on A and B is for the analyzer to say: it compares the two recordings
+by the clock readings in them ([analyzer.md](analyzer.md#the-comparison-of-a-and-b)).
 
 The recorder watches the clock of its card during the whole capture and ends when it cannot read it
-within 10 us. If the log of the agent says `no sample within 10000 ns`, or if `info` and the viewer
-say `port clock offset not usable (error ... us)` instead, the clocks were read, but too slowly: above
-an error of 10 us the copies are not compared. A likely cause of both is the power saving of PCI
-Express (ASPM), which lets the connection to the card sleep between two readings. Switch ASPM off in
-the BIOS for the slot of the card, start the machine again and make a new capture.
+within 10 us. If the log of the agent says `no sample within 10000 ns`, or if the error in the line
+`clocks of A and B: aligned ± ...` is above 10 us, the clocks were read, but slowly. A likely cause of
+both is the power saving of PCI Express (ASPM), which lets the connection to the card sleep between two
+readings. Switch ASPM off in the BIOS for the slot of the card, start the machine again and make a new
+capture.
 
 ### 5. The service
 
@@ -274,48 +281,23 @@ What the unit gives the agent, and why:
 | `CAP_NET_ADMIN` | to set the speed of a card, to switch it on and off, and, for the recorder, to set its queues and hardware time stamps |
 | `RuntimeDirectory=`, `RuntimeDirectoryMode=` | makes `/run/softes664-scope` for the socket, closed to everybody outside the group |
 | `StateDirectory=` | makes `/var/lib/softes664-scope` for the captures |
-| `KillMode=mixed`, `TimeoutStopSec=240` | at a stop, the agent itself stops its recorders, finishes the files and puts the cards back, one End System after another, up to 43 s each when the disk stalls and then the cards; 240 s are enough for 4 End Systems, give 60 s more for each further one |
+| `KillMode=mixed`, `TimeoutStopSec=240` | at a stop, the agent itself stops its recorders, finishes the files and puts the cards back, one End System after another, up to 35 s each when the disk stalls, without the cards; 240 s are enough for 4 End Systems. For more, set `TimeoutStopSec=` with `systemctl edit` (below), 60 s more for each further one |
 | `Restart=on-failure`, `RestartPreventExitStatus=2` | starts the agent again after a failure, but not after exit code 2: a configuration file that is refused, or 20 s in which the agent could not record, for example without a right ("When it does not start") |
 
 Give the unit no other capability: the accuracy of the time stamps was measured with these two. Do
-not add `PrivateDevices=yes` or `ProtectKernelTunables=yes` either. The recorder reads the clocks of
-the cards, `/dev/ptpN`, and works with files below `/sys`; without them nothing can be recorded.
+not add `PrivateDevices=yes`, `ProtectKernelTunables=yes` or `ProcSubset=pid` either. The recorder reads
+the clocks of the cards, `/dev/ptpN`, and `/proc/sys/kernel/random/boot_id`, and works with files below `/sys`;
+without them nothing can be recorded.
 
-If you change `socket` or `data_dir`, the unit has to give the agent those folders instead. The
-agent does not make them.
+To change the unit, do not edit the file: a new version replaces it. Run
+`sudo systemctl edit softes664-scope-agent` and write your lines there, below `[Service]`. They stay at every update
+and count from the next `sudo systemctl restart softes664-scope-agent` on.
 
-### 6. Configuration tables
+If you change `socket` or `data_dir`, the unit has to give the agent those folders too, since the agent does not make
+them. Write `RuntimeDirectory=NAME` for a folder in `/run` and `StateDirectory=NAME` for one in `/var/lib` in this way. A
+folder elsewhere you make yourself; it has to belong to the user `softes664-scope`.
 
-The table of a capture can come from the computer you work on. Then there is nothing to do here.
-
-It can also lie on the capture machine, and the agent offers those it finds. It looks in
-`/var/lib/softes664-scope/tables`. Make that folder once, after the first start of the service, so
-that the members of the group can put files there:
-
-```
-sudo install -d -o softes664-scope -g softes664-scope -m 2775 /var/lib/softes664-scope/tables
-```
-
-To offer tables from other folders, name those in `table_roots`:
-
-```toml
-table_roots = ["/srv/builds/*/tables"]
-```
-
-`*` and `?` stand for characters within one folder name. The agent looks at the files directly in
-such a folder, not in folders below it.
-
-The agent reads the files as the user `softes664-scope`. So that user must be able to read each
-file and to enter **every** folder on the way to it. A home folder is often closed to others; then
-the agent finds nothing there and says nothing about it. This shows whether a file can be read:
-
-```
-sudo -u softes664-scope head -c 4 /srv/builds/one/tables/es-1.bin
-```
-
-It prints `ESCT`, the first four characters of every table.
-
-### 7. Quiet ports
+### 6. Quiet ports
 
 Nothing on the capture machine should send on a capture port. When the link is lost while a frame of
 this machine waits to be sent there, the driver restarts the port and sets its clock anew. The recorder
@@ -356,8 +338,24 @@ ignores `ForkAfterAuthentication`, `RemoteCommand`, `LocalCommand`, `Tunnel`, `F
 
 If `socket` in `agent.toml` is another path, add it: `ssh://alice@capture-host/path/agent.sock`.
 
-The End System may be switched off when you start. Its frames are in the file from the moment the
+The End System may be switched off when you start. Its frames are recorded from the moment the
 link is there.
+
+### What a capture is
+
+A capture is a folder of files, made in `Documents/softes664-scope/captures/` of your home folder. Its name
+begins with the time of the start (UTC) and has the name of the End System. `20261220T101500Z-es-1` holds:
+
+| File | What it is |
+|---|---|
+| `20261220T101500Z-es-1-A.pcapng`, `...-B.pcapng` | the recordings of networks A and B |
+| `20261220T101500Z-es-1.capture.json` | the agent's note: End System, times, the clocks of the ports |
+| `20261220T101500Z-es-1.table.bin` | the configuration table |
+| `20261220T101500Z-es-1.user.json` | your note and the number of periods, when you gave them |
+| `20261220T101500Z-es-1.commands.log` | what your own commands wrote, when the viewer ran some |
+
+**Open either recording**: the viewer and `info` show the whole capture. To pass a capture on, give the folder.
+[guide.md](guide.md#opening-a-run) tells more.
 
 ### From the command line
 
@@ -367,14 +365,11 @@ This records for ten seconds, with a table of your own computer:
 softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --seconds 10
 ```
 
-It prints what it does. Its last line begins with `wrote` and names the file, which is in
-`Documents/softes664-scope/captures/` of your home folder: `20261220T101500Z-es-1.scope.pcapng` is a
-capture of `es-1` that was started at 10:15 UTC.
+It prints what it does. Its last line begins with `wrote` and names a recording: this is the `FILE` to open.
 
-Without `--seconds` it records until you press Ctrl-C. `--newest-host-table` in place of `--table`
-takes the newest table on the capture machine, and `--speed 100` captures without a table. When the
-agent serves several End Systems, name one: `--end-system es-1`. `--pcap` also fetches a plain pcap of
-each port, `--recording` the recorder's own file of each port.
+Without `--seconds` it records until you press Ctrl-C.
+`--speed 100` in place of `--table` captures without a table. When the agent serves several End Systems, name
+one: `--end-system es-1`. `--pcap` also makes a plain pcap of each recording.
 "[The options of `capture`](#the-options-of-capture)" below has these and the others.
 
 Look at the result with `softes664-scope info FILE`, or open it in the viewer with
@@ -388,26 +383,37 @@ Look at the result with `softes664-scope info FILE`, or open it in the viewer wi
    a fault: a card that is switched off or set to another speed has none either, and the agent sets
    it when the capture starts. Untick a channel to leave it out. With several End Systems, choose
    one.
-3. Under "Configuration table of es-1" choose a table of the capture machine, or click
-   "From this computer…". In the open list type a part of the table's name or folder, or several
-   parts with spaces between them. The table whose name you typed, with or without its ending, comes
-   first, then the others with all of it in the name, and the first row is marked. Up and Down move the
-   mark, Enter takes the marked table and Esc closes the list. The closed field shows the table and
-   where it comes from: `capture machine` or `this computer`. The viewer needs a table to start;
-   without one, capture from the command line with `--speed`.
-4. "More options" may stay closed. "Note" there takes a text that is saved in the file.
-5. Click "Start capture". The start takes some seconds, since the recorder waits until the link has
-   settled; what arrives before it is over may be missing in the file. Then the window shows the time, the size and the number of frames of each
-   channel. There is no live view: you see the frames themselves after the stop.
-6. Click "Stop capture". The file is copied to `Documents/softes664-scope/captures/` in the home
-   folder of your computer and opens. The dialog stores nothing else on your computer.
+3. Under "Configuration table of es-1" click "Choose file…" and take the table the End System runs, or type its
+   full path (`~/` is your home folder). The
+   speed of the capture comes from it, so the viewer needs a table to start; without one, capture from
+   the command line with `--speed`. The viewer reads the file again at every "Start capture", so a table
+   that you build anew under the same name need not be chosen again. When the file is gone or cannot be used by
+   then, nothing starts, and the reason stands below it.
+4. "More options" may stay closed. "Note" there takes a text that is saved with the capture. "Maximum size, MB"
+   is for one capture: the size of its recordings of A and B together (1 MB is 10^6 bytes) at which it stops by
+   itself. While the field is empty, the maximum of the capture machine counts, which stands there in grey:
+   `2000, set by the capture machine`. "Run before capture" and "Run after capture" take commands of your own,
+   for example to switch a board on and off ("Commands of your own"). The viewer keeps all these texts until you
+   quit it.
+5. Click "Start capture". With a script to run before the capture, a window in front shows it until it has ended,
+   and the capture starts then. The start takes some seconds, since the recorder waits until the link has
+   settled; what arrives before it is over may be missing. Then the window shows the time, the size with the
+   maximum (`1.2 GB of 2.0 GB`) and the number of frames of each channel. There is no live view: you see the
+   frames themselves after the stop.
+6. Click "Stop capture". The capture is copied into its folder on your computer and opens. A capture that
+   reaches its maximum size stops without the click and is copied in the same way; the window then says
+   `Capture stopped: it reached the size limit set for it, 2000 MB.` To record more, set a larger maximum size
+   under "More options".
 
 You may close the window during a capture. The capture goes on, and the button in the main window reads
 "Capture (running)…". Click it to see the capture again. When the connection is lost while the window is
-closed, the window opens by itself.
+closed, or the capture ends at its maximum size or with something gone wrong, the window opens by itself.
+
+Where the dialog speaks of "the file", it means the files of the capture. The table and your note are in the
+folder from the start of the capture on, the recordings and the agent's note come after the stop.
 
 Keep your computer awake during a capture. When it sleeps for a minute, the capture ends, as after a lost
-connection. The viewer copies the file when the computer is awake again, or at the next Connect.
+connection. The viewer copies the capture when the computer is awake again, or at the next Connect.
 
 After "Disconnect", when the connection is lost and when you quit the viewer, the capture goes on for one
 minute. Connect again within this minute to keep it. The dialog of a viewer that still runs counts the
@@ -420,25 +426,27 @@ dialog shows when the service or the capture machine itself was stopped or resta
 
 When the connection is lost before the answer to "Stop capture" comes, the dialog says
 `If running, capture stops in 0:52. Connect to get its file.` The next Connect does what you asked for: it
-stops the capture if it still runs, copies the file and opens it. Only a viewer that you started again in
+stops the capture if it still runs, copies it and opens it. Only a viewer that you started again in
 between does not know of the stop: it shows the running capture, and you click "Stop capture" again.
 
-After the minute the capture ends and its file stays on the capture machine. If the viewer still runs, its
+After the minute the capture ends and its files stay on the capture machine. If the viewer still runs, its
 dialog then says `Capture stopped. Connect to get its file.`, and the next Connect says
-`The capture ended while this program was not connected.`, copies the file and opens it. A viewer started
-after the minute does not know the capture: copy the file by hand ("Where things are").
+`The capture ended while this program was not connected.`, copies it and opens it. A viewer started
+after the minute does not know the capture: copy it by hand ("Where things are").
 
-When the copy fails, the dialog says `The file was not copied.` and why, and the next Connect copies the
-file again. If it fails once more for a reason other than the connection, for example a full disk, the
-dialog says `The file was not copied. It stays on the capture machine.` and forgets the capture: copy the
-file by hand. After a Cancel it does not copy the file again either.
+When a copy fails, the dialog says `The file was not copied.` and why, and the next Connect copies the
+capture again. If it fails once more for a reason other than the connection, for example a full disk, the
+dialog says `The file was not copied. It stays on the capture machine.` and forgets the capture: copy
+it by hand. After a Cancel it does not copy it again either.
 
 A viewer that you started again within the minute takes the capture up too, for the same user on the same
-computer. It can do so once the capture machine has noticed that the old connection is gone: right away
+computer, unless the capture has reached its maximum size meanwhile. Then the dialog says
+`A capture may have been recorded.` and `If so, its file is on the capture machine.`, and you copy it by hand.
+It can take a capture up once the capture machine has noticed that the old connection is gone: right away
 when you quit the viewer, but later or not at all when the network failed or the computer crashed. Until
 then the dialog shows the End System in use under your own name:
 `es-1 is in use by alice@laptop: a capture in the viewer.` Click "Disconnect" and connect again. If the
-minute ends first, copy the file by hand. Do not connect with a second viewer of yours in this minute
+minute ends first, copy the capture by hand. Do not connect with a second viewer of yours in this minute
 while the first one still runs: it takes the capture of the first one.
 
 The dialog shows and stops only its own capture. When somebody else uses the chosen End System, the dialog
@@ -451,7 +459,7 @@ capture.
 An End System runs at a fixed speed, without negotiating it with the other side, and the card at the
 other end of the cable must be set the same way. So for each capture the agent
 
-1. sets the cards of the ports to the speed in the configuration table (or of `--speed`), 10 or
+1. sets the cards of the ports to the speed in the configuration table (or that of `--speed`), 10 or
    100 Mb/s, full duplex, and switches on a card that was off. Captures at other speeds are refused;
 2. starts the recorder on each port, which changes some more settings (below), waits until the link has been
    up for a second, 4 seconds at most and without an error when no link comes, and records. The agent
@@ -462,7 +470,7 @@ other end of the cable must be set the same way. So for each capture the agent
 
 It does step 3 after every capture, also after one that failed, and when the service is stopped. An
 agent started by hand does it also at Ctrl-C and when its terminal is closed: every capture that runs
-ends well then, with its file whole.
+ends well then, with its recordings whole.
 Setting a card interrupts its link for a moment.
 
 **Some settings stay changed after a capture.** The recorder leaves the card with one receive queue,
@@ -470,32 +478,41 @@ receive offloads (GRO, LRO, VLAN stripping) off and time stamps for all frames. 
 nothing but capture this does no harm, and the next capture needs the same. For another use of the port,
 [capture-recorder.md](capture-recorder.md#what-it-changes-on-the-card) names each setting and how to see it.
 
-**A lost link does not end a capture.** The recording goes on when the link is back.
+**No recorder runs on the last core.** The agent starts them on all processor cores but the last one, on which the
+[traffic sender](traffic-sender.md) sends. There is nothing to set. On a machine with one core they run anywhere.
+
+**A lost link does not end a capture.** The recording goes on when the link is back, and the viewer shows
+where it was lost ([guide.md](guide.md#lost-links)).
 
 **A stop needs the link.** The recorder reads the counters of the card at its end, and the card gives
 them only with a link. When the End System is off or the cable is out at the stop, the frames are all
 kept, but nobody knows how many were lost: `capture` prints
 `agent: port cap0: the recorder stopped: the carrier is absent at the end read` and
-`cap0 unknown` for the drops, and the viewer says `Channel A: lost frames are not known.` So stop the
+`cap0 unknown` for the drops and ends with exit status 1, the
+name of the recording ends in `.failed`, and the viewer says `Channel A: lost frames are not known.` So stop the
 capture first and switch the End System off afterwards. A stop takes a second or two.
 
-If a card cannot be put back, the stop fails, but the file is whole and kept. `capture` then prints
-`stopped: FILE is finished and kept, but port cap0: ...` after the frames and drops of the file,
-fetches the file as usual and ends with exit status 1. The viewer copies the file and opens it as usual
-too, and its dialog stays open and says which card is concerned, for example `The capture machine could
-not restore network card cap0.`, with the reason below it: `Input/output error.` Last it says `The capture
+If a card cannot be put back, the capture is whole all the same. `capture` then prints
+`stopped: ... is finished and kept, but port cap0: ...` after the frames and drops,
+fetches the capture as usual and ends with exit status 1. The
+viewer copies the capture and opens it as usual too, and its dialog stays open and says which card is concerned,
+for example `The capture machine could not restore network card cap0.`, with the reason below it: `Input/output error.` Last it says `The capture
 was saved to this computer.` Put the card back yourself with `ethtool`.
 
-Two cases are not put back:
+Three cases are not put back:
 
 - **The agent was killed (`SIGKILL`) or crashed.** The cards stay as the capture had set them. To let
   a card negotiate again: `sudo ethtool -s cap0 autoneg on`. To switch it off:
-  `sudo ip link set cap0 down`. The capture itself is cut: its files get names that end in `.failed`
+  `sudo ip link set cap0 down`. The capture itself is cut: its recordings get names that end in `.failed`
   ("Where things are").
 - **The card had a fixed speed and no link before the capture.** Such a card does not tell its speed,
   so the agent cannot know it. Only the log says so:
   `agent: port cap0: its former setting is not put back: ...`. Set the speed yourself with
   `ethtool`.
+
+- **Energy saving (EEE), when the other end still has a fixed speed.** A card that negotiates again then comes
+  up at half duplex, and the driver igb switches EEE off for good. The kernel's log says `EEE Disabled: unsupported at half duplex`.
+  Once the other end negotiates too: `sudo ethtool --set-eee cap0 eee on`, which restarts the link.
 
 ## Sharing a capture machine
 
@@ -509,7 +526,7 @@ same moment. If you cannot risk a recording, take the whole machine with `reserv
 Whoever starts a capture owns it. `softes664-scope capture` and the viewer's dialog reserve the End System
 while they record. With this program nobody else can then stop the capture or start another one: they are
 refused with `es-1 is reserved by alice@laptop: a capture`, or with `a capture in the viewer` as the
-reason. The End System is free again when the recording has ended, before the file is copied.
+reason. The End System is free again when the recording has ended, before anything is copied.
 
 When the connection to the agent is lost while it records,
 
@@ -521,7 +538,7 @@ When the connection to the agent is lost while it records,
   instead. When the start itself got no answer, a capture may have started, and `capture` says what
   becomes of it.
 
-The file is then finished and stays on the capture machine ("Where things are").
+The recordings are then finished and stay on the capture machine ("Where things are").
 
 To keep an End System to yourself for longer, for example for several captures in a row, reserve it:
 
@@ -544,7 +561,7 @@ softes664-scope reserve --end-system es-1 --why "board test" -- ./my-test.sh
   a script works alone and inside a longer series alike.
 - The reservation ends when the command ends, when `reserve` is killed, when its connection is lost,
   or when the agent stops. Through ssh, a computer that sleeps loses its reservation after 60 s. A
-  capture started in a reservation ends with it: its file is finished and kept, and the cards are put
+  capture started in a reservation ends with it: its recordings are finished and kept, and the cards are put
   back. When the reservation is lost while the command runs, `reserve` says so once
   (`the reservation ... is lost`) and lets the command go on; a capture it starts after that is
   refused.
@@ -559,7 +576,7 @@ softes664-scope reserve --end-system es-1 --why "board test" -- ./my-test.sh
 
 ```
 $ softes664-scope status
-es-1: capture 20261220T101500Z-es-1.scope.pcapng, 12 s
+es-1: capture 20261220T101500Z-es-1, 12 s
 es-2: reserved by alice@laptop: board test (5f3a91c2-1, 61 s)
 ```
 
@@ -582,63 +599,57 @@ softes664-scope reserve --all --why "power-off" -- sudo poweroff
 A capture recorder that somebody starts by hand, without the agent, does not show in `status`. Run it
 inside `reserve --all` ([capture-recorder.md](capture-recorder.md#before-a-recording)).
 
-A file that is being copied to a computer does not count: copying it again works, as the file on the
-capture machine stays whole.
+A capture that is being copied to a computer does not count: copying it again works, as the files on the
+capture machine stay whole.
 
 ## The options of `capture`
 
 ```
-softes664-scope capture --host ssh://alice@capture-host --newest-host-table --seconds 10
+softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --seconds 10
 softes664-scope capture --host ssh://alice@capture-host --end-system es-1 --channel A --table es-1.bin
 softes664-scope capture --host unix:///run/softes664-scope/agent.sock --table es-1.bin
-softes664-scope capture --host ssh://alice@capture-host --speed 100 --pcap -o run.scope.pcapng
-softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --recording -o run.scope.pcapng
+softes664-scope capture --host ssh://alice@capture-host --speed 100 --pcap -o tests/run
+softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --run-before ./on.sh --run-after ./off.sh
 ```
 
-`--host` and exactly one of the four options for the table are needed; the others may be left out.
+`--host` and either `--table` or `--speed` are needed; the others may be left out.
 
 | Option | What it does |
 |---|---|
 | `--host ADDR` | the address of the agent ("The first capture") |
 | `--end-system NAME` | the End System to capture. Needed only when the agent has several |
-| `--channel A`, `--channel B` | captures this network only. Without it, every channel the End System has is captured, all into one file. A channel without link is not refused |
-| `--table FILE` | a configuration table on this computer |
-| `--host-table PATH` | a table in one of the agent's table folders on the capture machine |
-| `--newest-host-table` | the table with the latest modification time among those the agent lists. `capture` prints which one it took |
-| `--speed 10`, `--speed 100` | no table: the speed of the link in Mb/s. The file shows its frames without the schedule |
+| `--channel A`, `--channel B` | captures this network only. Without it, every channel the End System has is captured. A channel without link is not refused |
+| `--table FILE` | the configuration table the End System runs, a file on this computer. The speed of the capture comes from it |
+| `--speed 10`, `--speed 100` | no table: the speed of the link in Mb/s. The capture shows its frames without the schedule |
 | `--seconds N` | stops after N seconds. Without it the capture runs until Ctrl-C |
-| `--periods N` | the number of table periods you expect, at least 1. It is written to the file, so that frames missing up to the end of the run are found too |
-| `--pcap` | also fetches a pcap of each port: the same frames and time stamps as in the capture file, for other programs (classic pcap, time stamps in ns) |
-| `--recording` | also fetches the file that the recorder wrote for each port, unchanged ("The recorder's own files" below) |
-| `-o OUT` | the output file. It must not exist, and neither may a file that `--pcap` or `--recording` puts beside it |
+| `--run-before LINE`, `--run-after LINE` | run a command of your own before the capture and after it, for example to switch a board on and off ("Commands of your own" below) |
+| `--max-size MB` | the maximum size of this capture in MB (10^6 bytes), a whole number from 1 on: its recordings of A and B together. The agent stops the capture there. Without it the maximum of the capture machine counts, 2000 MB unless its `agent.toml` says otherwise |
+| `--periods N` | the number of table periods you expect, at least 1. It is saved with the capture, and `info` shows it |
+| `--pcap` | also makes a pcap from each recording, `NAME-A.pcap` and `NAME-B.pcap`: the same frames and time stamps for programs that cannot read the recording (classic pcap, time stamps in ns) |
+| `--recording` | changes nothing, as the recordings always come. Scripts may give it |
+| `-o DIR/NAME` | the folder and the name of the capture, in place of a new folder in `Documents/softes664-scope/captures/`. `-o DIR/NAME.scope.pcapng` means the same |
 
-Without `-o` the file goes to `Documents/softes664-scope/captures/` of your home folder, under the
-name the agent gave it. When that file or one that belongs beside it exists, `-2`, `-3` and so on is
-added before `.scope.pcapng`.
+With `-o tests/run` the files are `tests/run-A.pcapng`, `tests/run-B.pcapng`, `tests/run.capture.json` and so on.
+No folder is made for each capture then, so take another name each time: when a file is there that would belong to
+the capture, `capture` refuses to start. The one exception is `tests/run.table.bin` when it is the very table of
+`--table`. Without `-o` the folder of a capture gets `-2`, `-3` and so on after its name when it exists.
 
 There is no filter: a capture holds every frame that the port received undamaged. Frames that the capture
-machine itself sends there are not in it.
+machine itself sends there are not in it. There is no option for a note; only the dialog of the viewer takes one.
 
 While a file is copied, `.part` stands after its name. A `.part` file that a broken copy left behind
-counts like the file itself: `-o` is refused, and without `-o` the next number is taken. Delete it.
+counts like the file itself, so `-o` is refused. Delete it.
 
-The pcaps lie beside the output file: `run-A.pcap` and `run-B.pcap` for `run.scope.pcapng`. For an
-output file whose name does not end in `.scope.pcapng` its whole name is kept: `-o run.bin` gives
-`run.bin-A.pcap`.
+**The recordings** are the files of the capture recorder, unchanged ([what is in
+them](capture-recorder.md#what-is-in-the-file)). The capture analyzer, `scope-analyze`, judges the one of
+network A or B against the configuration table ([analyzer.md](analyzer.md)). It can also compare the two with each
+other (`--capture-a`, `--capture-b`), when they hold the readings of the card's clock, which the recorder writes
+from its version 0.2.0 on. When the recorder of a port did not end well, `.failed` stands after the name, as in
+`run-A.pcapng.failed`: this file has the frames up to that moment, but it is not whole. A recorder that wrote
+nothing leaves no file.
 
-There is no option for a note; only the dialog of the viewer writes one into the file.
-
-**The recorder's own files.** `--recording` is for the capture analyzer, `scope-analyze`, which judges a
-recording against the configuration table ([analyzer.md](analyzer.md)). It is also for whoever wants the
-losses of the link, the card and the accuracy of its stamps, which the capture file does not hold ([what
-is in the file](capture-recorder.md#what-is-in-the-file)). The files lie beside the output file:
-`run-A.pcapng` and `run-B.pcapng` for `run.scope.pcapng`. When the recorder of a port did not end well,
-`.failed` stands after the name, as in `run-A.pcapng.failed`: this file has the frames up to that
-moment, but it is not whole. A recorder that wrote nothing leaves no file. The viewer's dialog does not
-ask for these files.
-
-With `--recording`, `capture` also prints these lines on stdout after the stop, before it copies the
-files, so that a script can keep them with the run (times in UTC, by the clock of the capture machine):
+`capture` also prints these lines from the agent's note on stdout when it has copied the recordings, before
+the lines of the files, so that a script can keep them with the run (times in UTC, by the clock of the capture machine):
 
 ```
 agent.toml sha256 9f86d081...
@@ -649,38 +660,125 @@ cards put back 2026-12-20T10:15:12.900Z
 ```
 
 The first is of the configuration file as the agent read it at its start. The last is missing when a card
-could not be put back.
+could not be put back. When the agent could not write its note, for example on a stalled disk, none of the lines
+come, and `capture` says that the note is missing and that the viewer cannot line up A and B.
 
-**Stopping.** At the first Ctrl-C, or after `--seconds`, `capture` stops the capture, fetches the
-file, checks it and deletes the copy on the capture machine. A second Ctrl-C aborts the fetch and
-keeps that copy. SIGTERM and SIGHUP (a closed terminal) count as a Ctrl-C, but a SIGTERM after a
-Ctrl-C is the same stop, not a second one. Under `nohup` SIGHUP stays ignored.
+**Stopping.** At the first Ctrl-C, or after `--seconds`, `capture` stops the capture, fetches its
+files, checks them and deletes the copies on the capture machine. When one cannot be copied, it removes what
+it has copied, and the capture machine keeps everything. A second Ctrl-C aborts the fetch in the same way.
+SIGTERM and SIGHUP (a closed terminal) count as a Ctrl-C, but a SIGTERM after a
+Ctrl-C is the same stop, not a second one. Under `nohup` SIGHUP stays ignored. What commands of your
+own get of a signal is told in "Commands of your own".
+
+The agent stops the capture by itself when its recordings together have reached the maximum size
+("Room on the disk" below). `capture` then says
+`NAME reached the size limit set for it, 2000 MB: the agent stopped it` and fetches the files
+as after any other stop.
 
 A Ctrl-C before the capture has started ends `capture` at once, with exit status 1 and without a
 file. When the agent was starting the capture at that moment, a short one may be left on the capture
 machine, and `capture` says so. Inside `reserve` it stops that capture and fetches it instead.
 
-**What it prints.** Progress goes to stderr. The result goes to stdout, one line for the file and
-one for each file beside it: `wrote <path>: <n> frames, <n> bytes, sha256 <hex>` (without the frames for
-those beside it, and for the file when the agent could not tell their number). With `--recording` the
-lines above come first.
+**What it prints.** Progress goes to stderr. The result goes to stdout: the lines above, then one line for
+each file, `wrote <path>: <n> frames, <n> bytes, sha256 <hex>` (the frames only for recordings and pcaps).
+The recordings come last.
 
-**Exit status.** 0 when the file was fetched and every card was put back. Without `--pcap` and
-`--recording` that is so also when a port failed during the capture or its lost frames are not known: read
-stderr, or look at the file with `info`. 2 when the command line is wrong (an unknown option, a missing
-one, a value that is not allowed). Else 1 with the reason on stderr, among others when
+**Exit status.** 0 when the capture is here and nothing went wrong, with the commands of your own neither; frames that
+were lost and counted do not change that: read the `drops` on stderr. It is 0 also for a capture that was stopped elsewhere before its
+`--seconds` were over: what was recorded until then is whole, but shorter, and a line on stderr says
+`NAME was stopped elsewhere (...)`. And it is 0 when the capture reached the size of `--max-size`, as you asked
+for that end. 2 when the command line is wrong (an unknown option, a missing
+one, a value that is not allowed). Else 1, with the reason in the last line on stderr. Nothing was recorded when
+somebody else holds the End System: `capture` says who and why. In these cases what there is of the capture is
+fetched all the same:
 
-- somebody else holds the End System: nothing has started then, and `capture` says who holds it and
-  why;
-- a card could not be put back: the file is fetched all the same ("What happens to the cards");
-- somebody else copied the file and deleted it first. The files asked for beside it are fetched all the
-  same;
-- with `--pcap` or `--recording`, after every file was fetched: a port failed, the lost frames of
-  a port are not known, or how the capture ended is no longer known (another capture of the End
-  System has ended since);
-- with `--recording`: a port has no file of its recorder, or the capture file could not be written. In the
-  second case the recorders' files are fetched all the same, and the last line says
-  `the capture failed (see above)`.
+- a port failed during the capture, for example because the disk was full, or its lost frames are not known;
+- a port has no recording, or somebody else copied it and deleted it first;
+- a card could not be put back ("What happens to the cards");
+- the capture reached the maximum size of the capture machine, and `--max-size` was not given: the capture
+  may be shorter than you wanted;
+- how the capture ended is no longer known (another capture of the End System has ended since);
+- a pcap could not be made, or not in full;
+- the command of `--run-after` failed.
+
+When a recorder does not end at the stop, `capture` waits 10 s more for it. If it still runs then, the files stay
+on the capture machine, and the status is 1 too.
+
+### Commands of your own
+
+One call can switch a board on, record it and switch it off. `./power` stands for your own program:
+
+```
+softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --seconds 30 \
+    --run-before './power on' --run-after './power off'
+```
+
+The order is always the same:
+
+1. The End System is reserved. If somebody else has it, nothing runs.
+2. The line of `--run-before` runs to its end. What it left running in the background goes on, and nothing waits for it.
+3. When it has ended with 0 the capture starts. It ends by Ctrl-C, after `--seconds` or at its maximum size.
+4. When the recording has ended, however it ended, the line of `--run-after` runs. The files are fetched
+   meanwhile, and `capture` waits for the end of both.
+
+The End System is free from the end of the recording on, so somebody else can start a capture of it while your second line
+still runs. If you share the board with others, run `capture` inside `reserve` ("Sharing a capture machine"), which holds
+it until all is done.
+
+Neither runs while the capture records, so the link is up at the stop, when the recorder reads the counters of the
+card. Each option also works alone.
+
+**Without a capture** the second line runs all the same, as the board may be on: when the first line fails, when
+you end it, when the agent refuses the start, or when the connection is lost while the first line runs. Only when there is no
+first line does it not run then: nothing was switched on.
+
+**When the connection is lost during the capture** the agent may still record for about a minute. So the second line waits
+120 s; `capture` says so, and a second Ctrl-C ends the wait. In a reservation of `reserve` the capture can
+go on for longer than that; the line runs after the 120 s all the same.
+
+**Exit status**: 0 when the capture is good and here and both lines ended with 0, else 1. The last line on stderr names all that
+went wrong, for example `the command before the capture ended with status 3; no capture was made`.
+
+**Signals.** A Ctrl-C in the terminal reaches `capture` and the line that runs at the same time. A SIGTERM to
+`capture` while the first line runs goes on to it, and no capture is made. The second line gets one only when a second
+signal comes while it runs, the one that aborts the fetch too: the stop of the capture does not end the switching off. The
+SIGTERM goes to one process alone. With several programs in the line that can be the `sh` around them, and the program
+that runs at that moment goes on; put them into a script of their own that ends what it has started.
+
+`sh` runs the lines on the computer where you typed them, in the folder you are in, with the input and output of
+`capture`. `SCOPE_RESERVATION` is passed on as `capture` got it: the reservation that `capture` takes by itself is
+not given to them.
+
+#### In the viewer
+
+Under "More options" of the capture dialog, "Run before capture" and "Run after capture" take the same two lines. The
+order is the one above, and so is the rule for what runs without a capture.
+
+While a script runs, a window in front of all else shows its name, how long it has been running and what it writes.
+It closes by itself when the script ends with 0. "Cancel" ends the script and all it has started: with a SIGTERM, and with a
+SIGKILL when something of it is still there 5 s later. After a Cancel of the first script no capture is made. Nothing else
+ends a script that hangs, but a lost connection the first one.
+
+When a script fails or you cancel it, the window stays and says so, for example
+`The script failed: exit status 3. No capture was made.` The second script still runs then, in the same window, and "Close" comes
+when it has ended.
+
+- **What you type** is a line for `sh`, on the computer where the viewer runs. Give your script by its full path,
+  `~/work/es-1/on.sh` or `/opt/es-1/on.sh`: it runs in its own folder and finds the files beside
+  it. A relative path as `./on.sh` is refused. A line that begins otherwise, as `make on`, `python3 ~/work/es-1/on.py` or
+  `cd ~/work/es-1 && ./on.sh`, runs in your home folder.
+- **`PATH`** and the other variables are those of the viewer. A viewer that you started from the Finder or the Dock has not
+  what your shell sets up. When the window says `command not found`, give the program by its full path.
+- **No input.** A program that asks for a password gets none: it fails or hangs.
+- **The output** is kept in the folder of the capture, as `20261220T101500Z-es-1.commands.log`. Without a capture it is
+  `commands.log` in the folder of all captures, until the next Start with a command.
+- **After "Disconnect" and when the connection is lost** during the capture, the second script waits for its end. If you do not
+  connect again, it runs 120 s after the last answer of the capture machine, when the capture has surely ended.
+- **The viewer cannot be closed** as long as a script is still to run or to end, also while the capture records. It says
+  `The viewer stays open until the scripts have ended.` What it cannot refuse are "Quit" in the Dock, a logout, and Ctrl-C or the
+  closed window of the terminal it was started from: a script that runs gets a SIGTERM then, and one that has not
+  begun does not run, so the board may stay on. When the viewer crashes or is killed, a script that runs goes on.
+- A program that leaves the process group of the script (`setsid`) is not reached by "Cancel".
 
 ## Where things are
 
@@ -692,65 +790,58 @@ one, a value that is not allowed). Else 1 with the reason on stderr, among other
 | `/etc/softes664-scope/agent.toml` | the configuration |
 | `/etc/softes664-scope/capture-recorder.conf` | the recorder's configuration: the models of card it can record with |
 | `/run/softes664-scope/agent.sock` | the socket; it is there while the service runs |
-| `/var/lib/softes664-scope/captures/` | captures that are not copied yet, with the files of `--pcap` and `--recording` |
-| `/var/lib/softes664-scope/tables/` | configuration tables, if you made the folder |
+| `/var/lib/softes664-scope/captures/` | captures that are not copied yet: their recordings and the agent's notes |
 
-A capture is written on the capture machine. After the stop it is copied to your computer, the copy
-is checked, and only then the file on the capture machine is deleted. When that does not happen, the file
-stays in `captures/`, for example when
+A capture is written on the capture machine. After the stop it is copied to your computer, the copies
+are checked, and only then the files on the capture machine are deleted. When that does not happen, they
+stay in `captures/`, for example when
 
 - the copying fails or you cancel it (the viewer tries a failed copy again, see "From the viewer");
 - `softes664-scope capture` is killed or loses its connection while it records, or you press Ctrl-C while
   it waits for the start;
-- you quit the viewer during a capture and do not connect again within a minute;
-- you quit the viewer after "Stop capture", before the file was copied;
-- the connection was lost while the viewer started the capture, before it knew the name of the file, and
-  you did not connect again within a minute.
+- you quit the viewer during a capture and do not connect again within a minute, or the capture reaches its
+  maximum size before you do;
+- you quit the viewer after "Stop capture", before everything was copied;
+- everything was copied, but could not be deleted there: `capture` warns `deleting NAME on the agent: ...`, and
+  the viewer says `Deleting NAME on the capture machine: ...`;
+- the connection was lost while the viewer started the capture, before it knew the name of the capture, and
+  you did not connect again within a minute, or the capture reached its maximum size before you did.
 
-The name of the file begins with the time of the start (UTC) and has the name of the End System. Find it
-in the list, copy it by hand, and delete it when you have it:
+Find the capture in the list by its time (UTC) and End System. Copy its recordings and the agent's note by hand,
+and delete all its files when you have them:
 
 ```
 ssh alice@capture-host ls -l /var/lib/softes664-scope/captures/
-scp alice@capture-host:/var/lib/softes664-scope/captures/20261220T101500Z-es-1.scope.pcapng .
-ssh -t alice@capture-host \
-    sudo rm /var/lib/softes664-scope/captures/20261220T101500Z-es-1.scope.pcapng
+scp 'alice@capture-host:/var/lib/softes664-scope/captures/20261220T101500Z-es-1-[AB].pcapng*' \
+    'alice@capture-host:/var/lib/softes664-scope/captures/20261220T101500Z-es-1.capture.json' .
+ssh -t alice@capture-host 'cd /var/lib/softes664-scope/captures &&
+    sudo rm 20261220T101500Z-es-1-[AB].pcapng* 20261220T101500Z-es-1.capture.json'
 ```
 
-The files of `capture --pcap` (`...-A.pcap`, `...-B.pcap`) and `--recording` (`...-A.pcapng`,
-`...-A.pcapng.failed`) stay in `captures/` as well when that `capture` ended before it fetched them. Copy
-and remove them by hand as above.
+Put them into the folder of the capture on your computer, if it is there: the table lies in it already, since
+`capture` and the viewer write it at the start. Else make a folder, and put the table there yourself under the
+name `20261220T101500Z-es-1.table.bin`. Then open a recording.
 
-A recorder's file also stays, without `--recording` and after a capture of the viewer too, when it may
-hold frames that the capture file misses: the capture file could not be written in full, or the
-recorder's file could not be read to its end. The message about the capture names it.
+**Names that end in `.failed`.** `...-A.pcapng.failed` is a recording whose recorder did not end well: it has the
+frames until then, and the viewer opens it. When the agent was killed or crashed during a capture, the recordings
+are hidden at first, as `.<name>-A.rec`. The next start of the service gives them such a name, and the log says
+so; there is no note of the agent then. After `capture -o tests/run` a copied one belongs under the name
+`tests/run-A.pcapng.failed`, beside the table.
 
-**Names that end in `.failed`.**
+**Room on the disk.** Every frame is on the capture machine once, in the recording, until the capture is copied.
+The agent does not watch the free space, so look at `captures/` now and then, and delete what nobody needs. When
+the disk is full, the recordings end there.
 
-- `...scope.pcapng.failed` and `...-A.pcap.failed`: a capture that could not be written in full, for
-  example because the disk was full, or one that was cut because the agent was killed or crashed. The
-  next start of the service gives a cut capture these names; the log and the dialog of the viewer say so.
-  If it cannot (`its files could not be set aside`), they keep their names but nobody can fetch them: make
-  room on the disk, or move the file away that has the name, and restart the service.
-  The frames recorded until then are in the recorders' files below.
-- `...-A.pcapng.failed`: a recorder's own file that is not whole. It has three origins:
-  - a capture with `--recording`, or one whose own file failed, in which the recorder of this port did not
-    end well;
-  - an agent that was killed or crashed during a capture. The files of its recorders are hidden then, as
-    `.<name>-A.rec`. The next start of the service gives them this name, whether somebody had asked
-    for them or not, and the log says so;
-  - a capture whose stop said that a recorder may still run: its file gets the name when that recorder has
-    ended, too late for `capture` to copy it.
+A capture that nobody stops does not grow without end: the agent stops it when its recordings of A and B together
+have reached the maximum size, 2000 MB unless `max_capture_mb` in `agent.toml` says otherwise. It ends
+as after any other stop, and the agent's note says that the maximum was reached. The maximum is for one capture,
+not for the folder: several captures that lie there can take more together. The files also get a little larger than the maximum, since the agent looks
+once a second and the recorders need a moment to end: at most about 28 MB for each second, with both networks at full
+100 Mb/s. When the agent is busy with the start or the stop of another End System, it looks only after that.
 
-  The viewer opens such a file and shows its frames, without a table.
-
-**Room on the disk.** While a capture runs, the capture machine writes every frame twice, into the
-recorder's file and into the capture file, and with `--pcap` a third time. The recorders' files are
-deleted at the stop unless `--recording` was given or the capture file misses frames. The agent does not watch the free space, so look at
-`captures/` now and then, and delete what nobody needs.
-
-With this unit every user of the capture machine can read the captures and tables, not only the
-group. If that is too much, add `StateDirectoryMode=0750` to the unit: then only the group can.
+With this unit every user of the capture machine can read the captures, not only the
+group. If that is too much, run `sudo systemctl edit softes664-scope-agent`, write `[Service]` and below it
+`StateDirectoryMode=0750`, and restart the service: then only the group can.
 
 The log of the agent, with every line of its recorders, is in the journal:
 
@@ -760,99 +851,101 @@ sudo journalctl -u softes664-scope-agent
 
 ## Stop, restart, update
 
-- `sudo systemctl stop softes664-scope-agent` and `restart` end a capture that runs. Its file is
-  finished and stays in `captures/`, and the cards are put back.
+- `sudo systemctl stop softes664-scope-agent` and `restart` end a capture that runs. Its recordings are
+  finished and stay in `captures/`, and the cards are put back.
 - For a new version, see below.
 
 ### A new version
 
-**Renew the capture machine and your own computers together.** The viewer and `capture` work only with an
-agent that speaks the same version of their protocol. A viewer or a `capture` of 0.1.0 does not work with
-an agent of 0.2.0, nor the other way round. The viewer then says `Cannot connect.` and `The capture machine
-runs another version of softes664-scope.`, and `capture` ends with status 1. A `capture` of 0.1.0 says
-`protocol: agent 0.2.0 speaks proto 4, this client proto 3`.
+These steps are the same for every older version. What the new one changes for you is in its
+[release note](https://github.com/softes664/softes664-scope/releases/latest).
 
-**On the capture machine**, download the new archive, check it, unpack it and go into its folder, as in
-[step 1 of the installation](#1-the-programs), but install nothing yet. Then make two files ready there:
-
-- `agent.toml`: copy your own into the folder with `cp /etc/softes664-scope/agent.toml .`. Do not use
-  `agent.example.toml`. If yours is of 0.1.0 and has a line `tcpdump = ...`, take the line out: the
-  new agent does not know this key and does not start with it.
-- `capture-recorder.conf`: if you have added lines of your own to the installed one, add them to the new
-  one in the folder.
-
-Then, still in this folder:
-
-1. Check the files together. Nothing is installed or stopped by this:
+1. **Renew the capture machine and your own computers together.** The viewer and `capture` work only with an agent of
+   their own version. With another one the viewer says `Cannot connect.` and
+   `The capture machine runs another version of softes664-scope.`, and `capture` ends with status 1 and names the two
+   versions of the protocol.
+2. On the capture machine, download the new archive, check it, unpack it and go into its folder, as in
+   [step 1 of the installation](#1-the-programs), but install nothing yet. All that follows is done in this folder. Make
+   two files ready there:
+   - `agent.toml`: copy your own with `cp /etc/softes664-scope/agent.toml .`. Do not use `agent.example.toml`.
+     If your unit starts the agent with `--config` and another file, take that one, here and in steps 5 and 6.
+   - `capture-recorder.conf`: if you have added lines for cards of your own to the installed one, add them to the new
+     one. Take no other line over.
+3. Check the files together. Nothing is installed or stopped by this:
 
    ```
    ./softes664-scope agent --check --config agent.toml \
        --recorder softes664-capture-agent --recorder-config capture-recorder.conf
    ```
 
-   It prints the ports, or what keeps the new agent from starting. The new agent does not start with a
-   port whose card has no line in `capture-recorder.conf`, even if 0.1.0 recorded with that card
-   ("[The cards](#the-cards)"). Take such a port out of `agent.toml`.
-2. Keep the old files. There is no way back by itself: if the new version does not run, you install these
-   again.
+   It prints the ports, or what keeps the new agent from starting:
+   - `unknown field` and the name of a key: this version does not know the key. Take its line out of `agent.toml`.
+   - A port whose card the recorder cannot record with ("[The cards](#the-cards)"): take the port out of `agent.toml`.
+
+   Check again until it prints the ports.
+4. The machine needs what a new installation needs, and the check above does not look at all of it. See
+   "[What you need](#what-you-need)"; `uname -r` shows your Linux version. If steps 4 and 6 of the installation are not
+   done, do them now: "[The clocks of the ports](#4-the-clocks-of-the-ports)" and "[Quiet ports](#6-quiet-ports)". The
+   second one changes the ports and can cut a capture that runs. So do it in the shell that this command opens, while
+   nobody can record, and leave the shell with `exit`:
+
+   ```
+   softes664-scope reserve --all --why "quiet ports" -- sh
+   ```
+
+5. Keep the old files. There is no way back by itself: if the new version does not run, you install these again.
 
    ```
    mkdir old
-   cp /usr/local/bin/softes664-scope /etc/softes664-scope/agent.toml old/
-   cp /etc/systemd/system/softes664-scope-agent.service old/
+   cp /usr/local/bin/softes664-scope /usr/local/bin/softes664-capture-agent \
+       /etc/softes664-scope/agent.toml /etc/softes664-scope/capture-recorder.conf \
+       /etc/systemd/system/softes664-scope-agent.service old/
    ```
 
-   Keep the recorder and its file too, if you have them. 0.1.0 had none:
+   If your `agent.toml` names other places with `recorder` or `recorder_config`, copy these two from there. When `cp`
+   says that another one is not there, an older version did not have it. That is no fault.
 
-   ```
-   cp /usr/local/bin/softes664-capture-agent /etc/softes664-scope/capture-recorder.conf old/
-   ```
-
-3. Compare the installed unit with the new one:
+   Step 6 replaces the unit. Look whether you have changed the installed one yourself:
 
    ```
    diff /etc/systemd/system/softes664-scope-agent.service softes664-scope-agent.service
    ```
 
-   The one of 0.1.0 differs: it gave the agent less time to stop. When they differ, write the changes you
-   made yourself, if any, into the new one, and install it:
-
-   ```
-   sudo install -m 644 softes664-scope-agent.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   ```
-
-4. Coming from 0.1.0, do steps 4 and 7 of the installation now, if you have not:
-   "[The clocks of the ports](#4-the-clocks-of-the-ports)" and "[Quiet ports](#7-quiet-ports)". 0.1.0 ran
-   without them, but the new agent does not start when it may not read the clocks, and its recorder ends
-   when the driver restarts a port. The new agent also needs Linux 6.12 or later; `uname -r` shows yours.
-   `agent --check` looks at none of the three. "Quiet ports" changes the ports and can cut a capture that
-   runs: do it only while `softes664-scope status` prints `free`.
-5. Install the four files and restart the service. So as not to cut a capture of somebody else, do it
-   inside a reservation of every End System, with the program that is installed. A capture or a
-   reservation of somebody stops it before anything is changed:
+   Lines that begin with `<` are in the installed one. Those of them that you wrote yourself go into
+   `sudo systemctl edit softes664-scope-agent` now, below the name of their section, such as `[Service]`. There they stay
+   at every update. If you changed `ExecStart=`, write an empty line `ExecStart=` before yours. All other differences are
+   those of the new version.
+6. Install the files and restart the service. So as not to cut a capture of somebody else, do it inside a
+   reservation of every End System, with the program that is installed. A capture or a reservation of somebody
+   stops it before anything is changed:
 
    ```
    softes664-scope reserve --all --who "$USER" --why "new agent version" -- sh -c '
        test -f agent.toml &&
        sudo install -m 644 capture-recorder.conf agent.toml /etc/softes664-scope/ &&
        sudo install -m 755 softes664-capture-agent softes664-scope /usr/local/bin/ &&
+       sudo install -m 644 softes664-scope-agent.service /etc/systemd/system/ &&
+       sudo systemctl daemon-reload &&
        sudo systemctl restart softes664-scope-agent'
    ```
 
-   When your `agent.toml` is not in the folder, the command ends without a word, with status 1, and
-   installs nothing.
+   If your `agent.toml` names other places with `recorder` or `recorder_config`, put these two files there instead.
+   When `agent.toml` is not in the folder, the command ends without a word, with status 1, and installs nothing.
 
-   The restart ends the agent and with it the reservation, so the line that the reservation is lost
-   is expected there. When the running agent listens on another socket than the default one, add
-   `--host unix://PATH` with its path. Only the first install cannot take a reservation.
-6. Look whether it serves: `softes664-scope status` prints `free`. If not, see "When it does not start".
+   The restart ends the agent and with it the reservation, so the line that the reservation is lost is expected there.
+7. Look whether it serves: `softes664-scope status` prints `free`, or who uses it already. The agent can need 20 s to
+   start. If it does not answer after that, see "[When it does not start](#when-it-does-not-start)".
 
-`status` in steps 4 and 6 needs the same `--host` as `reserve` in step 5 when the agent listens on another
-socket.
+   Then renew what else you have installed from the archive:
+   - the analyzer: `sudo install -m 755 scope-analyze /usr/local/bin/`;
+   - the traffic sender: run [its install script](traffic-sender.md#install) in this folder, with the same ports as
+     before. Until then `softes664-scope send` may refuse to send.
 
-From a checkout, [`tools/deploy-agent.sh`](../CONTRIBUTING.md#on-a-capture-machine-of-your-own) does steps 1,
-5 and 6 over ssh. It does not install the unit and keeps no old files.
+`reserve` and `status` in these steps reach the agent at its default socket. When the running agent listens on another
+one, add `--host unix://PATH` with its path; in `reserve` it stands before the `--`.
+
+From a checkout, [`tools/deploy-agent.sh`](../CONTRIBUTING.md#on-a-capture-machine-of-your-own) does step 3, step 6
+without the unit, and the `status` of step 7 over ssh. It keeps no old files.
 
 ## When it does not start
 
@@ -900,34 +993,46 @@ After a fix: `sudo systemctl restart softes664-scope-agent`.
 | `port cap0: its card could not be read when the agent started` | No network interface has that name: compare `ip link` with `agent.toml`. Or the card was not there yet: restart the service, and if it happens at every boot, see below. Or the card is of a kind that does not tell its speeds |
 | `port cap0 is not present on the host`; in the viewer `The capture was not started: the network card of Channel A is missing.` | The card was there when the agent started and is gone now |
 | `port cap0: the recorder did not begin to record within 10 s` | The card or the disk of the capture machine is very slow, or the recorder hangs. Try again and look at the log |
-| `...; the recorder of port cap0 may still run: ...` at a stop, or `port cap0: a recorder may still run on it (...); try again when it has ended` or `port cap0: its card is not put back yet, as the recorder of port cap1 may still run; ...` at a start, or `es-1: its cards are not put back yet, ...` from `status` or `reserve` | A recorder has not ended although it was told to, for example because the disk hangs. The agent touches neither its files nor the cards of that capture until it has ended, then does both by itself. If it does not end, restart the service: systemd ends the recorder too, but the cards stay as the capture had set them ("What happens to the cards") |
+| `stopped: ... is not finished: the recorder of port cap0 may still run: ...` at a stop, or `port cap0: a recorder may still run on it (...); try again when it has ended` at a start, or `es-1: its cards are not put back yet, as the recorder of port cap0 may still run` from `status`, `reserve` or a start | A recorder has not ended although it was told to, for example because the disk hangs. The agent touches neither its files nor the cards of that capture until it has ended, then does both by itself. If it does not end, restart the service: systemd ends the recorder too, but the cards stay as the capture had set them ("What happens to the cards") |
 | `port cap0: the recorder refused: ...`; in the viewer `The capture was not started: the recorder refused Channel A.` | The recorder cannot record on this port, for the reason it gives ([the common ones](capture-recorder.md#when-it-refuses-or-aborts)). Record the other channel alone: in the viewer untick this one, with `capture` name the other (`--channel B`). Or remove the cause and, in the viewer, connect again: until then "Start capture" stays grey while the channel is ticked |
 | `port cap0: its card does not support 100 Mb/s full duplex` | The card cannot run at the speed in the table. Use another card |
 | `port cap0: the agent has no right to set its card` | The unit lacks `CAP_NET_ADMIN` |
 | `This table is for 1000 Mb/s. Capture supports 10 and 100 Mb/s.` | The End System runs at a speed that cannot be captured |
-| `End System es-1 is being captured (...); stop it first`; in the viewer `es-1 is being captured by another program.` | A capture of this End System runs that nobody has reserved. `softes664-scope status` shows it. It does not end by itself, and `softes664-scope` has no command to stop it: that is up to the program that started it. If that program is gone, restart the service: this ends every capture that runs and keeps the files ("Stop, restart, update") |
+| `End System es-1 is being captured (...); stop it first`; in the viewer `es-1 is being captured by another program.` | A capture of this End System runs that nobody has reserved. `softes664-scope status` shows it. By itself it ends only at its maximum size, and `softes664-scope` has no command to stop it: that is up to the program that started it. If that program is gone and you cannot wait, restart the service: this ends every capture that runs and keeps its files ("Stop, restart, update") |
+| `traffic is being sent on port cap0, or was and is not put back yet` | The traffic sender uses this port. Wait for the end of the sending; when nobody sends, see [traffic-sender.md](traffic-sender.md#when-it-does-not-work) |
 | `es-1 is reserved by WHO: WHY`; in the viewer `es-1 is in use by WHO: WHY.` | Somebody has reserved the End System. With `a capture` as the reason they record with `softes664-scope capture`, with `a capture in the viewer` in the viewer's dialog ("Sharing a capture machine"). `softes664-scope status` shows since when they hold it; ask them, or wait. When it is your own name after you started the viewer again, see "From the viewer" |
 | in the viewer `Capture stops in 0:52. Connect to keep it.` | You disconnected or the connection was lost during your capture (then `The connection was lost.` stands above it). Connect again before the time is over to keep it. When the line names an address (`Connect to ssh://alice@capture-host to keep it.`), type that one: the capture is there |
-| in the viewer `Capture stopped. Connect to get its file.` | The minute is over, or the copy after "Stop capture" did not come to its end (then `The file was not copied.` stands above it). Connect again before you quit the viewer: it copies the file |
+| in the viewer `Capture stopped. Connect to get its file.` | The minute is over, or the copy after "Stop capture" did not come to its end (then `The file was not copied.` stands above it). Connect again before you quit the viewer: it copies the capture |
 | in the viewer `If started, capture stops in 0:52. Connect to keep it.` | The connection was lost before the answer to "Start capture" came. Connect again before the time is over: a capture that has started goes on in the dialog. Later the line reads `If started, capture stopped. Its file is on the capture machine.` |
-| in the viewer `If running, capture stops in 0:52. Connect to get its file.` | The connection was lost before the answer to "Stop capture" came. Connect again before you quit the viewer, also after the minute: it stops the capture if it still runs, and copies the file |
-| in the viewer `The capture was not stopped.` | The agent refused the stop, for the reason in the line below, and the capture goes on. Click "Stop capture" again. If that does not help, click "Disconnect", wait until the dialog says `Capture stopped. Connect to get its file.`, and connect again: this copies the file |
+| in the viewer `If running, capture stops in 0:52. Connect to get its file.` | The connection was lost before the answer to "Stop capture" came. Connect again before you quit the viewer, also after the minute: it stops the capture if it still runs, and copies it |
+| in the viewer `The capture was not stopped.` | The agent refused the stop, for the reason in the line below, and the capture goes on. Click "Stop capture" again. If that does not help, click "Disconnect", wait until the dialog says `Capture stopped. Connect to get its file.`, and connect again: this copies the capture |
 | in the viewer `The capture was not started.` | The agent refused it, for the reason in the line below or under the End System |
-| in the viewer `The capture failed.` | The file could not be written in full, for example because the disk of the capture machine was full. The line below says why and what became of the file. A name that ends in `.failed` is what was written ("Where things are") |
-| in the viewer `The file was not copied. It stays on the capture machine.` or `Cancelled. The file stays on the capture machine.` | The viewer does not try again: the copy failed twice, or you cancelled it. The line below a failure says why. Copy the file by hand ("Where things are") |
-| in the viewer `The capture ended while this program was not connected.` | You connected again after the minute. The file holds what was recorded until the end and is copied as usual. With `Its file is no longer on the capture machine.` somebody has copied or deleted it meanwhile |
-| in the viewer `A capture may have been recorded.` and `If so, its file is on the capture machine.` | The connection was lost while the capture was being started, and the viewer does not know the name of its file. Look in `captures/` for a file of that time ("Where things are") |
+| in the viewer `Capture ended early: softes664-scope on the capture machine stopped.` | The agent was killed or crashed during the capture. The recordings up to then are copied, with names that end in `.failed`, and open. The cards are as the capture had set them ("What happens to the cards") |
+| in the viewer `Channel A has no recording.` | The recorder of this channel left no file, or its file could not get its name; the line below says why. The other channel is copied and opens |
+| in the viewer `The capture failed.`, `The file was not copied.` and `a recorder on the capture machine has not ended yet.` | The recorder still ran 10 s after the stop. Connect again a little later: the viewer then copies the capture |
+| in the viewer `The file was not copied. It stays on the capture machine.` or `Cancelled. The file stays on the capture machine.` | The viewer does not try again: the copy failed twice, or you cancelled it. The line below a failure says why. Copy the capture by hand ("Where things are") |
+| in the viewer `The capture ended while this program was not connected.` | You connected again after the minute. What was recorded until the end is copied as usual. With `The file is no longer on the capture machine.` somebody has copied or deleted it meanwhile |
+| in the viewer `A capture may have been recorded.` and `If so, its file is on the capture machine.` | The viewer does not know the name of the capture: the connection was lost while it was being started, or it may have reached its maximum size after you had quit the viewer. Look in `captures/` for the files of that time ("Where things are") |
 | in the viewer `The capture machine runs another version of softes664-scope.` | The agent is older than the viewer or newer. Install the same version on both ("Stop, restart, update") |
-| `...; the agent ends the capture FILE within about a minute and keeps the file` | `capture` lost its connection while it recorded. What was recorded until then is in FILE on the capture machine: copy it by hand ("Where things are") |
-| `FILE was stopped elsewhere (...)` | The reservation ended before your `capture` stopped by itself, for example because your computer slept for more than 60 s. The file holds what was recorded until then and is copied as usual |
+| `...; the agent ends the capture NAME within about a minute and keeps its files` | `capture` lost its connection while it recorded. What was recorded until then is on the capture machine: copy it by hand ("Where things are") |
+| `NAME was stopped elsewhere (...)` | The reservation ended before your `capture` stopped by itself, for example because your computer slept for more than 60 s. What was recorded until then is copied as usual |
+| `NAME reached the size limit set for it, 2000 MB: the agent stopped it`; in the viewer `Capture stopped: it reached the size limit set for it, 2000 MB.` | The recordings of A and B together had reached the maximum size set for this capture, so the agent ended it. The files are copied as after any other stop. To record more, set a larger one: `--max-size`, or "Maximum size, MB" under "More options" in the viewer. With `--max-size` the status is 0, unless something else went wrong |
+| `the size limit set by the capture machine, 2000 MB, ended the capture (--max-size gives another)` and exit status 1 | You gave no `--max-size`, so the maximum of the capture machine counted. The files were fetched as after any other stop. For a longer capture give `--max-size`, or change `max_capture_mb` in `agent.toml` (step 3 of the installation) |
+| in the viewer `The script failed: command not found.` | `sh` did not find the program, or the folder of the script is not there. Give the full path; `PATH` is that of the viewer ("Commands of your own") |
+| `the command before the capture ended with status 3; no capture was made` | The line of `--run-before` failed, so nothing was recorded; what it printed stands above. The line of `--run-after` ran ("Commands of your own") |
 | `the reservation ... has ended` | The reservation your command ran in is lost: the `reserve` around it was killed, lost its connection, or the agent restarted. Run it again |
 | `the reservation ... does not hold es-1` | Your command runs in a reservation of other End Systems (`SCOPE_RESERVATION`). Reserve es-1 as well in the outer `reserve` |
 | `the reservation ... of SCOPE_RESERVATION is not held (it has ended)` | A `reserve` inside a command found the outer reservation gone: see `the reservation ... has ended` |
 | `the reservation ... of SCOPE_RESERVATION holds es-1, not es-2` | A `reserve` inside a command asks for an End System that the outer `reserve` does not hold. Add it there |
-| `agent: port cap0: the recorder stopped: ...` during a capture; in the viewer `Channel A stopped recording early: later frames are missing.` | The recording of this channel ended before you stopped the capture; the reason is in the same line or below it ([the common ones](capture-recorder.md#when-it-refuses-or-aborts)). With `the driver restarted the port` or `the clock of the card moved` the port was not quiet: see step 7. The other channel went on, and the file is copied and opened as usual |
-| `drops: cap0 unknown`; in the viewer `Channel A: lost frames are not known.` | This channel was recorded until you stopped the capture, but its recorder did not end well, for the reason in the line beside it, so nobody knows how many frames it lost. With `the carrier is absent at the end read` the link was down at the stop: stop the capture before you switch the End System off. The file is copied and opened as usual |
-| `stopped: ... is finished and kept, but port cap0: ...` and exit status 1; in the viewer `The capture machine could not restore network card cap0.`, `... could not switch off network card cap0.` or `... could not check network card cap0.`, the reason, and `The capture was saved to this computer.` | The file is whole and copied, but a card could not be put back: see "What happens to the cards" |
-| `port cap0 has no recording: ...` | With `--recording`: the recorder of this port left no file, or its file could not get its name, for the reason given. In the second case it is on the capture machine, hidden or as `...-A.pcapng.failed` ("Where things are") |
+| `agent: port cap0: the recorder stopped: ...` during a capture; in the viewer `Channel A stopped recording early: later frames are missing.` | The recording of this channel ended before you stopped the capture; the reason is in the same line or below it ([the common ones](capture-recorder.md#when-it-refuses-or-aborts)). With `the driver restarted the port` or `the clock of the card moved` the port was not quiet: see step 6 of the installation. The other channel went on, and the capture is copied and opens as usual; `capture` ends with status 1 |
+| `drops: cap0 unknown`; in the viewer `Channel A: lost frames are not known.` | This channel was recorded until you stopped the capture, but its recorder did not end well, for the reason in the line beside it, so nobody knows how many frames it lost. With `the carrier is absent at the end read` the link was down at the stop: stop the capture before you switch the End System off. The capture is copied and opens as usual; `capture` ends with status 1 |
+| `stopped: ... is finished and kept, but port cap0: ...` and exit status 1; in the viewer `The capture machine could not restore network card cap0.`, `... could not switch off network card cap0.` or `... could not check network card cap0.`, the reason, and `The capture was saved to this computer.` | The capture is whole and copied, but a card could not be put back: see "What happens to the cards" |
+| `port cap0 has no recording: ...` | The recorder of this port left no file, or its file could not get its name, for the reason given. In the second case it is on the capture machine: hidden, or under its name, `...-A.pcapng` or `...-A.pcapng.failed`, when that came late ("Where things are") |
+| `a recorder on the capture machine has not ended yet; the files of ... stay on the agent` | The recorder still ran 10 s after the stop. When it has ended, copy the files by hand ("Where things are") |
+| `no recording of channel A is on the agent`; in the viewer `The capture machine lists no recording of Channel A.` | Somebody else has copied it and deleted it there, or the agent cannot open it now. The other channel is copied and opens, and nothing is deleted on the capture machine: look in `captures/` there ("Where things are") |
+| `no pcap of channel A: ...`, or `... ends early: ...` | The recordings are here, but the pcap could not be made, or the recording is cut and the pcap has the frames before that |
+| `the agent's note of ... is missing` | The agent could not write it in time, as when its disk stalls; the reason stands behind it when it is known. The capture is good, but the viewer cannot put A and B on one clock. The status stays 0 |
+| `not every channel has a recording` | The reason for the channel is in the last line |
 | the capture has no frames | The channel has no link: look at the cable, at the power of the End System, and at the speed in the table |
 
 **The card is missing at every boot.** The service may start before the card is there. The agent does

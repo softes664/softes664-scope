@@ -24,7 +24,7 @@ fn a_start_of_a_reserved_end_system_needs_its_id() {
     );
 
     // Free, without an id: starts.
-    let free = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let free = started(other.cmd(&start_line(&["pa", "pb"])));
     other.stop(&free);
 
     // Reserved, without an id or with another one: refused, the holder named.
@@ -33,10 +33,10 @@ fn a_start_of_a_reserved_end_system_needs_its_id() {
     let id_2 = reserve(&mut other, &["es-2"]);
     let msg = error_msg(other.cmd(&start_in(&["cap0"], &id_2)), "start");
     assert_eq!(msg, held_by_tester("es-1"));
-    assert_eq!(env.files(), [free.as_str()]);
+    assert_eq!(env.files(), files_of(&free, &["A", "B"]));
 
     // Reserved, the right id: starts.
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
 
     // Free, with an id that has ended or that holds other End Systems: refused.
     let released = Event::Released { id: id_2.clone() };
@@ -46,9 +46,11 @@ fn a_start_of_a_reserved_end_system_needs_its_id() {
     let id_3 = reserve(&mut other, &["spare-1"]);
     let msg = error_msg(other.cmd(&start_in(&["pa", "pb"], &id_3)), "start");
     assert_eq!(msg, format!("the reservation {id_3} does not hold es-2"));
-    assert_eq!(env.shown_files().len(), 2);
+    let mut files = vec![format!(".{capture}-A.rec")];
+    files.extend(files_of(&free, &["A", "B"]));
+    assert_eq!(env.files(), files, "only the capture that runs");
     assert!(matches!(
-        holder.cmd(&stop_in(&file, &id)),
+        holder.cmd(&stop_in(&capture, &id)),
         Event::Stopped(_)
     ));
 }
@@ -81,31 +83,35 @@ fn a_stop_of_a_reserved_end_system_needs_its_id() {
     let (mut holder, mut other) = (server.connect(), server.connect());
 
     // Free: stops, whatever id.
-    let free = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let free = started(other.cmd(&start_line(&["pa", "pb"])));
     assert!(matches!(
         other.cmd(&stop_in(&free, "0000000a-1")),
         Event::Stopped(_)
     ));
 
     let id = reserve(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     let id_2 = reserve(&mut other, &["es-2"]);
-    for line in [stop_line(&file), stop_in(&file, &id_2), stop_in(&file, "x")] {
+    for line in [
+        stop_line(&capture),
+        stop_in(&capture, &id_2),
+        stop_in(&capture, "x"),
+    ] {
         let msg = error_msg(other.cmd(&line), "stop");
         assert_eq!(msg, held_by_tester("es-1"), "{line}");
     }
     assert_eq!(other.status().0.len(), 1);
     assert!(matches!(
-        holder.cmd(&stop_in(&file, &id)),
+        holder.cmd(&stop_in(&capture, &id)),
         Event::Stopped(_)
     ));
 
     // Free: an id that has ended stops a capture too.
     let released = Event::Released { id: id_2.clone() };
     assert_eq!(other.cmd(&release_line(&id_2)), released);
-    let file = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(other.cmd(&start_line(&["pa", "pb"])));
     assert!(matches!(
-        other.cmd(&stop_in(&file, &id_2)),
+        other.cmd(&stop_in(&capture, &id_2)),
         Event::Stopped(_)
     ));
 }
@@ -117,7 +123,7 @@ fn a_holder_that_leaves_ends_its_capture_and_the_next_one_starts() {
     let server = env.serve();
     let mut holder = server.connect();
     let id = reserve(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     assert_eq!(env.card("cap0"), fixed(100));
     let mut other = server.connect();
     close(holder, &mut other, &[]);
@@ -126,13 +132,13 @@ fn a_holder_that_leaves_ends_its_capture_and_the_next_one_starts() {
     assert_eq!(captures, []);
     let [ended] = <[Finished; 1]>::try_from(last).unwrap();
     assert!(
-        ended.file == file && matches!(ended.outcome, proto::Outcome::Done(_)),
+        ended.capture == capture && ended.failed.is_empty() && ended.cards.is_none(),
         "{ended:?}"
     );
     assert_eq!(reservations(&mut other), []);
     assert_eq!(env.card("cap0"), AUTO);
-    assert!(finished(&env, &file));
-    let next = started_file(other.cmd(&start_line(&["cap0"])));
+    assert!(finished(&env, &capture));
+    let next = started(other.cmd(&start_line(&["cap0"])));
     other.stop(&next);
 }
 
@@ -143,23 +149,23 @@ fn a_waiting_start_whose_holder_has_left_leaves_no_capture() {
     let env = Env::new("cap0=idle;pa=idle,ignore_int;pb=idle");
     let server = env.serve();
     let (mut holder, mut other) = (server.connect(), server.connect());
-    let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let two = started(other.cmd(&start_line(&["pa", "pb"])));
     let id = reserve(&mut holder, &["es-1"]);
     other.send(&stop_line(&two));
     holder.send(&start_in(&["cap0"], &id));
     drop(holder);
     assert!(matches!(other.ev(), Event::Stopped(_)));
-    let file = until("the end of the capture", || {
+    let capture = until("the end of the capture", || {
         let (_, last) = other.status();
         let ended = last.into_iter().find(|l| l.end_system == "es-1");
-        ended.map(|l| l.file)
+        ended.map(|l| l.capture)
     });
     assert_eq!(
         (other.status().0, reservations(&mut other)),
         (vec![], vec![])
     );
-    assert!(finished(&env, &file));
-    let next = started_file(other.cmd(&start_line(&["cap0"])));
+    assert!(finished(&env, &capture));
+    let next = started(other.cmd(&start_line(&["cap0"])));
     other.stop(&next);
 }
 
@@ -170,7 +176,7 @@ fn a_silent_holder_loses_its_reservation_and_its_capture() {
     let mut server = env.serve_with_silence(1000);
     let mut holder = server.connect();
     let id = reserve(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     // A holder that speaks keeps it.
     for _ in 0..6 {
         thread::sleep(Duration::from_millis(300));
@@ -180,7 +186,7 @@ fn a_silent_holder_loses_its_reservation_and_its_capture() {
     // Silent: nobody sends the agent anything.
     let t0 = Instant::now();
     until("the capture ended", || {
-        (env.card("cap0") == AUTO && finished(&env, &file)).then_some(())
+        (env.card("cap0") == AUTO && finished(&env, &capture)).then_some(())
     });
     assert!(
         t0.elapsed() >= Duration::from_millis(900),
@@ -202,16 +208,16 @@ fn a_capture_without_a_reservation_goes_on_after_its_client() {
     let env = Env::new("cap0=idle;pa=idle;pb=idle");
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["cap0"])));
+    let capture = started(c.cmd(&start_line(&["cap0"])));
     reserve(&mut c, &["es-2"]);
     let mut other = server.connect();
     close(c, &mut other, &[]);
 
     let (captures, _) = other.status();
     assert_eq!(captures.len(), 1, "{captures:?}");
-    assert_eq!(captures[0].file, file);
+    assert_eq!(captures[0].capture, capture);
     assert_eq!(reservations(&mut other), []);
-    other.stop(&file);
+    other.stop(&capture);
 }
 
 #[test]
@@ -221,16 +227,16 @@ fn release_ends_the_capture_started_in_the_reservation() {
     let server = env.serve();
     let mut c = server.connect();
     let id = reserve(&mut c, &["es-1"]);
-    let file = started_file(c.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(c.cmd(&start_in(&["cap0"], &id)));
     assert_eq!(c.cmd(&release_line(&id)), Event::Released { id });
     let (captures, last) = c.status();
-    assert_eq!((captures.len(), &last[0].file), (0, &file));
+    assert_eq!((captures.len(), &last[0].capture), (0, &capture));
     assert_eq!(env.card("cap0"), AUTO);
-    assert!(finished(&env, &file));
+    assert!(finished(&env, &capture));
 }
 
 /// The captures of a reservation end one after another: a port of the second (`pa`) that ends
-/// while the first is stopped is not waited for, and its file is whole.
+/// while the first is stopped is not waited for, and has all its frames.
 #[test]
 fn a_port_that_ends_while_its_reservation_ends_is_not_lost() {
     let mut env = Env::new("");
@@ -244,8 +250,8 @@ fn a_port_that_ends_while_its_reservation_ends_is_not_lost() {
     let server = env.serve();
     let mut c = server.connect();
     let id = reserve(&mut c, &["es-1", "es-2"]);
-    started_file(c.cmd(&start_in(&["cap0"], &id)));
-    let two = started_file(c.cmd(&start_in(&["pa", "pb"], &id)));
+    started(c.cmd(&start_in(&["cap0"], &id)));
+    let two = started(c.cmd(&start_in(&["pa", "pb"], &id)));
     let t0 = Instant::now();
     c.send(&release_line(&id));
     thread::sleep(Duration::from_millis(300));
@@ -254,12 +260,12 @@ fn a_port_that_ends_while_its_reservation_ends_is_not_lost() {
     assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
     let (captures, last) = c.status();
     assert_eq!(captures, []);
-    let ended = last.iter().find(|f| f.file == two).expect("es-2 in last");
-    match &ended.outcome {
-        proto::Outcome::Done(totals) => assert_eq!(totals.frames["pa"], 5),
-        other @ proto::Outcome::Failed { .. } => panic!("{other:?}"),
-    }
-    assert!(finished(&env, &two));
+    let ended = last
+        .iter()
+        .find(|f| f.capture == two)
+        .expect("es-2 in last");
+    assert_eq!(ended.frames["pa"], Some(5));
+    assert_eq!(env.frames(&two, "A").0.len(), 5);
 }
 
 #[test]
@@ -267,17 +273,17 @@ fn an_end_system_that_is_captured_is_not_reserved() {
     let env = Env::new("cap0=idle");
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["cap0"])));
+    let capture = started(c.cmd(&start_line(&["cap0"])));
     for es in [&["es-1"][..], &["es-2", "es-1"]] {
         let msg = error_msg(c.cmd(&reserve_line(es, WHO, WHY)), "reserve");
         assert_eq!(
             msg,
-            format!("End System es-1 is being captured ({file}); stop it first")
+            format!("End System es-1 is being captured ({capture}); stop it first")
         );
     }
     // All or nothing: es-2 is not held either.
     assert_eq!(reservations(&mut c), []);
-    c.stop(&file);
+    c.stop(&capture);
     reserve(&mut c, &["es-2", "es-1"]);
 }
 
@@ -352,11 +358,11 @@ fn another_connection_may_release_a_reservation() {
     let server = env.serve();
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     assert_eq!(other.cmd(&release_line(&id)), Event::Released { id });
     assert_eq!(reservations(&mut holder), []);
     let (captures, last) = holder.status();
-    assert_eq!((captures.len(), &last[0].file), (0, &file));
+    assert_eq!((captures.len(), &last[0].capture), (0, &capture));
 }
 
 /// A `start` looks at "reserved" and "captured" before the cards: a refused one sets no card.
@@ -375,12 +381,12 @@ fn a_refused_start_leaves_the_cards_alone() {
     assert_eq!(msg, held_by_tester("es-1"));
     assert_eq!(log("cap0"), before);
 
-    let file = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(other.cmd(&start_line(&["pa", "pb"])));
     let before = log("pa");
     let msg = error_msg(holder.cmd(&start_line(&["pa", "pb"])), "start");
     assert!(msg.contains("is being captured"), "{msg}");
     assert_eq!(log("pa"), before);
-    other.stop(&file);
+    other.stop(&capture);
 }
 
 /// A holder whose command waits in the agent (behind another client's slow stop) is not silent:
@@ -391,8 +397,8 @@ fn a_holder_whose_command_waits_is_not_silent() {
     let mut server = env.serve_with_silence(1000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
-    let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
+    let two = started(other.cmd(&start_line(&["pa", "pb"])));
     // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
     server.is_stopping(&two);
@@ -405,13 +411,13 @@ fn a_holder_whose_command_waits_is_not_silent() {
             ..
         } => {
             assert_eq!(captures.len(), 1, "{captures:?}");
-            assert_eq!(captures[0].file, file);
+            assert_eq!(captures[0].capture, capture);
             assert_eq!(reservations.len(), 1, "{reservations:?}");
         }
         ev => panic!("expected status, got {ev:?}"),
     }
     assert!(matches!(
-        holder.cmd(&stop_in(&file, &id)),
+        holder.cmd(&stop_in(&capture, &id)),
         Event::Stopped(_)
     ));
 }

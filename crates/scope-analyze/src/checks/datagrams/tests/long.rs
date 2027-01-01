@@ -77,12 +77,12 @@ fn judge(what: &str, t: &Table, recs: Vec<Rec>, pauses: &[(usize, u64)]) {
     let options = testkit::options();
     let limits = inputs::limits(&testkit::sample(), options.net, &capture.setup).unwrap();
     let selected = board::select(t, &capture, Net::A);
-    let placement = pauses::as_given(t, &capture, &selected, 0, &sizes);
+    let placement = pauses::as_given(t, Net::A, &capture, &selected, 0, &sizes);
     let table = t.clone();
     let (results, took) = testkit::timed(what, || {
         // Selected once more: the time of a run holds it.
         let board = board::select(&table, &capture, options.net);
-        let inputs = Inputs::placed(options, table, capture, limits, board, placement);
+        let inputs = Inputs::new(options, table, capture, limits, board, placement);
         run_with(&UIDS, REGISTRY, &inputs)
     });
     assert_eq!(results.failures, [], "{what}");

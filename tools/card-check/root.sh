@@ -6,11 +6,11 @@
 # programs; card-check.sh makes both and starts it inside a reservation of the capture agent. Not
 # to be started by hand.
 #
-# Usage: root.sh UID GID GROUPS WATCH DATA AGAIN (state N | rate HOURS | first HOURS | agent |
+# Usage: root.sh UID GID GROUPS WATCH DATA AGAIN KEEP (state N | rate HOURS | first HOURS | agent |
 # restore)
 # UID, GID, GROUPS (with commas): the calling user, as whom the recorder runs. WATCH: a process that
 # ends when the reservation or the terminal is lost. DATA: the folder of the results, the user's.
-# AGAIN: not empty when --again was given.
+# AGAIN, KEEP: not empty when --again and --keep were given.
 #
 # Two processes: the one that is started only waits and writes down the signals it gets (pass_on);
 # the other does all the work in a process group of its own and looks at them where it may end
@@ -74,7 +74,7 @@ done
 # What the parts share.
 reason='' steering='' readings='' noted='' putting_back='' speed='' single='' cable=''
 sender_late='' child='' last='' conf='' run_id='' result_file=/dev/null
-outcome='' part='' first='' again='' setups=0
+outcome='' part='' first='' again='' keep_all='' setups=0
 rate_said="The rate of the clocks was not measured." state_said="State 1 was not made."
 send=() record=() other=''
 watch_started='' started='' state_of='' parent=''
@@ -144,6 +144,21 @@ give_files() {
     done
 } 2>/dev/null
 
+# remove_large: removes the recordings and pcaps of every step that has passed, and the sender's
+# logs of the long run, in the results put aside too; its SHA256SUMS, which has to be there, still
+# names them. A step made with --keep has the mark `kept` and is left as it is, one that failed too.
+remove_large() {
+    local step large form='^(state-[123]|agent)(\.[0-9]+)?/[A-Za-z0-9-]+(\.[0-9]+)?$'
+    for step in "$data"/*/*/; do
+        step=${step%/}
+        [[ ${step#"$data/"} =~ $form ]] && [ ! -L "$step" ] && [ ! -L "${step%/*}" ] &&
+            [ -f "$step/passed" ] && [ -s "$step/SHA256SUMS" ] && [ ! -e "$step/kept" ] || continue
+        large=(-name '*.pcapng' -o -name '*.pcapng.failed' -o -name '*.pcap')
+        [[ ${step##*/} != CC-LONG* ]] || large+=(-o -name '*.txs.log')
+        find "$step" -type f \( "${large[@]}" \) -print -delete
+    done >>"$log_dir/tools.log" 2>&1
+}
+
 # heed: ends the run when a signal has come, but never while it puts back.
 heed() {
     local name=$noted
@@ -179,6 +194,7 @@ on_exit() {
             last="$last The link may still be cut, $left failed: $(cat "$state_dir/$left")"
     done
     if [ -n "$log_dir" ]; then
+        [ -n "$keep_all" ] || remove_large
         log_command "end, status $code"
         # The next run writes another last line.
         echo "$(date '+%F %T') $last" >>"$log_dir/log.txt"
@@ -214,8 +230,8 @@ build() {
 }
 
 main() {
-    uid=$1 gid=$2 groups=$3 watch=$4 data=$5 again=$6
-    local what=$7 arg=${8:-} used
+    uid=$1 gid=$2 groups=$3 watch=$4 data=$5 again=$6 keep_all=$7
+    local what=$8 arg=${9:-} used
     schedules=$data/schedules
     run_id=c$(date +%Y%m%d-%H%M%S)-$$
     # The recorder's rights are those of its service.

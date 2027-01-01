@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+[package]
+name = "scope-traffic"
+description = "Generates the traffic files of a configuration table and a scenario"
+# The generator's own version, which stands in its files: other bytes need a new one.
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+scope-core.workspace = true
+scope-decode.workspace = true
+scope-file.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+# The tests make recordings of the traffic, with their note.
+serde_json.workspace = true
+softes664-capture-agent.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -104,6 +104,7 @@ fn tor_txcap_108_the_marks_give_no_more_losses_than_the_totals() {
                     marked: sum,
                     total: totals.0,
                 },
+                code: Code::Cap055,
             };
             assert_eq!(losses(&c), Err(expected), "{order:?}");
         }
@@ -239,13 +240,10 @@ fn tor_txcap_108_the_totals_have_their_one_form() {
 }
 
 #[test]
-fn tor_txcap_011_more_marks_than_losses_come_before_bytes_after_the_file() {
+fn tor_txcap_011_totals_with_bytes_behind_them_are_not_held_against_the_marks() {
     let c = marked(Order::Little, &[Some(1)], (0, 0));
     let file = [c.bytes(), vec![0; 4]].concat();
     let kind = refused(&file, "two defects").kind;
-    let expected = PcapngErrorKind::MarkedLosses {
-        marked: 1,
-        total: 0,
-    };
-    assert_eq!(kind, expected);
+    // Their block does not end the file, so it is no closing block but a wrong clock block.
+    assert_eq!(kind, PcapngErrorKind::CommentField("softes664-clock/1"));
 }

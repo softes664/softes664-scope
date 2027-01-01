@@ -20,11 +20,11 @@ fn back_at(m: &mut Machine, address: &str) -> Option<Own> {
     own
 }
 
-fn own(id: &str, file: Option<&str>) -> Own {
+fn own(id: &str, capture: Option<&str>) -> Own {
     Own {
         id: id.into(),
         end_system: "es-1".into(),
-        file: file.map(str::to_owned),
+        capture: capture.map(str::to_owned),
     }
 }
 
@@ -47,8 +47,8 @@ fn later() -> Running {
 
 fn file_here() -> Report {
     Report::Fetched {
-        path: PathBuf::from("/out").join(FILE),
-        card: Vec::new(),
+        path: PathBuf::from("/out").join(RECORDING),
+        beside: Vec::new(),
     }
 }
 
@@ -71,7 +71,7 @@ fn a_connect_takes_the_own_capture_up_with_its_choice() {
     answer(&mut m, found(later()));
     let elapsed = Duration::from_secs(90);
     assert_eq!(m.phase, Phase::Running { elapsed });
-    assert_eq!((m.frames["eth1"], m.bytes), (500, 50_000));
+    assert_eq!((m.frames["eth1"], m.size), (Some(500), 50_000));
     assert_eq!(
         m.channel_lines,
         [Line::error("Port eth1: the recorder stopped: no link.")]
@@ -94,7 +94,7 @@ fn a_capture_of_a_former_run_comes_without_a_table() {
     let ticked: Vec<bool> = m.channels().iter().map(|c| c.ticked).collect();
     assert_eq!(ticked, [true, false]);
     m.disconnect();
-    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(FILE))));
+    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(CAPTURE))));
 }
 
 /// Each address has its own capture, whatever its spelling.
@@ -106,11 +106,11 @@ fn captures_of_several_addresses_are_remembered_at_once() {
     m.connect().unwrap();
     answer(&mut m, nothing());
     m.choose_end_system("es-1");
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     m.start().unwrap();
     m.on(reserved("r-2"));
     m.on(Report::Failed(vec![Line::error("Lost.")]));
-    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(FILE))));
+    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(CAPTURE))));
     let long = "ssh://user@host/run/softes664-scope/agent.sock";
     assert_eq!(back_at(&mut m, long), Some(own("r-2", None)));
     assert_eq!(back_at(&mut m, "unix:///third.sock"), None);
@@ -148,7 +148,7 @@ fn a_capture_taken_up_under_another_spelling_moves_there() {
     let there = format!("Capture stops in 0:ss. Connect to {second} to keep it.");
     assert_eq!(told(&m), [there]);
     assert_eq!(back_at(&mut m, first), None);
-    assert_eq!(back_at(&mut m, second), Some(own("r-1", Some(FILE))));
+    assert_eq!(back_at(&mut m, second), Some(own("r-1", Some(CAPTURE))));
 
     let mut m = moved();
     m.on(file_here());
@@ -163,10 +163,10 @@ fn a_capture_taken_up_under_another_spelling_moves_there() {
 fn a_disconnect_between_the_end_and_the_copy_does_not_lose_the_file() {
     let mut m = started();
     m.on(Report::Ended);
-    m.on(Report::Stopped(totals(7, &[])));
+    m.on(Report::Stopped(finished(7, &[])));
     assert!(m.disconnect());
     assert_eq!(told(&m), ["Capture stopped. Connect to get its file."]);
-    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(FILE))));
+    assert_eq!(back_at(&mut m, ADDRESS), Some(own("r-1", Some(CAPTURE))));
 }
 
 /// What a Connect knows by then of the end, of a copy that failed and of a Stop without an answer.
@@ -271,10 +271,11 @@ fn a_capture_that_ended_away_is_copied_under_its_sentence() {
         let found = Found::Ended {
             line: Line::good(words::ENDED_AWAY),
             size: 5000,
-            dest: "/out/a".into(),
-            totals: frames.map(|n| totals(n, &[])),
         };
         answer(&mut m, found);
+        m.on(Report::Stopped(
+            frames.map_or_else(Box::default, |n| finished(n, &[])),
+        ));
         m
     };
     let mut m = ended(Some(7));
@@ -282,11 +283,11 @@ fn a_capture_that_ended_away_is_copied_under_its_sentence() {
     assert_eq!(m.address_lines, [Line::good(words::ENDED_AWAY)]);
     assert_eq!(
         (m.end_system.as_deref(), m.frames["eth1"]),
-        (Some("es-1"), 7)
+        (Some("es-1"), Some(7))
     );
     assert_eq!(ended(None).frames, BTreeMap::new(), "not known");
     m.on(file_here());
-    assert_eq!(m.take_opened(), Some(PathBuf::from("/out").join(FILE)));
+    assert_eq!(m.take_opened(), Some(PathBuf::from("/out").join(RECORDING)));
     assert_eq!(m.address_lines, [], "the window makes room for the file");
     assert_eq!(back_at(&mut m, ADDRESS), None);
 
@@ -326,7 +327,7 @@ fn an_end_system_in_use_cannot_be_started_until_it_is_free() {
 
     m.on(links(vec![taken_by_alice("es-1")]));
     m.choose_end_system("es-2");
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     assert_eq!(start_job(&mut m).end_system, "es-2");
 }
 
@@ -351,6 +352,7 @@ fn who_uses_an_end_system_comes_from_the_status() {
             reserved("r-1", &["es-1", "es-2"]),
             reserved("r-2", &["es-4"]),
         ],
+        max_capture_mb: 2000,
         owed: Vec::new(),
     };
     let only_captured = |end_system: &str| Taken {

@@ -28,6 +28,8 @@ pub enum What {
     Capture,
     /// The configuration table of the next capture.
     Table,
+    /// The configuration table of the open capture, which has none.
+    TableOfCapture,
 }
 
 /// Shows a chooser and returns at once; the answer goes to the [`Reply`], which is dropped when
@@ -176,8 +178,11 @@ fn native(what: What, frame: &eframe::Frame, reply: Reply) {
 
 fn dialog(what: What) -> AsyncFileDialog {
     match what {
-        What::Capture => AsyncFileDialog::new().add_filter("capture", &["pcapng", "pcap"]),
-        What::Table => AsyncFileDialog::new(),
+        // `failed`: a recording that was set aside, `NAME-A.pcapng.failed`
+        What::Capture => {
+            AsyncFileDialog::new().add_filter("capture", &["pcapng", "pcap", "failed"])
+        }
+        What::Table | What::TableOfCapture => AsyncFileDialog::new(),
     }
 }
 

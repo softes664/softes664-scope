@@ -3,87 +3,93 @@
 <!-- softes664-scope: capture and visualization tool of softes664 -->
 # softes664-scope
 
-softes664-scope shows the frames of an ARINC 664 Part 7 End System on a time axis, beside the times at which
-they are due by its configuration table. You see which frame left when, which came late or not at all, and what
-is in it.
+softes664-scope records, checks, displays and generates network traffic of an ARINC 664 Part 7 End System.
 
-ARINC 664 Part 7 is a standard for Ethernet networks in aircraft, where data travels on virtual links (VLs).
-The program is made for [softes664](https://github.com/softes664/softes664), an End System in software.
+- **Record:** the capture agent records networks A and B on a Linux machine. The network card timestamps each frame.
+- **Check:** the analyzer compares the recording with the configuration table and finds missing, late and wrong frames.
+- **View:** the viewer shows the frames on a time axis and marks the faults.
+- **Generate:** the traffic generator makes test traffic from the configuration table, with faults if you want.
+  The traffic sender sends it to an End System, each frame at its set time.
 
-![The viewer: frames of three virtual links beside their times in the table](.github/readme/viewer.png)
+ARINC 664 Part 7 is a standard for Ethernet networks in aircraft. Its data travels on virtual links (VLs).
+softes664-scope is made for [softes664](https://github.com/softes664/softes664), an End System in software.
+
+![The viewer: networks A and B on the time axis, the list of faults on the right, the details of a frame below](.github/readme/viewer.png)
 
 ## Install
 
 Download the archive for your computer from
-[Releases](https://github.com/softes664/softes664-scope/releases/latest); the table there says which one. Then
-unpack it.
-
-There is no Windows version. In the unpacked folder:
+[Releases](https://github.com/softes664/softes664-scope/releases/latest). There is no Windows version. Unpack it and
+run in its folder:
 
 ```sh
 sudo mkdir -p /usr/local/bin
 sudo install -m 755 softes664-scope scope-analyze /usr/local/bin/
 ```
 
-The macOS programs are not signed. If macOS refuses to start one:
+The macOS programs are not signed. If macOS refuses to start them:
 
 ```sh
 sudo xattr -d com.apple.quarantine /usr/local/bin/softes664-scope /usr/local/bin/scope-analyze
 ```
 
-To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-from-source).
+You can also [build from source](CONTRIBUTING.md#build-from-source).
 
-## Try it without a board
+## Try the sample
 
 On a Mac or a Linux desktop:
 
 ```sh
-curl -LO https://github.com/softes664/softes664-scope/raw/main/tests/data/sabre_tx100.scope.pcapng
-softes664-scope view sabre_tx100.scope.pcapng
+curl -LO "https://github.com/softes664/softes664-scope/raw/main/tests/data/sample/FS-04{-A.pcapng,-B.pcapng,.table.bin,.capture.json}"
+softes664-scope view FS-04-A.pcapng
 ```
 
-Blue is a frame, the triangle above it its time in the table, green the delay allowed after that time. Zoom with
-the buttons − and +, and click a frame to see its fields and bytes. The keys `1` and `2` set two markers
-and show the time between them. The [viewer guide](docs/guide.md) explains the rest.
+The sample is a generated recording with one fault: a frame of VL 17 is missing on both networks. The viewer starts the
+analyzer and lists the faults on the right. Press `N` to go to the first one:
 
-`softes664-scope info FILE` prints a summary without a window.
+- blue box: a frame
+- triangle: a scheduled time from the table
+- dashed red outline: the missing frame
+- red box: the next frame, its sequence number shows the gap
+
+Zoom with − and +. Click a frame to see its bytes. Press `1` and `2` to set two markers and measure the time between
+them. The [viewer guide](docs/guide.md) explains the rest.
 
 ## Record your own End System
 
-You need
+You need:
 
-- a Linux machine with a network card that stamps every received frame itself. These models were checked and
-  can be used: Intel I340, I350 and I210. Another model with the driver `igb` has to be checked first, and other
-  drivers are not supported: [The cards](docs/agent-service.md#the-cards);
-- the configuration table that the End System runs.
+- a Linux machine with a network card that timestamps every received frame. Tested: Intel I340, I350 and I210
+  ([other cards](docs/agent-service.md#the-cards))
+- the configuration table of the End System
 
-Install the capture agent on that machine once: [The capture agent](docs/agent-service.md). Then, on your own
-computer, with `my.bin` the table and `alice@capture-host` your login on the Linux machine:
+Install the [capture agent](docs/agent-service.md) on the Linux machine once. Then record from your own computer:
 
 ```sh
 softes664-scope capture --host ssh://alice@capture-host --table my.bin --seconds 10
 softes664-scope view FILE
 ```
 
-The last line that `capture` prints names the `FILE`; it lies in `Documents/softes664-scope/captures/` of your home
-folder. On the Linux machine itself the address is `--host unix:///run/softes664-scope/agent.sock`.
+`my.bin` is the table and `alice@capture-host` your login on the Linux machine. The last line of `capture` names the
+`FILE`. You can also click "Capture…" in the viewer.
 
-Or click "Capture…" in the viewer: it copies the file to the same folder and opens it.
+Each capture has its own folder in `Documents/softes664-scope/captures/`. To share a capture, send the whole folder.
 
-## Judge a capture
+## Check a capture
 
-`scope-analyze`, in the same archive, checks a recording of network A against the configuration table: every frame,
-its place in the schedule and its time. A recording that it can judge ends with `PASS` or `FAIL`. It is an aid for
-development. It is not a qualified tool, and its verdict is no evidence for a certification. Its verdict holds only
-when the End System sends in every slot of the table. [The capture analyzer](docs/analyzer.md) says how to get such a
-recording.
+The viewer runs the analyzer, `scope-analyze`, when a recording has its table. The analyzer checks the frames, their
+order and their times, and compares networks A and B if both were recorded. The table must have format version 6.
+
+The result is `PASS` or `FAIL`. It is valid only if the End System sends in every slot of the table. The
+[analyzer](docs/analyzer.md) is a development aid, not a qualified tool. Its result is no evidence for certification.
 
 ## More
 
-- [Viewer guide](docs/guide.md) and [file format](docs/file-format.md)
-- [Release notes](docs/release-notes/0.2.0.md)
-- Questions and faults: <https://github.com/softes664/softes664-scope/issues>
-- Working on the code: [CONTRIBUTING.md](CONTRIBUTING.md)
+- [Traffic generator](docs/traffic-generator.md) and [traffic sender](docs/traffic-sender.md)
+- [File format](docs/file-format.md)
+- [Release notes](docs/release-notes/0.3.0.md)
+- [Questions and bug reports](https://github.com/softes664/softes664-scope/issues)
+- [Contributing](CONTRIBUTING.md)
 
 ## Licence
 

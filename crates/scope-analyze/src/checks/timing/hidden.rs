@@ -13,6 +13,8 @@ use super::super::pauses::PlacedFrame;
 use super::super::placement::placed;
 use super::super::tolerances::Tolerances;
 use crate::NS_PER_US;
+use crate::result::codes::Code;
+use crate::result::reasons::{Place, Reasons, Value};
 
 /// The step that could hide a missing frame, by the record numbers of its two ES frames; shown as
 /// the cause of the input error.
@@ -39,12 +41,14 @@ impl fmt::Display for HidingStep {
 }
 
 /// The first step between two consecutive ES frames without a pause between them that could hide a
-/// missing frame. It is for a run without a failure, in which each frame lies on an entry of its
-/// VL.
+/// missing frame; in `reasons`, when they are wanted, one for each such step and each of the two
+/// frames whose VL the hidden one may be of. It is for a fitting placement, in which each frame
+/// lies on an entry of its VL; with another one there is no such step.
 ///
 /// Implements: TOR-TXCAP-109
-pub(crate) fn hiding_step(inputs: &Inputs<'_>) -> Option<HidingStep> {
-    let placed = placed(inputs)?;
+pub(crate) fn hiding_step(inputs: &Inputs<'_>, reasons: &mut Reasons) -> Option<HidingStep> {
+    let placed = placed(inputs).filter(|p| p.fits)?;
+    let mut first = None;
     let tolerances = Tolerances::of(&inputs.limits, &inputs.capture.setup);
     let frames = || inputs.board.frames.iter().zip(&placed.frames);
     let mut pauses = placed.pauses.iter().peekable();
@@ -54,31 +58,52 @@ pub(crate) fn hiding_step(inputs: &Inputs<'_>) -> Option<HidingStep> {
         }
         // The VL of an entry is a record of the table and the stamps lie from 0 to below 2^63 ns:
         // always an answer. A step without one could hide a frame.
-        if could_hide(&inputs.table, &tolerances, on, next_on).unwrap_or(true) {
-            return Some(HidingStep {
-                before_record: frame.record.number,
-                after_record: next.record.number,
-            });
+        let hides = hidden(&inputs.table, &tolerances, on, next_on);
+        if hides.is_some_and(|hides| hides == [None, None]) {
+            continue;
+        }
+        let (before_record, after_record) = (frame.record.number, next.record.number);
+        first.get_or_insert(HidingStep {
+            before_record,
+            after_record,
+        });
+        if !reasons.wanted() {
+            break;
+        }
+        let step_ns = next_on.s_ns.saturating_sub(on.s_ns);
+        let codes = [Code::Time011, Code::Time012];
+        for (code, least_ns) in codes.into_iter().zip(hides.into_iter().flatten()) {
+            if let Some(least_ns) = least_ns {
+                let values = [
+                    before_record.into(),
+                    step_ns.into(),
+                    Value::Number(least_ns),
+                ];
+                reasons.add(code, Place::Frame(after_record), &values);
+            }
         }
     }
-    None
+    first
 }
 
-/// Whether the step from the frame `before` to the frame `after` is long enough for one left out
-/// right before `after` or right after `before`: `after` would then be on a later entry of its VL,
-/// `before` on an earlier one.
-fn could_hide(
+/// The least step, ns, at which one frame may be left out between the frame `before` and the frame
+/// `after`: first one right before `after`, which would then be on a later entry of its VL, then
+/// one right after `before`, which would be on an earlier one; `None` where the step is shorter.
+fn hidden(
     table: &Table,
     tolerances: &Tolerances,
     before: &PlacedFrame,
     after: &PlacedFrame,
-) -> Option<bool> {
+) -> Option<[Option<i128>; 2]> {
     let widened_ns_e9 = tolerances.widened_ns_e9(after.s_ns.checked_sub(before.s_ns)?);
     // Times below 2^74 ns: never saturates.
     let to_next_ns = next_ns(table, after)?.saturating_sub(entry_ns(before));
     let from_previous_ns = entry_ns(after).saturating_sub(previous_ns(table, before)?);
-    let reaches = |distance_ns| widened_ns_e9 >= tolerances.shortest_ns_e9(distance_ns);
-    Some(reaches(to_next_ns) || reaches(from_previous_ns))
+    let least_ns = |distance_ns| {
+        let reaches = widened_ns_e9 >= tolerances.shortest_ns_e9(distance_ns);
+        reaches.then(|| tolerances.least_step_ns(distance_ns))
+    };
+    Some([to_next_ns, from_previous_ns].map(least_ns))
 }
 
 /// The time of the TX entry next after that of `frame` of the same VL, ns from the opening entry:

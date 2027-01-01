@@ -21,7 +21,7 @@ pub(super) enum Reveal {
     /// A click in Frame details: moves only when the target is not fully visible, keeps the
     /// zoom, animated.
     Follow,
-    /// Search and chips: always centres the target, keeps the zoom, animated.
+    /// The search and the list of the faults: always centres the target, keeps the zoom, animated.
     Centre,
     /// The start from the command line: the 1 ms window around the target, at once.
     Start,
@@ -54,7 +54,7 @@ impl Tween {
 }
 
 /// The row a target is shown in: a frame's VL row when it is a VL frame, else its channel row;
-/// a slot's VL row (empty slots are painted only there).
+/// a slot's VL row (only there its triangle is painted).
 pub(super) fn target_row(index: &TimelineIndex, target: &Target) -> RowKind {
     match *target {
         Target::Frame { channel, frame, .. } => {
@@ -144,6 +144,14 @@ impl App {
             Some(h) => self.apply_reveal(target, mode, h),
             None => self.pending_reveal = Some((target, mode)),
         }
+    }
+
+    /// Opens the channel of the VL row `row` of `channel` and centres the row; the time window stays.
+    pub(super) fn show_vl(&mut self, channel: usize, row: usize) {
+        if let Some(o) = self.open.get_mut(channel) {
+            *o = true;
+        }
+        self.reveal_row = Some((RowKind::Vl(channel, row), true));
     }
 
     /// Zooms so that frame `f` of `channel` takes about a third of the timeline and centres

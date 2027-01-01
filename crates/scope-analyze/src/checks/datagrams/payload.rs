@@ -25,15 +25,18 @@ pub(in crate::checks) fn payload(fragments: &[(Part, &[u8])]) -> Vec<u8> {
     bytes
 }
 
-/// Whether the checksum in the UDP datagram `payload` of UDP length `length` between `addresses`
-/// is correct: the ones' complement sum over the pseudo header (the addresses, the protocol and
-/// that length) and `payload`, odd bytes padded with a zero byte, is 0xFFFF (RFC 768).
-pub(in crate::checks) fn checksum_holds(
-    (src, dst): Addresses,
-    length: u16,
-    payload: &[u8],
-) -> bool {
+/// The word of the checksum in the UDP header.
+const CHECKSUM_WORD: usize = 3;
+
+/// The checksum of the UDP datagram `payload` of UDP length `length` between `addresses`, whatever
+/// its own field holds: the complement of the ones' complement sum over the pseudo header (the
+/// addresses, the protocol and that length) and `payload`, odd bytes padded with a zero byte;
+/// 0xFFFF where that is 0 (RFC 768). It is the one value above 0 that is correct.
+pub(in crate::checks) fn checksum((src, dst): Addresses, length: u16, payload: &[u8]) -> u16 {
     let pseudo = [ones_sum(&src, None), ones_sum(&dst, None), length];
     let pseudo = pseudo.into_iter().fold(u16::from(IPPROTO_UDP), ones_add);
-    ones_add(pseudo, ones_sum(payload, None)) == u16::MAX
+    match ones_add(pseudo, ones_sum(payload, Some(CHECKSUM_WORD))) {
+        u16::MAX => u16::MAX,
+        sum => !sum,
+    }
 }

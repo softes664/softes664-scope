@@ -51,11 +51,18 @@ job_states() {
         '[ "$(cat "$world/data/state-1/line/state.conf")" == "$line" ]'
     check "state 1: the summary has every step and its result" eval \
         '[ "$(grep -c "^  passed$" "$world/data/state-1/summary.txt")" -eq 13 ]'
+    check "state 1: the logs of the sender stay, but for those of the long run" eval \
+        '[ -s "$world/data/state-1/CC-100/tx0.run.txs.log" ] && [ -z "$(large state-1)" ] &&
+            summed state-1/CC-LONG tx0.run.txs.log cap0.pcapng &&
+            [ -z "$(find "$world/data/state-1/CC-LONG" -name "*.txs.log")" ]'
     cp "$world/checks" "$tmp/checks"
     cp -R "$world/data" "$tmp/data"
+    echo 0 >"$world/gen-seconds"
     card_check 1
     check "state 1 once more: only the probe is made, and its time said" eval \
         '[ "$status" -eq 0 ] && [[ $(first) == "State 1: this takes about 1 min;"* ]] && put_back'
+    check "state 1 once more: the schedule of the long run is not made again" eval \
+        'logged "^gen_scenario CC-S" && not_logged "^gen_scenario CC-LONG"'
 
     new_world "tx0 cap0 tx1 cap2"
     rm -r "$world/data" && cp -R "$tmp/data" "$world/data"

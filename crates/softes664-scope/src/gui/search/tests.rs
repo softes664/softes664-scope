@@ -9,7 +9,7 @@ use super::*;
 
 fn tx100() -> Run {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/tx_100.pcap");
-    scope_file::open::open(&path).expect("tx_100 opens")
+    scope_file::open(&path).expect("tx_100 opens")
 }
 
 /// The matches of `text` in `run`, as `scope_core::query` finds them.
@@ -24,7 +24,6 @@ fn a_closed_empty_search_has_no_matches() {
     assert!(!s.open);
     assert_eq!(s.counter(), "");
     assert_eq!(s.go(false), None);
-    assert_eq!(s.go_from(0), None);
     // blank text is no search, not "every frame"
     s.set_text(&run, "   ");
     assert_eq!(s.targets, Vec::new());
@@ -56,6 +55,19 @@ fn counter_says_no_matches() {
     assert_eq!(s.counter(), "no matches");
     assert_eq!(s.go(false), None);
     assert_eq!(s.counter(), "no matches");
+}
+
+/// The window has no warnings of its own to find.
+#[test]
+fn a_search_for_warnings_is_an_unknown_word() {
+    let run = tx100();
+    for text in ["warn late", "warn"] {
+        let mut s = Search::default();
+        s.set_text(&run, text);
+        assert!(s.bad_term() && s.targets.is_empty(), "{text}");
+        let counter = s.counter();
+        assert!(counter.starts_with("warn: unknown word;"), "{counter}");
+    }
 }
 
 #[test]
@@ -121,26 +133,6 @@ fn set_text_parses_and_finds_again() {
     s.set_text(&run, "vl 19");
     assert_eq!(s.error, None);
     assert_eq!(s.targets, matches(&run, "vl 19"));
-}
-
-#[test]
-fn go_from_takes_the_first_at_or_after_and_wraps() {
-    let run = tx100();
-    let all = matches(&run, "vl 17");
-    let mut s = Search::default();
-    s.set_text(&run, "vl 17");
-    // between two matches: the later one
-    let t = all[4].t_ns() - 1;
-    assert_eq!(s.go_from(t), Some(all[4]));
-    assert_eq!(s.current, Some(4));
-    // exactly on one: that one
-    assert_eq!(s.go_from(all[7].t_ns()), Some(all[7]));
-    // after the last: round to the first
-    let last = all[all.len() - 1].t_ns();
-    assert_eq!(s.go_from(last + 1), Some(all[0]));
-    assert_eq!(s.counter(), format!("1 of {}", all.len()));
-    // then Enter steps on from there
-    assert_eq!(s.go(false), Some(all[1]));
 }
 
 #[test]

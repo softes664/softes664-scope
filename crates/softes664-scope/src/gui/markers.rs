@@ -5,8 +5,9 @@
 //! snapped to a slot), how the arrows step them over frame edges, and the texts of the marker
 //! bar.
 
-use scope_core::model::{Channel, Run, Slot};
-use scope_core::text;
+use scope_core::layer::Due;
+use scope_core::model::{Channel, Run};
+use scope_core::text::fmt_diff_wide;
 use scope_core::view::ViewWindow;
 use scope_core::wire;
 
@@ -201,7 +202,7 @@ struct Drawn<'a> {
     c: usize,
     ch: &'a Channel,
     frames: &'a RowIndex,
-    slots: &'a [Slot],
+    slots: &'a [Due],
 }
 
 /// The channel and frame index of a row; `None` for a row the run does not have.
@@ -230,7 +231,7 @@ fn drawn_rows<'a>(
             c,
             ch,
             frames,
-            slots: &ch.vls[v].slots,
+            slots: index.channels[c].slots(v),
         })
     };
     let channel_row = |c: usize| {
@@ -299,12 +300,11 @@ fn nearest_box(r: &Drawn, view: ViewWindow, width_px: f32, x_px: f32) -> Option<
 }
 
 /// The drawn slot of `slots` nearest to `t_ns` within `tol_ns`; of two equally near, the first.
-fn nearest_slot(slots: &[Slot], t_ns: i64, tol_ns: i64) -> Option<i64> {
+fn nearest_slot(slots: &[Due], t_ns: i64, tol_ns: i64) -> Option<i64> {
     let lo = slots.partition_point(|s| s.t_ns < t_ns.saturating_sub(tol_ns));
     let hi = slots.partition_point(|s| s.t_ns <= t_ns.saturating_add(tol_ns));
     slots[lo..hi]
         .iter()
-        .filter(|s| !s.outside)
         .map(|s| s.t_ns)
         .min_by_key(|s| s.abs_diff(t_ns))
 }
@@ -439,33 +439,6 @@ pub fn edge_at(run: &Run, index: &TimelineIndex, row: RowKind, t_ns: i64) -> Opt
 #[must_use]
 pub fn fmt_marker(t_ns: Option<i64>) -> String {
     t_ns.map_or_else(|| UNSET.to_owned(), axis::fmt_ms_grouped)
-}
-
-/// A signed difference, exact to the ns: `640 ns`, `−12.345 us`, `4.000 120 ms`, `0 ns`. Only
-/// a negative value carries a sign.
-#[must_use]
-pub fn fmt_diff(d_ns: i64) -> String {
-    fmt_diff_wide(i128::from(d_ns))
-}
-
-/// [`fmt_diff`] of an i128, for the difference of two markers anywhere on the i64 axis.
-#[must_use]
-pub fn fmt_diff_wide(d_ns: i128) -> String {
-    let sign = text::sign(d_ns < 0);
-    let a = d_ns.unsigned_abs();
-    if a < 1_000 {
-        format!("{sign}{a} ns")
-    } else if a < 1_000_000 {
-        format!("{sign}{}.{:03} us", a / 1_000, a % 1_000)
-    } else {
-        let frac = a % 1_000_000;
-        format!(
-            "{sign}{}.{:03} {:03} ms",
-            a / 1_000_000,
-            frac / 1_000,
-            frac % 1_000
-        )
-    }
 }
 
 /// The difference text of the marker bar.

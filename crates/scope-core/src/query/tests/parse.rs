@@ -102,78 +102,6 @@ fn a_comparison_may_stand_apart_from_its_number() {
 }
 
 #[test]
-fn warn_takes_no_key_or_frame_warning_keys() {
-    assert_eq!(parse("warn").unwrap().warn, Some(Vec::new()));
-    assert_eq!(
-        parse("warn late").unwrap().warn,
-        Some(vec![WarningKind::Late])
-    );
-    assert_eq!(
-        parse("warn copy_missing,missing").unwrap().warn,
-        Some(vec![WarningKind::Missing, WarningKind::CopyMissing])
-    );
-    let all = "warn late,unmatched,missing,copy_missing,copy_skew,unparsed,\
-               incomplete_message,other,host_frame,network_from_interface,networks_mixed";
-    assert_eq!(norm(all), all);
-    assert_eq!(norm("WARN Late"), "warn late");
-}
-
-#[test]
-fn bare_warn_leaves_the_next_term_alone() {
-    let q = parse("warn vl 17").unwrap();
-    assert_eq!(q.warn, Some(Vec::new()));
-    assert_eq!(q.vl, Some(vec![17]));
-    let q = parse("warn arp").unwrap();
-    assert_eq!(q.warn, Some(Vec::new()));
-    assert_eq!(q.traffic, vec![Traffic::Arp]);
-}
-
-#[test]
-fn warn_other_is_the_warning_key() {
-    // `other` and `unparsed` are both warning keys and traffic words: after `warn` they are keys
-    let q = parse("warn other").unwrap();
-    assert_eq!(q.warn, Some(vec![WarningKind::Other]));
-    assert_eq!(q.traffic, Vec::new());
-    let q = parse("other warn").unwrap();
-    assert_eq!(q.warn, Some(Vec::new()));
-    assert_eq!(q.traffic, vec![Traffic::Other]);
-}
-
-#[test]
-fn a_run_wide_warning_key_is_an_error() {
-    let e = err("warn no_table");
-    assert_eq!(e.term, "warn");
-    assert_eq!(
-        e.to_string(),
-        "warn: no frame carries no_table; frame warnings: late, unmatched, missing, \
-         copy_missing, copy_skew, copy_sn_differs, sn_rejected, sn_restart, frame_short, \
-         frame_long, source_mac, ip_checksum, ip_length, ip_destination, udp_ports, unparsed, \
-         incomplete_message, other, host_frame, network_from_interface, networks_mixed"
-    );
-    assert!(
-        err("warn late,drops")
-            .hint
-            .contains("no frame carries drops")
-    );
-    for key in ["drops_unknown", "copy_skew_unchecked"] {
-        let want = format!("no frame carries {key};");
-        assert!(err(&format!("warn {key}")).hint.contains(&want), "{key}");
-    }
-    let e = err("warn latex");
-    assert_eq!(e.term, "warn");
-    assert!(e.hint.contains("frame warnings: late, unmatched"), "{e}");
-    assert!(e.hint.contains("sn_rejected, sn_restart"), "{e}");
-    let q = parse("warn sn_restart,sn_rejected").unwrap();
-    assert_eq!(
-        q.warn,
-        Some(vec![
-            WarningKind::SnRejected { psn: 0 },
-            WarningKind::SnRestart
-        ])
-    );
-}
-
-#[test]
 fn traffic_words_form_one_or_group() {
     let q = parse("vlframes arp").unwrap();
     assert_eq!(q.traffic, vec![Traffic::Arp, Traffic::VlFrames]);
@@ -192,7 +120,6 @@ fn a_repeated_keyword_is_an_error() {
     assert_eq!(err("vl 17 vl 18").to_string(), "vl: given twice");
     assert_eq!(err("net A net B").to_string(), "net: given twice");
     assert_eq!(err("t 1ms T 2ms").to_string(), "t: given twice");
-    assert_eq!(err("warn warn").to_string(), "warn: given twice");
     assert_eq!(err("len 1 len 2").term, "len");
     assert_eq!(err("sn 1 sn 2").term, "sn");
 }
@@ -203,9 +130,12 @@ fn an_unknown_word_lists_the_words() {
     assert_eq!(e.term, "foo");
     assert_eq!(
         e.to_string(),
-        "foo: unknown word; words: vl, net, sn, t, len, warn, arp, icmp, tcp, udp, tftp, other, \
+        "foo: unknown word; words: vl, net, sn, t, len, arp, icmp, tcp, udp, tftp, other, \
          unparsed, vlframes, host"
     );
+    // a query finds frames by what they are, never by a judgement
+    let e = err("vl 17 warn late").to_string();
+    assert!(e.starts_with("warn: unknown word; words: vl, net,"), "{e}");
     assert_eq!(err("17").term, "17");
 }
 
@@ -214,27 +144,13 @@ fn display_normalises_case_spaces_and_order() {
     assert_eq!(norm("VL 17"), "vl 17");
     assert_eq!(norm("  vl   17  "), "vl 17");
     assert_eq!(
-        norm("host warn late t 1ms len <60 sn 4 net b vl 17"),
-        "vl 17 net B sn 4 t 1ms len <60 warn late host"
+        norm("host t 1ms len <60 sn 4 net b vl 17"),
+        "vl 17 net B sn 4 t 1ms len <60 host"
     );
-    for s in ["vl 17 net A", "t 10ms..20ms", "len 60..120 arp", "warn"] {
+    for s in ["vl 17 net A", "t 10ms..20ms", "len 60..120 arp"] {
         assert_eq!(norm(s), s);
         assert_eq!(norm(&norm(s)), norm(s), "the text parses back to itself");
     }
-}
-
-#[test]
-fn bare_warn_with_a_traffic_word_that_is_a_key_parses_back() {
-    for s in ["other warn", "unparsed warn late", "warn tcp unparsed"] {
-        let q = parse(s).unwrap();
-        assert_eq!(parse(&q.to_string()).unwrap(), q, "`{s}` prints as `{q}`");
-    }
-    assert_eq!(
-        norm("warn other"),
-        "warn other",
-        "`other` after `warn` stays its key"
-    );
-    assert_eq!(norm("warn unparsed"), "warn unparsed");
 }
 
 #[test]
@@ -332,9 +248,9 @@ fn a_range_may_have_negative_ends() {
 
 #[test]
 fn add_terms_adds_vl_and_net() {
-    let mut q = parse("warn").unwrap();
+    let mut q = parse("arp").unwrap();
     q.add_terms(Some(17), Some(Net::B)).unwrap();
-    assert_eq!(q.to_string(), "vl 17 net B warn");
+    assert_eq!(q.to_string(), "vl 17 net B arp");
     let mut q = Query::default();
     q.add_terms(None, None).unwrap();
     assert_eq!(q, Query::default());
@@ -355,19 +271,6 @@ fn add_terms_conflicts_with_the_same_keyword() {
     let mut q = parse("vl 17").unwrap();
     q.add_terms(None, Some(Net::A)).unwrap();
     assert_eq!(q.to_string(), "vl 17 net A");
-}
-
-#[test]
-fn warn_keys_are_the_kinds_that_name_a_target() {
-    let mut listed: Vec<&str> = FRAME_WARNINGS.iter().map(|k| k.key()).collect();
-    let mut named: Vec<&str> = WarningKind::ALL
-        .iter()
-        .filter(|k| k.names_target())
-        .map(|k| k.key())
-        .collect();
-    listed.sort_unstable();
-    named.sort_unstable();
-    assert_eq!(listed, named);
 }
 
 #[test]

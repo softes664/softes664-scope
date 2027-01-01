@@ -19,9 +19,16 @@ const ES_NET: u8 = 10;
 /// destination or of a VL the table does not hold.
 pub(super) fn addresses(table: &Table, port: &PortDef) -> Option<Addresses> {
     let vl = table.vls.get(usize::from(port.vl))?;
-    let [high, low] = table.user_id.to_be_bytes();
-    let source = [ES_NET, high, low, port.partition];
+    let source = source(table.user_id, port.partition);
     Some((source, port.dst_ip(vl.vl_id)?))
+}
+
+/// The IP address of partition `partition` of the End System `user_id`.
+///
+/// Implements: TOR-TXCAP-034
+pub(in crate::checks) fn source(user_id: u16, partition: u8) -> [u8; 4] {
+    let [high, low] = user_id.to_be_bytes();
+    [ES_NET, high, low, partition]
 }
 
 /// The port the addresses and the UDP ports of a frame name.
@@ -35,12 +42,30 @@ pub(crate) struct Named {
     pub sub_vl: u8,
 }
 
+impl Named {
+    /// Its `max_msg` as that of a set of this port alone.
+    pub fn largest(self) -> Largest {
+        Largest {
+            any: self.max_msg,
+            queuing: self.queuing.then_some(self.max_msg),
+        }
+    }
+}
+
+/// The largest `max_msg` of some ports, one at least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Largest {
+    /// That of all of them.
+    pub any: u16,
+    /// That of the queuing ones; `None` without one.
+    pub queuing: Option<u16>,
+}
+
 /// The transmit ports of the VLs an End System sends on a network.
 #[derive(Debug, Clone)]
 pub(crate) struct Ports {
-    /// By the VL record and the addresses: the largest `max_msg` of the queuing ports, `None`
-    /// without one.
-    by_addresses: BTreeMap<(usize, Addresses), Option<u16>>,
+    /// By the VL record and the addresses: the largest `max_msg` of the ports.
+    by_addresses: BTreeMap<(usize, Addresses), Largest>,
     /// By the VL record, the addresses and the UDP ports, which differ from port to port of a VL
     /// (TOR-TXCAP-096).
     by_quintuplet: BTreeMap<(usize, Addresses, UdpPorts), Named>,
@@ -55,7 +80,7 @@ impl Ports {
             let vl = table.vls.get(usize::from(p.vl));
             p.dir == DIR_TX && vl.is_some_and(|v| v.transmits_on(net.bit()))
         };
-        let mut by_addresses: BTreeMap<(usize, Addresses), Option<u16>> = BTreeMap::new();
+        let mut by_addresses: BTreeMap<(usize, Addresses), Largest> = BTreeMap::new();
         let mut by_quintuplet = BTreeMap::new();
         let mut cycles: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         for port in table.ports.iter().filter(sent) {
@@ -72,8 +97,10 @@ impl Ports {
                 queuing: port.mode == MODE_QUEUING,
                 sub_vl,
             };
-            let largest = by_addresses.entry((vl, addresses)).or_default();
-            *largest = (*largest).max(named.queuing.then_some(named.max_msg));
+            let one = named.largest();
+            let largest = by_addresses.entry((vl, addresses)).or_insert(one);
+            largest.any = largest.any.max(one.any);
+            largest.queuing = largest.queuing.max(one.queuing);
             by_quintuplet.insert((vl, addresses, (port.src_udp, port.dst_udp)), named);
         }
         Ports {
@@ -94,10 +121,9 @@ impl Ports {
         self.by_addresses.contains_key(&(vl, addresses))
     }
 
-    /// The largest `max_msg` of the queuing ports of `addresses` on VL record `vl`; `None` without
-    /// one.
-    pub fn largest_queuing(&self, vl: usize, addresses: Addresses) -> Option<u16> {
-        self.by_addresses.get(&(vl, addresses)).copied().flatten()
+    /// The largest `max_msg` of the ports of `addresses` on VL record `vl`; `None` without one.
+    pub fn largest(&self, vl: usize, addresses: Addresses) -> Option<Largest> {
+        self.by_addresses.get(&(vl, addresses)).copied()
     }
 
     /// The port of `addresses` and the UDP source and destination ports `udp` on VL record `vl`.

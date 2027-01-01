@@ -83,7 +83,8 @@ fn two_modes() -> Table {
 
 #[test]
 fn tor_txcap_043_ports_of_the_same_addresses_give_the_largest_message_of_the_queuing_ones() {
-    let of = |t: &Table, vl, addresses| Ports::new(t, Net::A).largest_queuing(vl, addresses);
+    let largest = |t: &Table, vl, addresses| Ports::new(t, Net::A).largest(vl, addresses);
+    let of = |t: &Table, vl, addresses| largest(t, vl, addresses)?.queuing;
     let mut t = two_modes();
     assert_eq!(of(&t, VL17, ADDR_17), Some(30));
     // Two queuing ports, in either order of the table.
@@ -96,6 +97,9 @@ fn tor_txcap_043_ports_of_the_same_addresses_give_the_largest_message_of_the_que
     assert_eq!(of(&t, VL17, ADDR_17), Some(30));
     t.ports.swap(5, 6);
     assert_eq!(of(&t, VL17, ADDR_17), Some(30));
+    let any = |vl, addresses| largest(&t, vl, addresses).map(|l| l.any);
+    assert_eq!(any(VL17, ADDR_17), Some(40));
+    assert_eq!((any(VL19, ADDR_19), any(VL17, ADDR_18)), (Some(200), None));
     // No queuing port, a queuing port alone, no port.
     assert_eq!(of(&t, VL18, ADDR_18), None);
     assert_eq!(of(&t, VL19, ADDR_19), Some(200));

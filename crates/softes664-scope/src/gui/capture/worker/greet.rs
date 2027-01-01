@@ -7,13 +7,13 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use super::{Copying, Ending, Followee, Out, Sought, ending, is_loss, look_up};
+use super::{Ended, Followee, Out, faults, is_empty};
 use crate::gui::capture::machine::Line;
 use crate::gui::capture::own::{Back, Found, Own, WHY, in_use};
 use crate::gui::capture::steady::Steady;
 use crate::gui::capture::{Report, words};
-use crate::remote::client::{self, Error, Session, Status};
-use crate::remote::proto::Running;
+use crate::remote::client::{self, Error, Place, Session, Status};
+use crate::remote::proto::{Finished, PortInfo, Running};
 
 /// What a session does after its first report.
 pub(super) enum Next {
@@ -22,13 +22,13 @@ pub(super) enum Next {
         followed: Option<Followee>,
         stop: bool,
     },
-    /// Copy the file of the own capture, which has ended.
-    Copy(Copying),
+    /// Bring the own capture, which has ended.
+    Bring(Box<Ended>),
 }
 
 /// Asks what the agent has and what became of the own capture in `back`; gives the report on it and
 /// what comes next. What the agent said of `own` before that goes to `out` at once: the connection
-/// may not outlive the next question. `cancel` ends each wait but that for the list of the files.
+/// may not outlive the next question. `cancel` ends each wait.
 ///
 /// # Errors
 /// The connection is lost, an unexpected answer, or [`Error::Aborted`].
@@ -54,18 +54,17 @@ pub(super) fn greet(
     };
     // these say nothing of the reservation
     let ports = s.list(Some(cancel))?;
-    let tables = s.tables(Some(cancel))?;
     let sent = Steady::now();
     let status = s.status(Some(cancel))?;
     let mut mine = Vec::new();
     let (found, next) = match (&back.dir, &back.own) {
         (None, _) => form(Vec::new()),
-        (Some(dir), None) => lost_by_a_former_run(s, &status, dir, back, &mut mine, cancel)?,
+        (Some(dir), None) => lost_by_a_former_run(s, &status, dir, back, &mut mine, out, cancel)?,
         (Some(dir), Some(own)) => {
             mine.push(own.id.clone());
             // without the reservation it is somebody else's
             if let Some(running) = running(own, &status).filter(|_| held) {
-                found_running(&own.id, running, dir, sent, back)
+                found_running(&own.id, running, dir, sent, back, out)
             } else {
                 if held {
                     let_go(s, own, out, cancel)?;
@@ -75,8 +74,14 @@ pub(super) fn greet(
                 } else {
                     words::ENDED_AWAY
                 });
-                match &own.file {
-                    Some(file) => ended(s, file, line, &status, dir, back.copy_failed, cancel)?,
+                match &own.capture {
+                    Some(capture) => {
+                        let place = place_of(&own.id, capture, dir, back, out);
+                        ended(capture, line, &status, &ports, place, back.copy_failed)
+                    }
+                    None if held && reached_maximum(&own.end_system, &status) => {
+                        form(words::may_be_recorded())
+                    }
                     None if held => form(Vec::new()),
                     None => form(words::may_be_recorded()),
                 }
@@ -85,8 +90,8 @@ pub(super) fn greet(
     };
     let report = Report::Connected {
         ports,
-        tables,
         taken: in_use(&status, &mine),
+        max_capture_mb: status.max_capture_mb,
         found,
     };
     Ok((report, next))
@@ -110,7 +115,7 @@ fn form(lines: Vec<Line>) -> (Found, Next) {
     (Found::Nothing(lines), next)
 }
 
-/// The own capture `running` in the reservation `id`, whose file will go to `dir`; the agent has
+/// The own capture `running` in the reservation `id`, whose files will go to `dir`; the agent has
 /// answered a command sent at `heard` in it. A Stop of it that had no answer is carried out.
 fn found_running(
     id: &str,
@@ -118,18 +123,21 @@ fn found_running(
     dir: &Path,
     heard: Steady,
     back: &Back,
+    out: &Out,
 ) -> (Found, Next) {
     let stop = back.stopping.iter().any(|s| s == id);
+    let place = place_of(id, &running.capture, dir, back, out);
     let followee = Followee {
-        file: running.file.clone(),
+        capture: running.capture.clone(),
         id: id.into(),
-        dir: dir.into(),
+        place: place.clone(),
     };
     let found = Found::Running {
         id: id.into(),
-        running: running.clone(),
+        running: Box::new(running.clone()),
         heard,
         stopping: stop,
+        place,
     };
     let next = Next::Serve {
         followed: Some(followee),
@@ -140,16 +148,24 @@ fn found_running(
 
 /// The capture `own`, whose reservation is held, as `status` shows it running.
 fn running<'a>(own: &Own, status: &'a Status) -> Option<&'a Running> {
-    status.captures.iter().find(|c| match &own.file {
-        Some(file) => &c.file == file,
+    status.captures.iter().find(|c| match &own.capture {
+        Some(capture) => &c.capture == capture,
         None => c.end_system == own.end_system,
     })
 }
 
-/// Lets go of the reservation of `own`, which is held and whose capture does not run. While it is
-/// held no capture has ended in it: without a file none was started.
+/// The last capture of `end_system` ended at its maximum size, with nobody stopping it. It may be the own one,
+/// whose name is not known here, or an older one of somebody else.
+fn reached_maximum(end_system: &str, status: &Status) -> bool {
+    let mut last = status.last.iter();
+    last.any(|l| l.end_system == end_system && l.reached_max_mb.is_some())
+}
+
+/// Lets go of the reservation of `own`, which is held and whose capture does not run. Without a name there
+/// is nothing to come back to: none was started, or it has ended, by itself ([`reached_maximum`]) or by a stop
+/// whose answer was lost, which is not told.
 fn let_go(s: &mut Session, own: &Own, out: &Out, cancel: &AtomicBool) -> Result<(), Error> {
-    out.send(if own.file.is_some() {
+    out.send(if own.capture.is_some() {
         Report::Ended
     } else {
         Report::Over
@@ -157,60 +173,71 @@ fn let_go(s: &mut Session, own: &Own, out: &Out, cancel: &AtomicBool) -> Result<
     s.end_reservation(&own.id, Some(cancel))
 }
 
-/// The own capture has ended, as `line` says: copies its `file` to `dir`, or gives the form when
-/// there is none to copy. `failed_before`: an earlier copy failed although the connection held. One
-/// that fails here so is reported by the copy, which counts it.
+/// The own capture `capture` has ended, as `line` says: it is to be brought to `place`, or the form comes when
+/// the agent has said that there is nothing of it. `failed_before`: an earlier copy failed although the
+/// connection held.
 fn ended(
-    s: &mut Session,
-    file: &str,
+    capture: &str,
     line: Line,
     status: &Status,
-    dir: &Path,
+    ports: &[PortInfo],
+    place: Place,
     failed_before: bool,
-    cancel: &AtomicBool,
-) -> Result<(Found, Next), Error> {
-    let last = status.last.iter().find(|l| l.file == file);
-    let Ending { totals, card } = match ending(file, last.map(|l| &l.outcome)) {
-        Ok(ending) => ending,
-        Err(why) => return Ok(form([vec![line], why].concat())),
-    };
-    let dest = client::free_set(dir, file, &[]);
-    let (size, fetched) = match look_up(s, file, &dest, cancel) {
-        Sought::Listed(size) => (size, None),
-        Sought::Fetched(Err(Error::Gone(_))) => {
-            return Ok(form(vec![line, Line::error(words::FILE_GONE)]));
-        }
-        Sought::Fetched(Err(e)) if is_loss(&e) => return Err(e),
-        Sought::Fetched(fetched) => (fetched.as_ref().map_or(0, |f| f.size), Some(fetched)),
-    };
-    let copying = Copying {
-        file: file.into(),
-        dest: dest.clone(),
-        card,
+) -> (Found, Next) {
+    let finished = status.last.iter().find(|l| l.capture == capture);
+    if let Some(finished) = finished.filter(|f| is_empty(f)) {
+        let mut lines = vec![line];
+        lines.extend(
+            finished
+                .reached_max_mb
+                .into_iter()
+                .flat_map(words::at_maximum),
+        );
+        lines.extend(words::not_recorded(finished, ports));
+        lines.extend(faults(Some(finished)));
+        return form(lines);
+    }
+    let size = finished.map_or(0, Finished::size);
+    let ended = Ended {
+        capture: capture.into(),
+        finished: finished.cloned(),
+        place,
         failed_before,
-        fetched,
     };
-    let found = Found::Ended {
-        line,
-        size,
-        dest,
-        totals,
+    (Found::Ended { line, size }, Next::Bring(Box::new(ended)))
+}
+
+/// Where the files of the capture `capture` in the reservation `id` go: the place that this run of the viewer
+/// remembers, with the table and the note, which are written now if they were not yet; else what a former
+/// run left in `dir`.
+fn place_of(id: &str, capture: &str, dir: &Path, back: &Back, out: &Out) -> Place {
+    let known = back.places.iter().find(|(of, _)| of == id);
+    let Some((_, known)) = known else {
+        return Place::again(dir, capture);
     };
-    Ok((found, Next::Copy(copying)))
+    let mut place = known.clone();
+    // a fault here is met again, and told, on the way home
+    let _ = place.ready(capture);
+    // a Cancel may end the session before the report on it
+    out.send(Report::Kept(place.clone()));
+    place
 }
 
 /// Takes up the capture that a former run of the viewer lost: its reservation has lost its
-/// connection and has this user's name and the dialog's reason. One without a capture is let go.
-/// The reservations dealt with go into `mine`.
+/// connection and has this user's name and the dialog's reason. One without a capture is let go, and
+/// the form says so when that may have ended by itself ([`reached_maximum`]). The reservations dealt with
+/// go into `mine`.
 fn lost_by_a_former_run(
     s: &mut Session,
     status: &Status,
     dir: &Path,
     back: &Back,
     mine: &mut Vec<String>,
+    out: &Out,
     cancel: &AtomicBool,
 ) -> Result<(Found, Next), Error> {
     let who = client::default_who();
+    let mut said = Vec::new();
     let lost = status.reservations.iter();
     for r in lost.filter(|r| r.lost && r.who == who && r.why == WHY) {
         let heard = Steady::now();
@@ -220,9 +247,12 @@ fn lost_by_a_former_run(
         mine.push(r.id.clone());
         let mut captures = status.captures.iter();
         if let Some(running) = captures.find(|c| r.end_systems.contains(&c.end_system)) {
-            return Ok(found_running(&r.id, running, dir, heard, back));
+            return Ok(found_running(&r.id, running, dir, heard, back, out));
+        }
+        if r.end_systems.iter().any(|es| reached_maximum(es, status)) {
+            said = words::may_be_recorded();
         }
         s.end_reservation(&r.id, Some(cancel))?;
     }
-    Ok(form(Vec::new()))
+    Ok(form(said))
 }

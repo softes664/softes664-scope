@@ -181,7 +181,7 @@ fn buttons_width(ui: &egui::Ui, capture: &str) -> f32 {
 }
 
 /// Width of `text` on one line, px.
-fn width(ui: &egui::Ui, text: RichText, style: TextStyle) -> f32 {
+pub(super) fn width(ui: &egui::Ui, text: RichText, style: TextStyle) -> f32 {
     let text = egui::WidgetText::from(text.color(Color32::PLACEHOLDER));
     let galley = text.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style);
     galley.size().x

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 mod ioctl;
 
 use self::ioctl::ethtool;
+use super::capture::NotStarted;
 use super::ports::{self, DEFAULT_SYSFS, Port};
 use crate::remote::proto::{self, CardFault, CardLeft, speeds_text};
 
@@ -90,9 +91,9 @@ impl Cards {
     /// the setting of every card is remembered for [`Changed::put_back`].
     ///
     /// # Errors
-    /// A message naming the port whose card cannot be read, set or switched on; what was changed
-    /// before is put back then, and a card that cannot be put back is named after it.
-    pub fn set(&self, ports: &[Port], mbps: u32) -> Result<Changed, String> {
+    /// Names the port whose card cannot be read, set or switched on; what was changed before is put back
+    /// then, and `cards` has those that cannot be.
+    pub fn set(&self, ports: &[Port], mbps: u32) -> Result<Changed, NotStarted> {
         let mut former = Vec::with_capacity(ports.len());
         for Port { name, .. } in ports {
             let now = self
@@ -112,9 +113,10 @@ impl Cards {
         };
         match self.change(&mut changed, former, mbps) {
             Ok(()) => Ok(changed),
-            Err(e) => Err(match changed.put_back() {
-                Ok(()) => e,
-                Err(back) => format!("{e}; {back}"),
+            Err(why) => Err(NotStarted {
+                why,
+                cards: changed.put_back().err(),
+                ..NotStarted::default()
             }),
         }
     }

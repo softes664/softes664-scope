@@ -1,19 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The fault kinds of a scenario, one function each; those that move frames in time are in
+//! The fault kinds of a scenario, one function each; those that go by the time of the frames are in
 //! `moves`.
 
+use std::collections::BTreeSet;
+use std::ops::Range;
+
 use scope_core::frame::Net;
+use scope_core::table::Table;
 use scope_decode::frame::{
     DST_VL_ID, ETH_HDR, IP_CHECKSUM, IP_DST, IP_FLAGS_FRAG, IP_FRAG_UNITS, IP_HDR, IP_ID, IP_MF,
     IP_PROTOCOL, IP_TOTAL_LEN, UDP_DST, UDP_HDR, UDP_LENGTH, ipv4_checksum_field,
 };
 use serde::Deserialize;
 
-use super::file::{de_ipv4, de_net, de_networks, one};
-use super::{Change, Planned, ScenarioError, Work, field16, moves, on_net, wire_ns};
-use crate::synth::{VlFrames, next_sn};
+use super::file::{de_hex, de_ipv4, de_net, de_networks, de_some_net, one};
+use super::{Cause, Change, Planned, ScenarioError, Work, field16, moves, on_net, wire_ns};
+use crate::synth::{Data, Part, VlFrames, frames_needed, message_len, next_sn};
+
+/// The longest message a port can have, bytes.
+pub(super) const MOST_MESSAGE: u16 = 8192;
 
 /// Networks a fault applies to: `"A"`, `"B"` or `"both"` in a scenario file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -42,7 +49,7 @@ impl Nets {
 ///
 /// In a scenario file a fault is an inline table naming its `kind` in `snake_case`
 /// (`{ kind = "drop", net = "B", vl = 17, nth = 20 }`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fault {
     /// Removes frames `nth..nth + count`.
@@ -80,14 +87,46 @@ pub enum Fault {
         /// Move, ns (negative: earlier).
         ns: i64,
     },
+    /// Sends frames `nth..nth + count` a second time, the same bytes, each `ns` after its planned
+    /// time (negative: before it). The second ones have no `nth`.
+    Repeat {
+        /// Networks.
+        net: Nets,
+        /// VL.
+        vl: u16,
+        /// First frame sent twice.
+        nth: u32,
+        /// Frames sent twice, at least 1 (1 when the file leaves it out).
+        #[serde(default = "one")]
+        count: u32,
+        /// Time from the first to the second one, ns.
+        ns: i64,
+    },
+    /// Removes every frame planned at or after `from_ns` and before `to_ns`.
+    Silent {
+        /// Networks.
+        net: Nets,
+        /// Begin, ns from T0, not below 0.
+        from_ns: i64,
+        /// End, ns from T0, after the begin and not after the end of the run.
+        to_ns: i64,
+    },
     /// The End System restarts: every frame planned at or after `at_ns` on both networks is
     /// removed, and `gap_ns` after `at_ns` the base schedule begins again, all its periods, SNs
-    /// and IPv4 identifications from 0. The frames sent again have no `nth`.
+    /// and IPv4 identifications from 0; the messages of each port are numbered on. The frames sent
+    /// again have no `nth`.
     Restart {
         /// Time of the restart, ns from T0, within the run.
         at_ns: i64,
         /// Time without frames before the schedule begins again, ns, not below 0.
         gap_ns: i64,
+        /// Network on which frames are missing after it (`"A"` or `"B"` in a file); only together
+        /// with `lost`.
+        #[serde(default, deserialize_with = "de_some_net")]
+        lost_net: Option<Net>,
+        /// The first frames of each VL on `lost_net` that are not sent, at least 1 and at most
+        /// those of the VL with the fewest there.
+        lost: Option<u32>,
     },
     /// Adds a frame `ns` (above 0) after the start of frame `after_nth`, which must end a
     /// message, and before the VL's next frame on that network: the first frame of the VL's next
@@ -185,6 +224,24 @@ pub enum Fault {
         /// Length without FCS.
         len: u16,
     },
+    /// Writes bytes over those of the frame.
+    Bytes(Bytes),
+    /// Gives the messages that begin in frames `nth..nth + count` another length, which must take as
+    /// many frames as before; frame `nth` must begin one. All frames of these messages are built anew,
+    /// each with its SN and IPv4 identification, those behind the range too.
+    Message {
+        /// Networks.
+        net: Nets,
+        /// VL.
+        vl: u16,
+        /// Frame that begins the first message.
+        nth: u32,
+        /// Frames in which the messages begin, at least 1 (1 when the file leaves it out).
+        #[serde(default = "one")]
+        count: u32,
+        /// Bytes of each message, 1 to 8192.
+        len: u16,
+    },
     /// Breaks the IPv4 header checksum.
     IpChecksum {
         /// Networks.
@@ -273,15 +330,42 @@ pub enum Fault {
     },
 }
 
+/// The fields of [`Fault::Bytes`]: `hex` is written over the bytes of frames `nth..nth + count` from
+/// offset `at` on. The header checksum is set again (one an earlier fault broke stays broken) unless
+/// `keep_checksum`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bytes {
+    /// Networks.
+    pub net: Nets,
+    /// VL.
+    pub vl: u16,
+    /// First frame.
+    pub nth: u32,
+    /// Frames, at least 1 (1 when the file leaves it out).
+    #[serde(default = "one")]
+    pub count: u32,
+    /// Offset of the first byte, from the destination MAC; all of them lie before the FCS.
+    pub at: u16,
+    /// The bytes, at least one (`"00 63"` in a file).
+    #[serde(deserialize_with = "de_hex")]
+    pub hex: Vec<u8>,
+    /// Leaves the header checksum as it is, or as `hex` writes it, which only this allows.
+    #[serde(default)]
+    pub keep_checksum: bool,
+}
+
 impl Fault {
-    /// The VL the fault names; `None` for a `restart`, which is of the whole End System.
+    /// The VL the fault names; `None` for a `restart`, which is of the whole End System, and a
+    /// `silent`, which is of a whole network.
     #[must_use]
     pub fn vl(&self) -> Option<u16> {
         match *self {
-            Self::Restart { .. } => None,
+            Self::Restart { .. } | Self::Silent { .. } => None,
             Self::Drop { vl, .. }
             | Self::Shift { vl, .. }
             | Self::ShiftFrom { vl, .. }
+            | Self::Repeat { vl, .. }
             | Self::Extra { vl, .. }
             | Self::Burst { vl, .. }
             | Self::DstVl { vl, .. }
@@ -290,6 +374,8 @@ impl Fault {
             | Self::SnFrom { vl, .. }
             | Self::SnSwap { vl, .. }
             | Self::Length { vl, .. }
+            | Self::Bytes(Bytes { vl, .. })
+            | Self::Message { vl, .. }
             | Self::IpChecksum { vl, .. }
             | Self::IpLen { vl, .. }
             | Self::IpDst { vl, .. }
@@ -322,7 +408,24 @@ pub(super) fn apply(w: &mut Work, f: &Fault) -> Result<(), ScenarioError> {
         } => drop_frames(w, at(net, vl, nth), count),
         Fault::Shift { net, vl, nth, ns } => moves::shift(w, at(net, vl, nth), ns),
         Fault::ShiftFrom { net, vl, nth, ns } => moves::shift_from(w, at(net, vl, nth), ns),
-        Fault::Restart { at_ns, gap_ns } => moves::restart(w, at_ns, gap_ns),
+        Fault::Repeat {
+            net,
+            vl,
+            nth,
+            count,
+            ns,
+        } => moves::repeat(w, at(net, vl, nth), count, ns),
+        Fault::Silent {
+            net,
+            from_ns,
+            to_ns,
+        } => moves::silent(w, net, from_ns, to_ns),
+        Fault::Restart {
+            at_ns,
+            gap_ns,
+            lost_net,
+            lost,
+        } => moves::restart(w, at_ns, gap_ns, (lost_net, lost)),
         Fault::Extra {
             net,
             vl,
@@ -357,6 +460,14 @@ pub(super) fn apply(w: &mut Work, f: &Fault) -> Result<(), ScenarioError> {
         } => sn_from(w, at(net, vl, nth), value),
         Fault::SnSwap { net, vl, nth } => sn_swap(w, at(net, vl, nth)),
         Fault::Length { net, vl, nth, len } => length(w, at(net, vl, nth), len),
+        Fault::Bytes(ref put) => bytes(w, put),
+        Fault::Message {
+            net,
+            vl,
+            nth,
+            count,
+            len,
+        } => message(w, at(net, vl, nth), count, len),
         Fault::IpChecksum { net, vl, nth } => ip_checksum(w, at(net, vl, nth)),
         Fault::IpLen {
             net,
@@ -392,12 +503,23 @@ pub(super) fn apply(w: &mut Work, f: &Fault) -> Result<(), ScenarioError> {
 fn edit(
     w: &mut Work,
     at: At,
-    mut change: impl FnMut(&mut Planned) -> Result<(), ScenarioError>,
+    change: impl FnMut(&mut Planned) -> Result<(), Cause>,
+) -> Result<(), ScenarioError> {
+    edit_range(w, at, 1, change)
+}
+
+/// The same for the `count` frames from `at` on.
+fn edit_range(
+    w: &mut Work,
+    at: At,
+    count: u32,
+    mut change: impl FnMut(&mut Planned) -> Result<(), Cause>,
 ) -> Result<(), ScenarioError> {
     for &net in at.net.list() {
-        let i = w.find(net, at.vl, at.nth)?;
-        change(&mut w.frames[i])?;
-        w.touch(i, Change::Changed);
+        for i in w.find_range(net, at.vl, at.nth, count)? {
+            change(&mut w.frames[i]).map_err(|cause| w.refuse(cause))?;
+            w.touch(i, Change::Changed);
+        }
     }
     Ok(())
 }
@@ -427,16 +549,10 @@ fn fragment(b: &[u8]) -> (u16, bool) {
 
 /// `drop`: removes frames `nth..nth + count`.
 fn drop_frames(w: &mut Work, at: At, count: u32) -> Result<(), ScenarioError> {
-    if count == 0 {
-        return Err(w.field("count"));
-    }
     for &net in at.net.list() {
-        let mut gone = Vec::new();
-        for k in 0..count {
-            // no frame is the `u32::MAX`-th, so a range past it ends in `NoFrame`
-            let i = w.find(net, at.vl, at.nth.saturating_add(k))?;
+        let mut gone = w.find_range(net, at.vl, at.nth, count)?;
+        for &i in &gone {
             w.touch(i, Change::Removed);
-            gone.push(i);
         }
         gone.sort_unstable_by(|a, b| b.cmp(a));
         for i in gone {
@@ -475,17 +591,13 @@ fn burst(w: &mut Work, at: At, count: u32) -> Result<(), ScenarioError> {
 /// message) on each of its networks: the frames the VL sends from its next message on (IPv4
 /// identification one past the frame's, fragmented as the VL's messages), SN continuing. The
 /// VL's later frames on that network are renumbered: SN and IPv4 identification move on by the
-/// frames added and the messages they begin. A frame placed `After` at or past the VL's next
-/// frame, or past the last time an `i64` holds, is a `Field` error on `ns`; one placed
-/// `BackToBack` past that time, on `count`.
+/// frames added and the messages they begin. This is for a VL with one transmit port: with
+/// several, the added frames begin the turns of its sub-VLs and ports anew. A frame placed
+/// `After` at or past the VL's next frame, or past the last time an `i64` holds, is a `Field`
+/// error on `ns`; one placed `BackToBack` past that time, on `count`.
 fn insert(w: &mut Work, at: At, count: u32, place: Place) -> Result<(), ScenarioError> {
     let speed = w.parsed.speed_mbps;
-    let vl_index = w
-        .parsed
-        .vls
-        .iter()
-        .position(|v| v.vl_id == at.vl)
-        .expect("the VL, checked in Scenario::frames");
+    let vl_index = w.vl_index(at.vl)?;
     for &net in at.net.list() {
         let i = w.find(net, at.vl, at.nth)?;
         if fragment(&w.frames[i].bytes).1 {
@@ -500,12 +612,13 @@ fn insert(w: &mut Work, at: At, count: u32, place: Place) -> Result<(), Scenario
             .collect();
         let f = &w.frames[i];
         let (mut t, mut len) = (f.t_ns, f.bytes.len());
-        let mut b = VlFrames::new(&w.parsed, vl_index, next_sn(f.sn()))
+        let mut b = VlFrames::new(&w.parsed, vl_index, next_sn(f.sn()), w.data)
             .with_ip_id(f.ip_id().wrapping_add(1));
         let mut messages = 0u16;
         for _ in 0..count {
-            messages = messages.wrapping_add(u16::from(b.starts_message()));
-            let bytes = on_net(b.next_frame(), net);
+            let (bytes, message) = b.next_frame(&w.parsed);
+            messages = messages.wrapping_add(u16::from(message.at == 0));
+            let bytes = on_net(bytes, net);
             t = match place {
                 Place::After(ns) => t.checked_add(ns).ok_or_else(|| w.field("ns"))?,
                 Place::BackToBack => t
@@ -519,6 +632,7 @@ fn insert(w: &mut Work, at: At, count: u32, place: Place) -> Result<(), Scenario
                 bytes,
                 bad_fcs: false,
                 vl: at.vl,
+                message,
                 nth: None,
                 due_ns: None,
                 run: w.frames[i].run,
@@ -565,10 +679,16 @@ fn src_mac(w: &mut Work, at: At, byte: u8, value: u8) -> Result<(), ScenarioErro
 /// `sn`: one frame's SN.
 fn sn(w: &mut Work, at: At, value: u8) -> Result<(), ScenarioError> {
     edit(w, at, |p| {
-        let last = p.bytes.len() - 1;
-        p.bytes[last] = value;
+        set_sn(p, value);
         Ok(())
     })
+}
+
+/// Gives frame `p` the SN `value`.
+pub(super) fn set_sn(p: &mut Planned, value: u8) {
+    if let Some(sn) = p.bytes.last_mut() {
+        *sn = value;
+    }
 }
 
 /// `sn_from`: from frame `at` on, SN `value` and counting on.
@@ -610,38 +730,149 @@ fn sn_swap(w: &mut Work, at: At) -> Result<(), ScenarioError> {
     Ok(())
 }
 
-/// `length`: the frame padded or cut to `len` bytes, SN last. The IPv4 total length (and the
-/// UDP length of a datagram in one frame) follow the datagram's own size, so only the length is
-/// at fault: it grows by the bytes added and is cut only where the frame cuts into it, zero
-/// padding before the SN staying padding; `len` must keep the headers whole.
+/// `length`: the frame padded or cut to `len` bytes ([`set_length`]).
 fn length(w: &mut Work, at: At, len: u16) -> Result<(), ScenarioError> {
-    let field = w.field("len");
-    edit(w, at, |p| {
-        let b = &mut p.bytes;
-        let (off, more) = fragment(b);
-        let udp = off == 0;
-        let min = ETH_HDR + IP_HDR + if udp { UDP_HDR } else { 0 } + 1;
-        if usize::from(len) < min {
-            return Err(field);
-        }
-        let total = field16(b, IP_TOTAL_LEN);
-        let grown = len.saturating_sub(u16::try_from(b.len()).unwrap_or(u16::MAX));
-        let sn = b[b.len() - 1];
-        b.resize(usize::from(len) - 1, 0);
-        b.push(sn);
-        // `len` is at least `min`, so `room` holds the headers and neither length below wraps
-        let room = len - 1 - ETH_HDR as u16;
-        let headers = (min - 1 - ETH_HDR) as u16;
-        let ip_len = total.saturating_add(grown).clamp(headers, room);
-        edit_ip(b, |f| {
-            f[IP_TOTAL_LEN].copy_from_slice(&ip_len.to_be_bytes());
-        });
-        if udp && !more {
-            let udp_len = ip_len - IP_HDR as u16;
-            b[UDP_LENGTH].copy_from_slice(&udp_len.to_be_bytes());
-        }
-        Ok(())
+    edit(w, at, |p| set_length(p, len))
+}
+
+/// Pads or cuts frame `p` to `len` bytes, SN last. The IPv4 total length (and the UDP length of a
+/// datagram in one frame) follow the datagram's own size, so only the length is at fault: it grows
+/// by the bytes added and is cut only where the frame cuts into it, zero padding before the SN
+/// staying padding; `len` must keep the headers whole.
+pub(super) fn set_length(p: &mut Planned, len: u16) -> Result<(), Cause> {
+    let b = &mut p.bytes;
+    let (off, more) = fragment(b);
+    let udp = off == 0;
+    let min = ETH_HDR + IP_HDR + if udp { UDP_HDR } else { 0 } + 1;
+    if usize::from(len) < min {
+        return Err(Cause::Field("len"));
+    }
+    let total = field16(b, IP_TOTAL_LEN);
+    let grown = len.saturating_sub(u16::try_from(b.len()).unwrap_or(u16::MAX));
+    let sn = b[b.len() - 1];
+    b.resize(usize::from(len) - 1, 0);
+    b.push(sn);
+    // `len` is at least `min`, so `room` holds the headers and neither length below wraps
+    let room = len - 1 - ETH_HDR as u16;
+    let headers = (min - 1 - ETH_HDR) as u16;
+    let ip_len = total.saturating_add(grown).clamp(headers, room);
+    edit_ip(b, |f| {
+        f[IP_TOTAL_LEN].copy_from_slice(&ip_len.to_be_bytes());
+    });
+    if udp && !more {
+        let udp_len = ip_len - IP_HDR as u16;
+        b[UDP_LENGTH].copy_from_slice(&udp_len.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// `bytes`: the bytes `put.hex` written over those of the frames.
+fn bytes(w: &mut Work, put: &Bytes) -> Result<(), ScenarioError> {
+    if put.hex.is_empty() {
+        return Err(w.field("hex"));
+    }
+    let places = places(put.at, &put.hex, put.keep_checksum).map_err(|cause| w.refuse(cause))?;
+    let &Bytes { net, vl, nth, .. } = put;
+    edit_range(w, At { net, vl, nth }, put.count, |p| {
+        write_bytes(p, &places, &put.hex, put.keep_checksum)
     })
+}
+
+/// The places of the bytes `hex` from offset `at` on; on the header checksum only with
+/// `keep_checksum`.
+pub(super) fn places(at: u16, hex: &[u8], keep_checksum: bool) -> Result<Range<usize>, Cause> {
+    let start = usize::from(at);
+    let places = start..start + hex.len();
+    let on_checksum = places.start < IP_CHECKSUM.end && places.end > IP_CHECKSUM.start;
+    if on_checksum && !keep_checksum {
+        return Err(Cause::OnChecksum);
+    }
+    Ok(places)
+}
+
+/// Writes `hex` over the bytes `places` of frame `p`, as many as `hex` has, and sets the header
+/// checksum again unless `keep_checksum`.
+pub(super) fn write_bytes(
+    p: &mut Planned,
+    places: &Range<usize>,
+    hex: &[u8],
+    keep_checksum: bool,
+) -> Result<(), Cause> {
+    let len = p.bytes.len();
+    if places.end > len {
+        let (net, frame) = (p.net, (&*p).into());
+        return Err(Cause::PastEnd { net, frame, len });
+    }
+    let write = |b: &mut [u8]| b[places.clone()].copy_from_slice(hex);
+    if keep_checksum {
+        write(&mut p.bytes);
+    } else {
+        edit_ip(&mut p.bytes, write);
+    }
+    Ok(())
+}
+
+/// `message`: the messages that begin in the `count` frames from `at` on get `len` bytes. Their
+/// frames are built from the table as those of a right sender, so what a fault before this one wrote
+/// into them is gone, but for the SN and the IPv4 identification.
+fn message(w: &mut Work, at: At, count: u32, len: u16) -> Result<(), ScenarioError> {
+    if !(1..=MOST_MESSAGE).contains(&len) {
+        return Err(w.field("len"));
+    }
+    let At { vl, nth, .. } = at;
+    let vl_index = w.vl_index(vl)?;
+    for &net in at.net.list() {
+        let range = w.find_range(net, vl, nth, count)?;
+        let mut range = range.iter().map(|&i| w.frames[i].message).peekable();
+        if range.peek().is_some_and(|m| m.at != 0) {
+            return Err(w.refuse(Cause::NoMessage { net, vl, nth }));
+        }
+        let begun: BTreeSet<_> = range.filter(|m| m.at == 0).map(|m| (m.port, m.n)).collect();
+        for &(port, _) in &begun {
+            same_frames(&w.parsed, vl_index, port, len).map_err(|cause| w.refuse(cause))?;
+        }
+        for i in 0..w.frames.len() {
+            let p = &mut w.frames[i];
+            // the numbers of added frames are not those of the base schedule
+            let of_base = (p.net, p.vl) == (net, vl) && p.nth.is_some();
+            if of_base && begun.contains(&(p.message.port, p.message.n)) {
+                set_message(p, &w.parsed, vl_index, len, w.data);
+                w.touch(i, Change::Changed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a message of `len` bytes takes as many frames as those of the port at index `port` of
+/// `t`, on the VL at index `vl_index`.
+pub(super) fn same_frames(
+    t: &Table,
+    vl_index: usize,
+    port: Option<usize>,
+    len: u16,
+) -> Result<(), Cause> {
+    let needs = frames_needed(t, vl_index, len);
+    let has = frames_needed(t, vl_index, message_len(t, port));
+    if has == needs {
+        return Ok(());
+    }
+    let vl = t.vls[vl_index].vl_id;
+    Err(Cause::OtherFrameCount { vl, has, needs })
+}
+
+/// Builds frame `p` of the VL at index `vl_index` of `t` anew, its message now of `len` bytes and
+/// holding `data`; it keeps its SN and its IPv4 identification.
+pub(super) fn set_message(p: &mut Planned, t: &Table, vl_index: usize, len: u16, data: Data) {
+    let part = Part {
+        vl: vl_index,
+        message: p.message,
+        len,
+        ip_id: p.ip_id(),
+        sn: p.sn(),
+        data,
+    };
+    p.bytes = on_net(part.frame(t), p.net);
 }
 
 /// `ip_checksum`: the IPv4 header checksum off by one (never its other form of zero).
@@ -655,13 +886,12 @@ fn ip_checksum(w: &mut Work, at: At) -> Result<(), ScenarioError> {
 
 /// `ip_len`: the IPv4 total length off by `delta`.
 fn ip_len(w: &mut Work, at: At, delta: i32) -> Result<(), ScenarioError> {
-    let field = w.field("delta");
     edit(w, at, |p| {
         let total = i32::from(field16(&p.bytes, IP_TOTAL_LEN));
         let new = total
             .checked_add(delta)
             .and_then(|n| u16::try_from(n).ok())
-            .ok_or(field)?;
+            .ok_or(Cause::Field("delta"))?;
         edit_ip(&mut p.bytes, |f| {
             f[IP_TOTAL_LEN].copy_from_slice(&new.to_be_bytes());
         });
@@ -679,12 +909,10 @@ fn ip_dst(w: &mut Work, at: At, value: [u8; 4]) -> Result<(), ScenarioError> {
 
 /// `udp_dst`: another UDP destination port (the UDP checksum is 0, not used).
 fn udp_dst(w: &mut Work, at: At, value: u16) -> Result<(), ScenarioError> {
-    let fault = w.fault;
     edit(w, at, |p| {
         let b = &mut p.bytes;
         if fragment(b).0 != 0 || b.len() < ETH_HDR + IP_HDR + UDP_HDR + 1 {
-            return Err(ScenarioError::NoUdpHeader {
-                fault,
+            return Err(Cause::NoUdpHeader {
                 net: p.net,
                 vl: at.vl,
                 nth: at.nth,

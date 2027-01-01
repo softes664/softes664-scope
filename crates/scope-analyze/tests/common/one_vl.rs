@@ -3,8 +3,9 @@
 // softes664-scope: capture and visualization tool of softes664
 //! A table of one transmit VL, sent every ms with the largest jitter allowance (J 500 000 ns), and
 //! the frames an End System of it sends: the inputs of a run that ends `PASS` and of one whose step
-//! is so long that a missing frame could hide in it (TOR-TXCAP-109). The bytes are written out
-//! here; only the places in the table and its CRC are the crate's.
+//! is so long that a missing frame could hide in it (TOR-TXCAP-109); and the same VL on both
+//! networks with the two captures of a comparison. The bytes are written out here; only the places
+//! in the table and its CRC are the crate's.
 
 use scope_decode::crc::crc32;
 use scope_decode::table::{
@@ -14,7 +15,7 @@ use scope_decode::table::{
     PORT_LEN, V_BAG, V_DIR, V_ID, V_LMAX, V_NETWORKS, V_SRC_PARTITION, V_SUB_VL_COUNT, VL_LEN,
 };
 
-use super::agent_capture::Packet;
+use super::agent_capture::{AgentCapture, Order, Packet, Statistics};
 
 /// The number of TX entries, one per ms of the period of 128 ms.
 const ENTRIES: u8 = 128;
@@ -34,7 +35,7 @@ pub fn table() -> Vec<u8> {
     let total = u16::try_from(table.len()).unwrap().to_be_bytes();
     let mut put = |at: usize, bytes: &[u8]| table[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, b"ESCT");
-    put(H_VERSION, &[0, 5]);
+    put(H_VERSION, &[0, 6]);
     put(H_HEADER_SIZE, &[0, 64]);
     put(H_TOTAL_SIZE + 2, &total);
     put(H_CONFIG_ID, &[0, 0, 0, 1, 0, 0, 0, 1]);
@@ -68,9 +69,49 @@ pub fn table() -> Vec<u8> {
         // VL record 0, TX.
         put(at + 6, &[1]);
     }
+    renew_crc(&mut table);
+    table
+}
+
+/// Writes the CRC of `table` over its bytes from 16 on.
+fn renew_crc(table: &mut [u8]) {
     let crc = crc32(&table[16..]);
     table[H_CRC..H_CRC + 4].copy_from_slice(&crc.to_be_bytes());
+}
+
+/// [`table`] with its VL on both networks.
+pub fn table_of_both() -> Vec<u8> {
+    let mut table = table();
+    table[HEADER_LEN + V_NETWORKS] = 3;
+    renew_crc(&mut table);
     table
+}
+
+/// The captures of network A and B of [`packets`], `count` on time, of the table
+/// [`table_of_both`]: each frame 30 us later on B, each card with a clock of its own, read every
+/// 100 ms from 10 ms before the first frame on and 10 ms after the last one.
+pub fn pair(count: u16) -> [AgentCapture; 2] {
+    let network = |interface: u8, late_ns: u64, card_ahead_ns: u64| {
+        let mut packets = packets(count, count, 0);
+        for packet in &mut packets {
+            packet.data[11] = interface;
+            packet.stamp += late_ns + card_ahead_ns;
+        }
+        let mut capture = AgentCapture::new(Order::Little, packets);
+        let first_ns = START_NS - 10_000_000;
+        let last_ns = START_NS + 1_000_000 * u64::from(count) + 10_000_000;
+        for host_ns in (first_ns..last_ns).step_by(100_000_000).chain([last_ns]) {
+            let card_ns = host_ns + card_ahead_ns;
+            let at = capture.packets.partition_point(|p| p.stamp < card_ns);
+            let clock = Statistics::clock(card_ns, host_ns, host_ns + 300);
+            capture.clocks.push((at, clock));
+        }
+        capture
+    };
+    [
+        network(0x20, 0, 5_000_000),
+        network(0x40, 30_000, 777_000_000),
+    ]
 }
 
 /// `count` frames of VL 17, on consecutive entries from the first on, those from the frame `late`

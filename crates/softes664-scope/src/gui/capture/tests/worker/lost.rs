@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! Connections that are lost at a certain answer, and what the next Connect makes of it: a peer
-//! with fixed answers for each connection. And an agent of an older version.
+//! with fixed answers for each connection. An agent that is killed, and one of an older version.
 
 use super::*;
 use crate::gui::capture::own::Known;
@@ -38,7 +38,7 @@ fn a_connection_lost_in_the_capture_says_what_becomes_of_it() {
     until_ended(&w, &mut m);
     assert_eq!(m.phase, Phase::Idle);
     assert_eq!(told(&m), [LOST, &goes_on(Known::Runs)]);
-    assert_eq!(m.back().own.unwrap().file.as_deref(), Some(FILE));
+    assert_eq!(m.back().own.unwrap().capture.as_deref(), Some(CAPTURE));
     peer.join().unwrap();
 }
 
@@ -60,7 +60,7 @@ fn a_connection_lost_before_the_answer_to_start() {
             vec![],
         ),
         (
-            coming_back(over(), vec![status(None, Some((FILE, done(4))))]),
+            coming_back(over(), vec![status(None, Some(done(4)))]),
             false,
             words::may_be_recorded(),
         ),
@@ -76,8 +76,8 @@ fn a_connection_lost_before_the_answer_to_start() {
         let w = again(tmp.path(), &mut m);
         assert_eq!((is_running(&m), &m.address_lines), (runs, &said));
         if runs {
-            assert_eq!(m.frames["cap0"], 7);
-            assert_eq!(m.back().own.unwrap().file.as_deref(), Some(FILE));
+            assert_eq!(m.frames["cap0"], Some(7));
+            assert_eq!(m.back().own.unwrap().capture.as_deref(), Some(CAPTURE));
             // the thread goes on asking for it
             let elapsed = Duration::from_millis(20);
             until(&w, &mut m, |m| m.phase == Phase::Running { elapsed });
@@ -95,12 +95,12 @@ fn a_connection_lost_before_the_answer_to_start() {
 }
 
 /// The minute is over, and alice captures the same End System: her capture is neither shown nor
-/// stopped, whether the name of the own file is known or not.
+/// stopped, whether the name of the own capture is known or not.
 #[test]
 fn after_the_minute_the_capture_of_somebody_else_is_not_taken_for_the_own() {
     let hers = || {
         let running = Running {
-            file: "hers.scope.pcapng".into(),
+            capture: "hers".into(),
             ..cap0_running(10, 7, &[])
         };
         let held = Reservation {
@@ -109,7 +109,7 @@ fn after_the_minute_the_capture_of_somebody_else_is_not_taken_for_the_own() {
             why: "board test".into(),
             ..dialogs_reservation(false)
         };
-        status_of(vec![running], Some((FILE, done(4))), vec![held])
+        status_of(vec![running], Some(done(4)), vec![held])
     };
     let tmp = tempfile::tempdir().unwrap();
     let first = [greeting(None), vec![held("reserve")]].concat();
@@ -123,13 +123,13 @@ fn after_the_minute_the_capture_of_somebody_else_is_not_taken_for_the_own() {
     assert_eq!(m.taken(), Some(&taken_by_alice("es-1")));
     m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
     assert_eq!((m.can_start(), m.stop()), (false, None));
-    assert_eq!(m.frames["cap0"], 0, "no counts of hers");
+    assert_eq!(m.frames["cap0"], Some(0), "no counts of hers");
     disconnect(&w, &mut m);
     assert_eq!(peer.join().unwrap()[1], expected);
 
     let tmp = tempfile::tempdir().unwrap();
     let first = [greeting(None), started(), vec![CLOSE]].concat();
-    let then = [vec![hers(), files(&[FILE])], fetched(b"file")].concat();
+    let then = [vec![hers()], fetched()].concat();
     let second = coming_back(over(), then);
     let expected = names(&second);
     let peer = scripted_each(tmp.path(), vec![first, second]);
@@ -139,7 +139,7 @@ fn after_the_minute_the_capture_of_somebody_else_is_not_taken_for_the_own() {
     let w = again(tmp.path(), &mut m);
     assert_eq!(texts(&m), [words::ENDED_AWAY]);
     until_ended(&w, &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(FILE));
+    assert_here(tmp.path(), &mut m);
     assert_eq!(peer.join().unwrap()[1], expected);
 }
 
@@ -297,10 +297,10 @@ fn lose_at_stop(dir: &Path) -> Machine {
 fn a_connection_lost_before_the_answer_to_stop() {
     let ended = |held: bool| {
         let held = held.then(|| dialogs_reservation(false));
-        let last = Some((FILE, done(4)));
+        let last = Some(done(4));
         status_of(Vec::new(), last, held.into_iter().collect())
     };
-    let copied = || [vec![files(&[FILE])], fetched(b"file")].concat();
+    let copied = || fetched();
     let in_the_minute = [vec![ended(true), released()], copied()].concat();
     let after_it = [vec![ended(false)], copied()].concat();
     for second in [
@@ -313,20 +313,11 @@ fn a_connection_lost_before_the_answer_to_stop() {
         let mut m = lose_at_stop(tmp.path());
         let w = again(tmp.path(), &mut m);
         assert_eq!(texts(&m), [words::ENDED]);
-        assert_eq!(m.frames["cap0"], 7);
         until_ended(&w, &mut m);
+        assert_eq!(m.frames["cap0"], Some(7));
         assert_here(tmp.path(), &mut m);
         assert_eq!(peer.join().unwrap()[1], expected);
     }
-}
-
-/// The file has come, and the capture is done with.
-#[track_caller]
-fn assert_here(dir: &Path, m: &mut Machine) {
-    let dest = dir.join("mac").join(FILE);
-    assert_copied(m, &dest);
-    assert_eq!(fs::read(dest).unwrap(), b"file");
-    assert_eq!(m.back().own, None);
 }
 
 /// The answer to the stop did not come, and the capture still runs at the next Connect, which
@@ -337,7 +328,7 @@ fn a_connect_carries_out_the_stop_that_had_no_answer() {
         let end = [vec![runs(), runs()], end].concat();
         coming_back(held("resume"), end)
     };
-    let copied = [vec![stopped(4), released()], fetched(b"file")].concat();
+    let copied = [vec![stopped(4), released()], fetched()].concat();
     let tmp = tempfile::tempdir().unwrap();
     let scripts = vec![
         stop_unanswered(),
@@ -358,7 +349,7 @@ fn a_connect_carries_out_the_stop_that_had_no_answer() {
     let w = again(tmp.path(), &mut m);
     assert!(is_stopping(&m), "{:?}", m.phase);
     until_ended(&w, &mut m);
-    assert_eq!(m.frames["cap0"], 7);
+    assert_eq!(m.frames["cap0"], Some(7));
     assert_here(tmp.path(), &mut m);
     assert_eq!(peer.join().unwrap(), expected);
 }
@@ -369,7 +360,7 @@ fn a_connect_carries_out_the_stop_that_had_no_answer() {
 fn a_connect_carries_out_the_stop_that_was_never_sent() {
     let tmp = tempfile::tempdir().unwrap();
     let first = [greeting(None), started()].concat();
-    let copied = [vec![stopped(4), released()], fetched(b"file")].concat();
+    let copied = [vec![stopped(4), released()], fetched()].concat();
     let second = coming_back(held("resume"), [vec![runs(), runs()], copied].concat());
     let expected = [names(&first), names(&second)];
     let peer = scripted_each(tmp.path(), vec![first, second]);
@@ -419,7 +410,7 @@ fn a_cancelled_connect_leaves_the_stop_to_the_next_one() {
     let tmp = tempfile::tempdir().unwrap();
     // `list` has no answer
     let second = vec![held("resume"), ("list", Vec::new())];
-    let copied = [vec![stopped(4), released()], fetched(b"file")].concat();
+    let copied = [vec![stopped(4), released()], fetched()].concat();
     let third = coming_back(held("resume"), [vec![runs(), runs()], copied].concat());
     let expected = [names(&second), names(&third)];
     let peer = scripted_each(tmp.path(), vec![stop_unanswered(), second, third]);
@@ -439,13 +430,59 @@ fn a_cancelled_connect_leaves_the_stop_to_the_next_one() {
     assert_eq!(peer.join().unwrap()[1..], expected);
 }
 
+/// Cancel right after a Connect has made the folder of a capture whose Start had no answer: the next one
+/// goes on in that folder.
+#[test]
+fn a_cancelled_connect_keeps_the_folder_it_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let copied = [vec![runs(), runs(), stopped(4), released()], fetched()].concat();
+    let scripts = vec![
+        [greeting(None), vec![held("reserve")]].concat(),
+        coming_back(held("resume"), vec![runs()]),
+        coming_back(held("resume"), copied),
+    ];
+    let peer = scripted_each(tmp.path(), scripts);
+    let mut m = lose_at_start(tmp.path());
+    assert_eq!(here(tmp.path()), [""; 0]);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (flag, dir) = (Arc::clone(&cancel), tmp.path().to_owned());
+    // called on the thread of the session, after each report
+    let cancel_with_the_folder = move || {
+        if !here(&dir).is_empty() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    };
+    m.connect().unwrap();
+    let connect = connector(address(tmp.path()));
+    let w = Worker::spawn(
+        connect,
+        m.back(),
+        cancel,
+        Box::new(cancel_with_the_folder),
+        Arc::new(Commands::new()),
+    );
+    until_ended(&w, &mut m);
+    assert_eq!(
+        (&m.phase, here(tmp.path())),
+        (&Phase::Idle, KEPT.map(str::to_owned).into())
+    );
+
+    let w = again(tmp.path(), &mut m);
+    w.send(m.stop().unwrap());
+    until_ended(&w, &mut m);
+    assert_here(tmp.path(), &mut m);
+    assert_eq!(here(tmp.path()), WHOLE);
+    peer.join().unwrap();
+}
+
 /// Under another spelling of the address the id brings the wish to stop with it.
 #[test]
 fn the_stop_goes_with_the_reservation_to_another_spelling_of_the_address() {
     let tmp = tempfile::tempdir().unwrap();
     let lost = vec![dialogs_reservation(true)];
     let found = status_of(vec![cap0_running(10, 1, &[])], None, lost);
-    let copied = [vec![stopped(4), released()], fetched(b"file")].concat();
+    let copied = [vec![stopped(4), released()], fetched()].concat();
     let end = vec![found, held("resume"), runs()];
     let second = [lists(), end, copied].concat();
     let expected = names(&second);
@@ -489,11 +526,11 @@ fn a_connect_stops_no_other_capture() {
     }
 }
 
-/// A capture that failed while nobody was connected has no file to fetch.
+/// A capture that ended without a recording while nobody was connected has no file to fetch.
 #[test]
-fn a_capture_that_failed_away_says_so() {
+fn a_capture_without_a_recording_away_says_so() {
     let tmp = tempfile::tempdir().unwrap();
-    let second = coming_back(over(), vec![status(None, Some((FILE, failed(false))))]);
+    let second = coming_back(over(), vec![status(None, Some(nothing_recorded()))]);
     let peer = scripted_each(
         tmp.path(),
         vec![[greeting(None), started()].concat(), second],
@@ -502,8 +539,7 @@ fn a_capture_that_failed_away_says_so() {
     start(&w, &mut m);
     until_ended(&w, &mut m);
     let w = again(tmp.path(), &mut m);
-    let why = format!("finishing {FILE}: no space left on device.");
-    let lines = [words::ENDED_AWAY, "The capture failed.", why.as_str()];
+    let lines = [&[words::ENDED_AWAY], &NOT_RECORDED[..]].concat();
     assert_eq!(texts(&m), lines);
     assert_eq!((&m.phase, m.back().own), (&Phase::Ready, None));
     disconnect(&w, &mut m);
@@ -536,15 +572,10 @@ fn an_older_agent_is_named_when_it_refuses_the_start() {
 #[test]
 fn a_connection_lost_at_the_release_does_not_lose_the_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = [
-        greeting(None),
-        started(),
-        vec![status(None, Some((FILE, done(4))))],
-    ]
-    .concat();
+    let first = [greeting(None), started(), vec![status(None, Some(done(4)))]].concat();
     let second = coming_back(
         over(),
-        [vec![status(None, None), files(&[FILE])], fetched(b"file")].concat(),
+        [vec![status(None, None), files(&[RECORDING])], fetched()].concat(),
     );
     let peer = scripted_each(tmp.path(), vec![first, second]);
     let (w, mut m) = connect(tmp.path());
@@ -554,6 +585,83 @@ fn a_connection_lost_at_the_release_does_not_lose_the_file() {
     let w = again(tmp.path(), &mut m);
     assert_eq!(texts(&m), [words::ENDED], "it was known");
     until_ended(&w, &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(FILE));
+    assert_here(tmp.path(), &mut m);
     assert_eq!(peer.join().unwrap()[0].last().unwrap(), "release");
+}
+
+/// The agent is killed in the capture and started again: the next Connect brings the recording, which
+/// says that it is not whole, to the table, and why it ends early.
+#[test]
+fn the_capture_of_a_killed_agent_is_brought() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = serve(tmp.path(), "cap0=nopace");
+    let (w, mut m) = connect(tmp.path());
+    start(&w, &mut m);
+    let capture = capture_on(tmp.path());
+    until(&w, &mut m, |m| m.frames["cap0"] == Some(2240));
+    drop(server);
+    until_ended(&w, &mut m);
+    assert_eq!(here(tmp.path()), KEPT);
+
+    let _server = serve(tmp.path(), "");
+    let w = again(tmp.path(), &mut m);
+    until_ended(&w, &mut m);
+    assert_eq!(told(&m), [words::CUT_SHORT, words::SAVED]);
+    let folder = tmp.path().join("mac").join(&capture);
+    let failed = folder.join(proto::recording_name(&capture, Network::A, false));
+    assert_eq!(m.take_opened().as_ref(), Some(&failed));
+    assert_eq!(here(tmp.path()), ["-A.pcapng.failed", ".table.bin"]);
+    let run = scope_file::open(&failed).unwrap();
+    assert_eq!(run.channels[0].frames.len(), 2240);
+    assert!(run.table.is_some());
+    let left = fs::read_dir(tmp.path().join("home/captures")).unwrap();
+    assert_eq!(left.count(), 0, "the agent's copy is deleted");
+}
+
+/// The agent was killed when only the first of two recordings had its name: the other one says so.
+#[test]
+fn the_second_recording_alone_tells_of_a_killed_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let failed = proto::recording_name(CAPTURE, Network::B, false);
+    let [_, _, deleted @ ..] = &fetched()[..] else {
+        panic!("two copies, then the deletes")
+    };
+    let note = proto::no_such_file(&proto::note_name(CAPTURE));
+    let copies = vec![
+        ("fetch", line(&Event::error("fetch", &note))),
+        whole(&recorded()),
+        whole(&recorded()),
+    ];
+    let then = [
+        vec![status(None, None), files(&[RECORDING, &failed])],
+        copies,
+        deleted.to_vec(),
+    ];
+    let first = [greeting(None), started()].concat();
+    let peer = scripted_each(tmp.path(), vec![first, coming_back(over(), then.concat())]);
+    let (w, mut m) = connect(tmp.path());
+    start(&w, &mut m);
+    until_ended(&w, &mut m);
+    let w = again(tmp.path(), &mut m);
+    until_ended(&w, &mut m);
+    assert_eq!(told(&m), [words::CUT_SHORT, words::SAVED]);
+    peer.join().unwrap();
+}
+
+/// Nobody knows how the capture ended, but its agent wrote the note: it was not killed in it.
+#[test]
+fn a_failed_recording_with_a_note_does_not_blame_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let failed = proto::recording_name(CAPTURE, Network::A, false);
+    let then = [vec![status(None, None), files(&[&failed])], fetched()].concat();
+    let first = [greeting(None), started()].concat();
+    let peer = scripted_each(tmp.path(), vec![first, coming_back(over(), then)]);
+    let (w, mut m) = connect(tmp.path());
+    start(&w, &mut m);
+    until_ended(&w, &mut m);
+    let w = again(tmp.path(), &mut m);
+    until_ended(&w, &mut m);
+    assert_eq!(told(&m), [""; 0]);
+    assert!(m.take_opened().is_some());
+    peer.join().unwrap();
 }

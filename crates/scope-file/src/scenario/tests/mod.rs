@@ -12,6 +12,7 @@ use crate::synth;
 
 mod base;
 mod card_check;
+mod changes;
 mod edit;
 mod errors;
 mod insert;
@@ -34,6 +35,7 @@ fn scenario(periods: u32, faults: Vec<Fault>) -> Scenario {
     Scenario {
         table: synth::table_bytes(),
         periods,
+        data: Data::Offsets,
         faults,
     }
 }

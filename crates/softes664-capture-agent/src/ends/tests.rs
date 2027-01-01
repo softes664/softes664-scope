@@ -42,6 +42,13 @@ fn refusals_of_the_files() -> Vec<Named<Refusal>> {
             &["configuration", "line 4", "8086:1521", "adapter"],
         ),
         (
+            Refusal::ConfigSendingRepeated {
+                line: 6,
+                card: card.clone(),
+            },
+            &["configuration", "line 6", "8086:1521", "sending"],
+        ),
+        (
             Refusal::NoAdapter(os_error()),
             &["adapter is requested", "grants mode host", "FILE"],
         ),
@@ -135,6 +142,10 @@ fn refusals_of_the_system() -> Vec<Named<Refusal>> {
             &["operating system failed", "FILE"],
         ),
         (
+            Refusal::BootIdUnread(os_error()),
+            &["boot id", "failed", "FILE"],
+        ),
+        (
             Refusal::StampFilter {
                 interface: interface.clone(),
             },
@@ -213,10 +224,16 @@ fn aborts() -> Vec<Named<Abort>> {
         ),
         (
             Abort::LossLate {
-                elapsed_ns: 20_000_001,
+                elapsed_ns: 200_000_001,
             },
-            &["loss", "20000001 ns"],
+            &["loss", "200000001 ns", "too late"],
         ),
+        (
+            Abort::LossesAtOnce { losses: 7 },
+            &["7 losses", "at once", "not certain"],
+        ),
+        (Abort::LostAgain, &["lost again", "not certain"]),
+        (Abort::LinkBack, &["link was back", "not certain"]),
         (
             Abort::MarkTooLarge {
                 frame: 54,

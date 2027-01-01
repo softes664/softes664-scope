@@ -6,12 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use super::capture::{Capture, StopFail, now_ns};
+use super::capture::Capture;
 use super::owed::Owed;
-use super::speed::Changed;
 use super::start::Run;
-use super::{Agent, Msg, store};
-use crate::remote::proto::{self, Event, Finished, Outcome, Recorded, Running, Stopped};
+use super::{Agent, Msg};
+use crate::remote::proto::{Event, Finished, Running};
 
 /// The running captures and the last ones that ended.
 #[derive(Default)]
@@ -20,8 +19,6 @@ pub(super) struct Captures {
     runs: Vec<Run>,
     /// The last capture of each End System that ended, by End System.
     last: BTreeMap<String, Finished>,
-    /// Those a former agent was killed in whose files could not be set aside.
-    withheld: Vec<store::Cut>,
 }
 
 impl Captures {
@@ -30,9 +27,9 @@ impl Captures {
         self.capture(|c| c.end_system == end_system)
     }
 
-    /// The running capture that writes the file `file`.
-    pub fn writing(&self, file: &str) -> Option<&Capture> {
-        self.capture(|c| c.file == file)
+    /// The running capture called `name`.
+    pub fn named(&self, name: &str) -> Option<&Capture> {
+        self.capture(|c| c.name == name)
     }
 
     fn capture(&self, mut which: impl FnMut(&Capture) -> bool) -> Option<&Capture> {
@@ -47,17 +44,17 @@ impl Captures {
         self.runs.insert(at, run);
     }
 
-    /// Takes the running capture that writes `file` out.
-    pub fn take(&mut self, file: &str) -> Option<Run> {
-        let at = self.runs.iter().position(|r| r.capture.file == file)?;
+    /// Takes the running capture called `name` out.
+    pub fn take(&mut self, name: &str) -> Option<Run> {
+        let at = self.runs.iter().position(|r| r.capture.name == name)?;
         Some(self.runs.remove(at))
     }
 
-    /// The files of the running captures started in the reservation `id`.
+    /// The names of the running captures started in the reservation `id`.
     pub fn started_in(&self, id: &str) -> Vec<String> {
         let runs = self.runs.iter();
         let mine = runs.filter(|r| r.reservation.as_deref() == Some(id));
-        mine.map(|r| r.capture.file.clone()).collect()
+        mine.map(|r| r.capture.name.clone()).collect()
     }
 
     /// No capture runs.
@@ -75,59 +72,12 @@ impl Captures {
         self.last.values().cloned().collect()
     }
 
-    /// Takes the captures `cut` by the end of a former agent as the last ones of their End Systems.
-    /// From now on [`Captures::withheld`] knows the files of those that could not be set aside.
-    pub fn cut_before(&mut self, cut: Vec<store::Cut>) {
-        for c in &cut {
-            let Some(end_system) = &c.end_system else {
-                continue;
-            };
-            let finished = Finished {
-                file: c.file.clone(),
-                end_system: end_system.clone(),
-                outcome: Outcome::Failed {
-                    error: c.error.clone(),
-                    kept: None,
-                    recorded: None,
-                },
-            };
-            self.last.insert(end_system.clone(), finished);
-        }
-        self.withheld = cut.into_iter().filter(|c| !c.aside).collect();
-    }
-
-    /// Why nobody may be given the file `name`: it is of a capture that was cut and could not be set
-    /// aside. `None` for every other file.
-    pub fn withheld(&self, name: &str) -> Option<&str> {
-        let of = self.withheld.iter().find(|c| c.names(name))?;
-        Some(&of.error)
-    }
-
-    /// What was owed of the capture `file`, the last one of `end_system` unless another has ended
-    /// since, is made up for: its failure is `error` now, `recorded` says where the recorders' files
-    /// are, and with `cards_back` its cards are put back.
-    pub fn made_up(
-        &mut self,
-        end_system: &str,
-        file: &str,
-        error: String,
-        recorded: Recorded,
-        cards_back: bool,
-    ) {
-        let last = self.last.get_mut(end_system).filter(|f| f.file == file);
-        let Some(Outcome::Failed {
-            error: said,
-            recorded: asked,
-            ..
-        }) = last.map(|f| &mut f.outcome)
-        else {
-            return;
-        };
-        *said = error;
-        if let Some(asked) = asked {
-            asked.recording = recorded.recording;
-            asked.recording_missing = recorded.recording_missing;
-            asked.steps.cards_back = cards_back.then(|| proto::utc_time(now_ns()));
+    /// What was owed of a capture is made up for: it is `finished` now, unless another of its End System
+    /// has ended since.
+    pub fn made_up(&mut self, finished: Finished) {
+        let last = self.last.get_mut(&finished.end_system);
+        if let Some(last) = last.filter(|l| l.capture == finished.capture) {
+            *last = finished;
         }
     }
 
@@ -148,29 +98,35 @@ impl Captures {
     }
 }
 
-/// Puts the cards of a capture back; its steps in `recorded` say when that was done.
-fn put_back(cards: Changed, recorded: Option<&mut Box<Recorded>>) -> Result<(), String> {
-    cards.put_back()?;
-    if let Some(r) = recorded {
-        r.steps.cards_back = Some(proto::utc_time(now_ns()));
-    }
-    Ok(())
-}
-
 impl Agent {
-    /// Stops the running capture `file` for a client of the reservation `reservation` (`None`:
+    /// Stops the running capture `name` for a client of the reservation `reservation` (`None`:
     /// of none); refused when another reservation holds its End System.
-    pub(super) fn stop(&mut self, file: &str, reservation: Option<&str>) -> Result<Event, String> {
-        let Some(capture) = self.captures.writing(file) else {
+    pub(super) fn stop(&mut self, name: &str, reservation: Option<&str>) -> Result<Event, String> {
+        let Some(capture) = self.captures.named(name) else {
             return Err(if self.captures.is_empty() {
                 "no capture runs".into()
             } else {
-                format!("{file} is not a running capture")
+                format!("{name} is not a running capture")
             });
         };
         self.may_stop(&capture.end_system, reservation)?;
-        let run = self.captures.take(file).ok_or("the capture has gone")?;
-        self.finish(run).map(Event::Stopped)
+        let run = self.captures.take(name).ok_or("the capture has gone")?;
+        Ok(Event::Stopped(Box::new(self.finish(run))))
+    }
+
+    /// Stops one running capture that has reached its maximum size, as a client's stop does, and notes
+    /// why it ended; false when there is none.
+    pub(super) fn stop_full(&mut self) -> bool {
+        let runs = &mut self.captures.runs;
+        let Some(at) = runs.iter().position(|r| r.capture.is_full()) else {
+            return false;
+        };
+        let mut run = runs.remove(at);
+        let mb = run.capture.note_full();
+        let name = &run.capture.name;
+        elog!("agent: {name} has reached the size limit set for it, {mb} MB");
+        self.finish(run);
+        true
     }
 
     /// Stops every running capture, one after another. What happened in the others while one is
@@ -181,71 +137,23 @@ impl Agent {
             let Some(run) = self.captures.runs.pop() else {
                 return;
             };
-            if let Err(e) = self.finish(run) {
-                elog!("agent: {e}");
-            }
+            self.finish(run);
         }
     }
 
-    /// Stops the capture of `run`, puts its cards back and keeps its result for `status`. A card
-    /// that cannot be put back fails the stop; a file that was finished is kept all the same, and the
-    /// result says what it holds. So are the recorders' files, whatever failed. While a recorder of the
-    /// capture may still run nothing is put back: it is owed ([`Agent::owe`]).
-    pub(super) fn finish(&mut self, run: Run) -> Result<Stopped, String> {
+    /// Stops the capture of `run`, puts its cards back, unless a recorder of it may still run
+    /// ([`Agent::settle_or_owe`]), and keeps its result for `status`.
+    pub(super) fn finish(&mut self, run: Run) -> Finished {
         let Run { capture, cards, .. } = run;
-        elog!("agent: finishing {}", capture.file);
-        let (file, end_system) = (capture.file.clone(), capture.end_system.clone());
-        let result = capture.stop(&self.rx, &mut self.pending);
-        // Only now: the second reading of the port clocks is made, and a card that is set may
-        // reset its clock.
-        let (result, kept, recorded) = match result {
-            Err(StopFail {
-                why,
-                left: Some(left),
-                recorded,
-            }) => {
-                let owed = Owed {
-                    end_system: end_system.clone(),
-                    file: Some(file.clone()),
-                    why,
-                    left: *left,
-                    cards,
-                };
-                (Err(self.owe(owed)), None, recorded)
-            }
-            Err(StopFail {
-                why,
-                left: None,
-                mut recorded,
-            }) => {
-                let error = match put_back(cards, recorded.as_mut()) {
-                    Ok(()) => why,
-                    Err(cards) => format!("{why}; {cards}"),
-                };
-                (Err(error), None, recorded)
-            }
-            Ok(mut stopped) => match put_back(cards, stopped.totals.recorded.as_mut()) {
-                Ok(()) => (Ok(stopped), None, None),
-                Err(cards) => {
-                    let error = proto::kept_but(&file, &cards);
-                    (Err(error), Some(stopped.totals), None)
-                }
-            },
-        };
-        let outcome = match &result {
-            Ok(st) => Outcome::Done(st.totals.clone()),
-            Err(e) => Outcome::Failed {
-                error: e.clone(),
-                kept,
-                recorded,
-            },
-        };
-        let finished = Finished {
-            file,
-            end_system: end_system.clone(),
-            outcome,
-        };
-        self.captures.last.insert(end_system, finished);
-        result
+        elog!("agent: finishing {}", capture.name);
+        let (finished, left) = capture.stop(&self.rx, &mut self.pending);
+        let finished = self.settle_or_owe(Owed {
+            finished,
+            left,
+            cards,
+        });
+        let end_system = finished.end_system.clone();
+        self.captures.last.insert(end_system, finished.clone());
+        finished
     }
 }

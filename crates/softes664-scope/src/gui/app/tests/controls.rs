@@ -137,108 +137,29 @@ fn keys_go_to_a_focused_capture_field_and_leave_the_markers() {
     assert_eq!(w.app.markers, before);
 }
 
-/// The search field of the open list of tables is drawn.
-fn list_is_open(w: &Window) -> bool {
-    w.bounds(|n| n.label() == Some("Search tables")).is_some()
-}
-
-/// The viewer with M1 set on a file and the list of tables open over it, after `passes` with it.
-fn with_the_table_list(passes: usize) -> Window {
-    let (mut w, f) = on_first_vl17();
-    w.key_at(Key::Num1, w.over_frame(f, 0.2));
-    assert!(w.app.markers.m1.is_some());
-    let temp = tempfile::tempdir().unwrap();
-    w.app.capture = crate::gui::capture::tests::states::dialog("tables-open", temp.path());
-    for _ in 0..passes {
-        w.pass(vec![]);
-    }
-    assert_eq!(list_is_open(&w), passes > 0);
-    w
-}
-
-/// The keys of the open list of tables stay there: with a file open they move no marker, and Esc
-/// closes the list and clears none.
-#[test]
-fn the_keys_of_the_table_list_leave_the_markers() {
-    let mut w = with_the_table_list(3);
-    let before = w.app.markers;
-    w.key(Key::Escape, Modifiers::NONE);
-    w.pass(vec![]);
-    assert!(!list_is_open(&w));
-    assert_eq!(w.app.markers, before);
-    w.click(w.widget("Configuration table").center());
-    // the first of these keys in the first pass that has the list
-    for (key, modifiers) in [
-        (Key::ArrowRight, Modifiers::NONE),
-        (Key::ArrowDown, Modifiers::NONE),
-        (Key::ArrowLeft, Modifiers::NONE),
-        (Key::ArrowUp, Modifiers::NONE),
-        (Key::Tab, Modifiers::NONE),
-        (Key::Tab, Modifiers::SHIFT),
-    ] {
-        w.key(key, modifiers);
-        w.pass(vec![]);
-        let typing = list_is_open(&w) && w.ctx.text_edit_focused();
-        assert!(typing, "{modifiers:?} {key:?}");
-    }
-    w.pass(vec![
-        key_event(Key::Num1, Modifiers::NONE),
-        Event::Text("1".to_owned()),
-    ]);
-    assert_eq!(w.focused_value().as_deref(), Some("1"));
-    assert_eq!(w.app.markers, before);
-    w.key(Key::Escape, Modifiers::NONE);
-    assert!(
-        !w.ctx.text_edit_focused(),
-        "the next key is the timeline's again"
-    );
-    w.pass(vec![]);
-    assert!(!list_is_open(&w));
-    assert!(w.bounds(|n| n.label() == Some("Close")).is_some());
-    assert_eq!(w.app.markers, before);
-}
-
-/// Before the search field has been drawn no text field has the keyboard; the list has its keys all
-/// the same.
-#[test]
-fn esc_in_the_first_pass_of_the_table_list_closes_the_list_alone() {
-    for search in [false, true] {
-        let mut w = with_the_table_list(0);
-        let before = w.app.markers;
-        w.app.search.open = search;
-        w.key(Key::Escape, Modifiers::NONE);
-        w.pass(vec![]);
-        assert!(!list_is_open(&w), "search bar {search}");
-        assert_eq!(w.app.search.open, search);
-        assert_eq!(w.app.markers, before, "search bar {search}");
-    }
-}
-
 /// The system repeats a key that is held, and its press tells nothing of that.
 #[test]
 fn a_held_esc_closes_one_thing_and_the_next_press_the_next() {
     let press = || vec![key_event(Key::Escape, Modifiers::NONE)];
-    let mut w = with_the_table_list(3);
-    let before = w.app.markers;
-    w.app.search.open = true;
-    for _ in 0..4 {
+    // another window may take the release
+    for ends in [released(Key::Escape), Event::WindowFocused(false)] {
+        let (mut w, f) = on_first_vl17();
+        w.key_at(Key::Num1, w.over_frame(f, 0.2));
+        let before = w.app.markers;
+        assert!(before.m1.is_some());
+        w.app.search.open = true;
+        for _ in 0..4 {
+            w.pass(press());
+        }
+        // Shift is down for one of the repeats
+        w.pass(vec![key_event(Key::Escape, Modifiers::SHIFT)]);
         w.pass(press());
-    }
-    // Shift is down for one of the repeats
-    w.pass(vec![key_event(Key::Escape, Modifiers::SHIFT)]);
-    w.pass(press());
-    assert!(!list_is_open(&w));
-    assert!(w.app.search.open);
-    w.pass(vec![released(Key::Escape)]);
-    for _ in 0..4 {
+        assert!(!w.app.search.open);
+        assert_eq!(w.app.markers, before, "{ends:?}");
+        w.pass(vec![ends]);
         w.pass(press());
+        assert!(w.app.markers.is_empty());
     }
-    assert!(!w.app.search.open);
-    assert_eq!(w.app.markers, before);
-    // another window took the release
-    w.pass(vec![Event::WindowFocused(false)]);
-    w.pass(press());
-    assert!(w.app.markers.is_empty());
 }
 
 #[test]

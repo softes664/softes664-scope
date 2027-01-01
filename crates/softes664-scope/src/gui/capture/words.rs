@@ -8,13 +8,14 @@
 
 use std::time::Duration;
 
-use scope_core::table::{FormatError, TableError};
+use scope_core::table::TableError;
 
 use super::fmt_elapsed;
 use super::machine::Line;
 use super::own::{Known, Taken};
+use crate::command;
 use crate::remote::client::{BadTable, Error, Unreached};
-use crate::remote::proto::{self, CardFault, CardLeft, Network, RefusedPort};
+use crate::remote::proto::{self, CardFault, CardLeft, Finished, Network, PortInfo, RefusedPort};
 
 /// Said after a Connect of the own capture whose minute was over.
 pub const ENDED_AWAY: &str = "The capture ended while this program was not connected.";
@@ -22,20 +23,44 @@ pub const ENDED_AWAY: &str = "The capture ended while this program was not conne
 /// Said after a Connect of the own capture that was stopped before.
 pub const ENDED: &str = "The capture has ended.";
 
-/// Said after [`ENDED_AWAY`] or [`ENDED`].
-pub const FILE_GONE: &str = "Its file is no longer on the capture machine.";
-
 /// Said of an agent that does not know what this version asks for.
 const OTHER_VERSION: &str = "The capture machine runs another version of softes664-scope.";
+
+/// Said of a capture without a result whose agent was killed or crashed.
+pub const CUT_SHORT: &str = "Capture ended early: softes664-scope on the capture machine stopped.";
+
+/// Said when it is not known which card was not put back.
+pub const CARD_LEFT: &str = "A card of the capture machine was not put back.";
 
 /// Said when Cancel ended the copying of the file.
 pub const COPY_CANCELLED: &str = "Cancelled. The file stays on the capture machine.";
 
-/// Said after [`stopped_early`] and [`card_left`] when the file is here all the same.
+/// Said after [`at_maximum`], [`stopped_early`] and [`card_left`] when the file is here all the same.
 pub const SAVED: &str = "The capture was saved to this computer.";
 
 /// The session's thread ended without a word.
 pub const CONNECTION_LOST: &str = "The connection was lost.";
+
+/// Under a command whose program is given by a relative path.
+pub const FULL_PATH: &str = "Give the full path of the script.";
+
+/// Under a configuration table given by a relative path.
+pub const FULL_PATH_TABLE: &str = "Give the full path of the file.";
+
+/// The viewer was to be closed while a command was still to run or to end.
+pub const STAYS_OPEN: &str = "The viewer stays open until the scripts have ended.";
+
+/// What the two commands as typed will do, `None` without one.
+pub fn will_run(before: &str, after: &str) -> Option<String> {
+    match (before.trim(), after.trim()) {
+        ("", "") => None,
+        (before, "") => Some(format!("Runs {before} before the capture.")),
+        ("", after) => Some(format!("Runs {after} after the capture.")),
+        (before, after) => Some(format!(
+            "Runs {before} before the capture, {after} after it."
+        )),
+    }
+}
 
 /// `text` as a sentence: a capital first, a full stop last.
 pub fn sentence(text: &str) -> String {
@@ -170,7 +195,8 @@ pub fn lost(e: &Error) -> Vec<Line> {
     }
 }
 
-/// Said after a Connect when the minute is over of a capture whose Start had no answer.
+/// Said after a Connect of a capture whose name is not known here: the minute of a Start without an answer
+/// is over, or the capture may have reached its maximum size.
 pub fn may_be_recorded() -> Vec<Line> {
     vec![
         Line::error("A capture may have been recorded."),
@@ -202,28 +228,16 @@ pub fn not_reserved(msg: &str, in_use: bool) -> Vec<Line> {
 }
 
 /// The start was refused because of the port `refused`, that of `channel`; `why` is the agent's
-/// reason, and what it says of cards comes in their own lines. What to do comes after it:
-/// [`after_refusal`].
+/// reason. What to do comes after it: [`after_refusal`].
 pub fn port_refused(channel: Network, refused: &RefusedPort, why: &str) -> Vec<Line> {
     let what = if refused.gone {
         format!("the network card of Channel {channel} is missing")
     } else {
         format!("the recorder refused Channel {channel}")
     };
-    let (why, cards) = proto::split_cards_left(why);
     let own = why.strip_prefix(&format!("port {}: ", refused.port));
     let text = format!("The capture was not started: {what}.");
-    let mut lines = because(&text, &cause(own.unwrap_or(why)));
-    lines.extend(cards_told(&cards));
-    lines
-}
-
-/// The start failed because of `why`, the agent's own sentence, but for what it says of cards.
-pub fn start_failed(why: &str) -> Vec<Line> {
-    let (why, cards) = proto::split_cards_left(why);
-    let mut lines = vec![Line::error(sentence(why))];
-    lines.extend(cards_told(&cards));
-    lines
+    because(&text, &cause(own.unwrap_or(why)))
 }
 
 /// What to do after [`port_refused`]: record without `channel`, the refused one, or, when that leaves
@@ -233,6 +247,17 @@ pub fn after_refusal(channel: Option<Network>) -> Line {
         || "Fix it on the capture machine, then connect again.".to_owned(),
         |channel| format!("Untick Channel {channel}, or fix it and connect again."),
     ))
+}
+
+/// The agent stopped the capture because its recordings had reached the maximum size, `mb`, and how to get a
+/// larger one. That is no fault.
+pub fn at_maximum(mb: u32) -> Vec<Line> {
+    vec![
+        Line::good(format!(
+            "Capture stopped: it reached the size limit set for it, {mb} MB."
+        )),
+        Line::note("To record more, set a larger maximum size under More options."),
+    ]
 }
 
 /// The recording of `port` ended before the capture did, because of `why`. `channel`: its network,
@@ -246,8 +271,41 @@ pub fn stopped_early(channel: Option<Network>, port: &str, why: &str) -> Vec<Lin
 /// `port` recorded until the stop, but not how many frames were lost, because of `why`. `channel`
 /// as for [`stopped_early`].
 pub fn losses_unknown(channel: Option<Network>, port: &str, why: &str) -> Vec<Line> {
+    let mut lines = vec![not_counted(channel, port)];
+    lines.push(Line::note(cause(why)));
+    lines
+}
+
+/// `port` did not fail, but how many frames were lost is not known. `channel` as for [`stopped_early`].
+pub fn not_counted(channel: Option<Network>, port: &str) -> Line {
     let name = channel_name(channel, port);
-    because(&format!("{name}: lost frames are not known."), &cause(why))
+    Line::error(format!("{name}: lost frames are not known."))
+}
+
+/// The ports that have no recording by the result `finished`, each with the reason; `ports` are those of
+/// the agent.
+pub fn not_recorded(finished: &Finished, ports: &[PortInfo]) -> Vec<Line> {
+    let told = finished.without_recording().flat_map(|(port, why)| {
+        let channel = ports.iter().find(|p| &p.name == port).map(|p| p.network);
+        let name = channel_name(channel, port);
+        because(&format!("{name} has no recording."), &cause(why))
+    });
+    told.collect()
+}
+
+/// The recording of `channel` is not on the capture machine, and the result of the capture does not say why:
+/// somebody else took it, or nobody knows the result.
+pub fn channel_missing(channel: Network) -> Line {
+    let text = format!("The capture machine lists no recording of Channel {channel}.");
+    Line::error(text)
+}
+
+/// As [`channel_missing`], of any channel: nothing was copied.
+pub fn not_listed() -> Vec<Line> {
+    because(
+        "The file was not copied.",
+        "The capture machine lists no recording of it",
+    )
 }
 
 /// How the dialog calls `port`: by its `channel`, or by its name when the agent has it no more.
@@ -267,20 +325,17 @@ pub fn not_stopped(msg: &str) -> Vec<Line> {
     because("The capture was not stopped.", msg)
 }
 
-/// The stop failed because of `why`, which says what became of the file.
+/// The capture cannot be finished yet because of `why`, which says what is still to come.
 pub fn capture_failed(why: &str) -> Vec<Line> {
     because("The capture failed.", why)
 }
 
-/// The stop finished the capture `file` and kept it whole, but a card was not put back: `error` is
-/// the agent's message, which [`proto::kept_but`] makes of [`proto::cards_left`]. One line for
-/// each fault and one for its system errors; a message in another form is shown as it came.
-pub fn card_left(file: &str, error: &str) -> Vec<Line> {
-    let why = error.strip_prefix(&proto::kept_but(file, ""));
-    let why = why.unwrap_or(error);
-    match proto::read_cards_left(why) {
+/// The `cards` that were not put back, as [`proto::cards_left`] names them: one line for each fault and one
+/// for its system errors; another text is shown as it came.
+pub fn card_left(cards: &str) -> Vec<Line> {
+    match proto::read_cards_left(cards) {
         Some(cards) => cards_told(&cards),
-        None => because("A card of the capture machine was not put back.", why),
+        None => because(CARD_LEFT, cards),
     }
 }
 
@@ -326,21 +381,30 @@ fn fault_told(fault: CardFault, cards: &[&CardLeft]) -> Vec<Line> {
     because(&format!("The capture machine {what}."), &why)
 }
 
-/// The `card` that was not put back, and after that that the finished file was not copied to this
+/// What there is to tell of the capture (`beside`), and after that that it was not copied to this
 /// computer. `again`: the next Connect tries once more, and the line on the own capture says so.
-pub fn not_copied(e: &Error, card: Vec<Line>, again: bool) -> Vec<Line> {
-    let mut lines = card;
+pub fn not_copied(e: &Error, beside: Vec<Line>, again: bool) -> Vec<Line> {
+    let mut lines = beside;
     lines.extend(file_stays(e, again));
     lines
 }
 
 /// The file was not copied, where it is, and why.
 fn file_stays(e: &Error, again: bool) -> Vec<Line> {
-    let why = match e {
+    let text = match e {
         Error::Aborted => return vec![Line::error(COPY_CANCELLED)],
         Error::Gone(_) => {
             return vec![Line::error("The file is no longer on the capture machine.")];
         }
+        _ if again => "The file was not copied.",
+        _ => "The file was not copied. It stays on the capture machine.",
+    };
+    because(text, &failure(e))
+}
+
+/// Why a copy or its deletion on the capture machine failed.
+fn failure(e: &Error) -> String {
+    match e {
         Error::Timeout(_) => "The capture machine does not answer".to_owned(),
         Error::Checksum { .. } => "It arrived damaged".to_owned(),
         Error::Agent { msg, .. } => msg.clone(),
@@ -348,19 +412,25 @@ fn file_stays(e: &Error, again: bool) -> Vec<Line> {
             reason(e).unwrap_or("The connection was lost").to_owned()
         }
         e => e.to_string(),
-    };
-    let text = if again {
-        "The file was not copied."
-    } else {
-        "The file was not copied. It stays on the capture machine."
-    };
-    because(text, &why)
+    }
+}
+
+/// The files that are here and were not deleted on the capture machine, with why the first was not.
+pub fn not_deleted(left: &[(String, Error)]) -> Option<Line> {
+    let (_, e) = left.first()?;
+    let names: Vec<&str> = left.iter().map(|(name, _)| name.as_str()).collect();
+    let text = format!(
+        "Deleting {} on the capture machine: {}",
+        names.join(", "),
+        failure(e)
+    );
+    Some(Line::error(ended(text)))
 }
 
 /// No capture can run with this table.
 pub fn bad_table(e: BadTable) -> Vec<Line> {
     let text = match e {
-        BadTable::Format(TableError::Format(FormatError::NotTable)) => {
+        BadTable::Format(TableError::NotTable) => {
             "This file is not a configuration table.".to_owned()
         }
         BadTable::Format(e) => {
@@ -375,4 +445,17 @@ pub fn bad_table(e: BadTable) -> Vec<Line> {
 /// The file of a table cannot be read.
 pub fn unreadable(why: &str) -> Vec<Line> {
     because("This file cannot be read.", plain(why))
+}
+
+/// How a script failed: `how` is its exit status, or why `sh` was not started.
+pub fn script_failed(how: &Result<u8, String>) -> String {
+    let why = match how {
+        Ok(127) => "command not found".to_owned(),
+        Ok(status) => match command::signal_of(*status) {
+            Some(signal) => format!("ended by signal {signal}"),
+            None => format!("exit status {status}"),
+        },
+        Err(why) => format!("sh could not be started: {}", plain(why)),
+    };
+    format!("failed: {why}")
 }

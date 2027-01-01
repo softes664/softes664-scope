@@ -14,15 +14,18 @@
 # - the sum of the archive in SHA256SUMS or SHA256SUMS-PLATFORM (its name on the release page)
 #   beside it; without either it says that the sum was not checked;
 # - the programs: static in the musl archive, for x86_64 in that of macos-x86_64, no home path;
-# - in the musl archive, that the recorder's configuration file, the example of the agent's and
-#   the systemd unit are those of packaging/ in this checkout;
-# - with --run: the program names the archive's version and reads a sample capture; the analyzer and
-#   the recorder, without arguments, name themselves and end with 2; the agent accepts the example
-#   of its configuration.
+# - in the musl archive, that the recorder's configuration file, the example of the agent's, the
+#   systemd units and the script that installs the traffic sender are those of packaging/ in this
+#   checkout;
+# - with --run: the program names the archive's version; the analyzer and the recorder, without
+#   arguments, name themselves and end with 2; the analyzer finds the missing frame of the sample
+#   (tests/data/sample) on networks A and B and passes the comparison, and `info` shows the three
+#   results; the traffic sender and the traffic generator name their versions; the agent accepts the
+#   example of its configuration.
 #
 # What it does not reach: with --run the ports of the example are on no machine, and without a card
 # `agent --check` looks neither at the recorder nor at its configuration file, so this shows only
-# that the example is accepted. Nothing is recorded, and the viewer is not opened.
+# that the example is accepted. Nothing is recorded, sent or installed, and the viewer is not opened.
 #
 # Exit status: 0 as it should be, 1 not so (each fault on a line of its own), 2 usage.
 set -euo pipefail
@@ -41,12 +44,15 @@ fi
 platform=$1
 archive=$2
 programs=(softes664-scope scope-analyze)
+scripts=()
 texts=(README.txt LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.html)
 case $platform in
 macos-arm64 | macos-x86_64 | linux-x86_64) ;;
 linux-x86_64-musl)
-    programs+=(softes664-capture-agent)
-    texts+=(capture-recorder.conf agent.example.toml softes664-scope-agent.service)
+    programs+=(softes664-capture-agent softes664-traffic-sender scope-traffic)
+    scripts+=(install-traffic-sender.sh)
+    texts+=(capture-recorder.conf agent.example.toml softes664-scope-agent.service
+        softes664-traffic-sender.socket softes664-traffic-sender@.service)
     ;;
 *)
     echo "check-archive: unknown platform $platform" >&2
@@ -95,7 +101,8 @@ else
 fi
 
 # The files
-printf '%s\n' "$name/" "${programs[@]/#/$name/}" "${texts[@]/#/$name/}" | LC_ALL=C sort >"$tmp/expected"
+executables=("${programs[@]}" ${scripts[@]+"${scripts[@]}"})
+printf '%s\n' "$name/" "${executables[@]/#/$name/}" "${texts[@]/#/$name/}" | LC_ALL=C sort >"$tmp/expected"
 if ! tar -tzf "$archive" >"$tmp/listed"; then
     bad "$base cannot be read"
     finish
@@ -105,11 +112,11 @@ while read -r f; do bad "missing: ${f#"$name"/}"; done < <(LC_ALL=C comm -23 "$t
 while read -r f; do bad "not expected: ${f#"$name"/}"; done < <(LC_ALL=C comm -13 "$tmp/expected" "$tmp/listed")
 # GNU tar lists OWNER/GROUP as one field, macOS tar as two; a name stands there in place of a number.
 while read -r line; do bad "mode or owner: $line"; done < <(
-    tar -tvzf "$archive" | awk -v programs=" ${programs[*]} " '
+    tar -tvzf "$archive" | awk -v executables=" ${executables[*]} " '
         {
             file = $NF
             sub(/.*\//, "", file)
-            want = index(programs, " " file " ") ? "-rwxr-xr-x" : "-rw-r--r--"
+            want = index(executables, " " file " ") ? "-rwxr-xr-x" : "-rw-r--r--"
             owner = ($2 == "0/0") || ($3 == "0" && $4 == "0")
             if (!owner || (file != "" && $1 != want)) print
         }'
@@ -143,6 +150,9 @@ same() {
 same capture-recorder.conf capture-recorder.conf
 same agent.example.toml agent.toml
 same softes664-scope-agent.service softes664-scope-agent.service
+for file in softes664-traffic-sender.socket softes664-traffic-sender@.service install-traffic-sender.sh; do
+    same "$file" "$file"
+done
 
 if [ -z "$run" ] || [ "$failed" -ne 0 ]; then finish; fi
 
@@ -157,17 +167,49 @@ try softes664-scope --version
 if [ "$status" -ne 0 ] || [ "$out" != "softes664-scope $version" ]; then
     bad "softes664-scope --version: status $status, $out"
 fi
-try softes664-scope info "$root/tests/data/sabre_tx100.scope.pcapng"
-[ "$status" -eq 0 ] || bad "softes664-scope info: status $status, $out"
 number='[0-9]+\.[0-9]+\.[0-9]+'
 try scope-analyze
 if [ "$status" -ne 2 ] || ! [[ ${out%%$'\n'*} =~ ^tool\ $number$ ]]; then
     bad "scope-analyze without arguments: status $status, $out"
 fi
+
+# The sample: a recording of A and B in which one frame is missing on both. The result files are made
+# beside a copy of it, where `info` looks for them; those that a viewer left beside the sample stay there.
+sample=$tmp/sample/FS-04
+mkdir "$tmp/sample"
+cp "$root/tests/data/sample/FS-04"{-A.pcapng,-B.pcapng,.table.bin,.capture.json} "$tmp/sample/"
+# judged NAME STATUS VERDICT ARG...: the analyzer's run on the sample with the result file NAME.
+judged() {
+    local result=$sample-$1.result.txt what="scope-analyze on the sample, $1" want=$2 verdict=$3
+    shift 3
+    try scope-analyze --table "$sample.table.bin" "$@" --result "$result"
+    if [ "$status" -ne "$want" ] || [ "${out##*$'\n'}" != "$verdict" ]; then
+        bad "$what: status $status, ${out##*$'\n'}"
+    elif [ "$verdict" = FAIL ] && ! grep -q '^reason failure TIME-016 ' "$result"; then
+        bad "$what: the result file does not name the missing frame (TIME-016)"
+    fi
+}
+judged A 1 FAIL --capture "$sample-A.pcapng" --net A
+judged B 1 FAIL --capture "$sample-B.pcapng" --net B
+judged AB 0 PASS --capture-a "$sample-A.pcapng" --capture-b "$sample-B.pcapng"
+try softes664-scope info "$sample-A.pcapng"
+[ "$status" -eq 0 ] || bad "softes664-scope info: status $status, $out"
+for line in "end system: FS-04" "result A: FAIL" "result B: FAIL" "result AB: PASS"; do
+    [[ $'\n'$out == *$'\n'"$line"* ]] || bad "softes664-scope info on the sample does not say '$line'"
+done
+
 if [ "$platform" = linux-x86_64-musl ]; then
     try softes664-capture-agent
     if [ "$status" -ne 2 ] || [[ $out == *$'\n'* ]] || ! [[ $out =~ ^softes664-capture-agent\ $number:\  ]]; then
         bad "softes664-capture-agent without arguments: status $status, $out"
+    fi
+    try softes664-traffic-sender --version
+    if [ "$status" -ne 0 ] || ! [[ $out =~ ^softes664-traffic-sender\ $number$ ]]; then
+        bad "softes664-traffic-sender --version: status $status, $out"
+    fi
+    try scope-traffic --version
+    if [ "$status" -ne 0 ] || ! [[ $out =~ ^scope-traffic\ $number$ ]]; then
+        bad "scope-traffic --version: status $status, $out"
     fi
     try softes664-scope agent --check --config agent.example.toml \
         --recorder softes664-capture-agent --recorder-config capture-recorder.conf

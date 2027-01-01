@@ -113,6 +113,8 @@ pub struct Record<'a> {
     pub stamp_ns: i64,
     /// The captured bytes.
     pub data: &'a [u8],
+    /// The frame's length on the link, as the record gives it.
+    pub origlen: u32,
 }
 
 /// A decoded file.
@@ -181,6 +183,7 @@ pub fn decode(data: &[u8]) -> Result<Capture<'_>, PcapError> {
         records.push(Record {
             stamp_ns: rh.stamp_ns(header.nanos),
             data: bytes,
+            origlen: rh.origlen,
         });
         // The record lies within `data`, so its end is at most `data.len()`.
         offset = offset

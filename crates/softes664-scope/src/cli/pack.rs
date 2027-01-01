@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use scope_core::model::WarningKind;
+use scope_core::model::FactKind;
 use scope_file::trio;
 
 /// Arguments of `pack`. The table and console log default to the files found next to the
@@ -20,7 +20,8 @@ Table and console log are looked up next to the capture in two layouts:
   run folder: <case>.bin.pcap, tables/<case>.bin, <case>.bin.log
 The trio name is tried first and wins when both exist; the run folder names are tried only for
 a capture named <case>.bin.pcap.
-For a .pcapng the same names are tried. Each of its interfaces becomes a channel.")]
+For a .pcapng the same names are tried. Each of its interfaces becomes a channel.
+A recording of `capture` is refused: `view` and `info` open it as it is.")]
 pub struct Args {
     /// The capture, a pcap or pcapng file: the `.pcap` of the trio or of a run folder, or another
     /// Ethernet capture.
@@ -68,14 +69,14 @@ pub fn run(a: &Args) -> ExitCode {
     if let Some(name) = &a.end_system {
         src.meta.board = Some(name.clone());
     }
-    for w in &src.warnings {
-        let file = match (w.kind, &src.table_file) {
-            (WarningKind::TableUnusable(_), Some(f)) => {
-                format!(" ({}; packed as it is)", f.display())
+    for fact in &src.facts {
+        let text = match (fact.kind, &src.table_file) {
+            (FactKind::TableUnusable(_), Some(f)) => {
+                format!("{} ({}; packed as it is)", fact.text(), f.display())
             }
-            _ => String::new(),
+            _ => fact.text(),
         };
-        eprintln!("softes664-scope pack: warning: {}{file}", w.kind.label());
+        eprintln!("softes664-scope pack: warning: {text}");
     }
     match src.write(&out, a.force) {
         Ok(()) => {}

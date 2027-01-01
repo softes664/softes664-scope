@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Strict decoder of a capture of the capture agent (TOR-TXCAP-004, 102 to 106, 108): a pcapng
-//! file (draft-ietf-opsawg-pcapng-06) of, in this order, one Section Header Block, one Interface
-//! Description Block, Enhanced Packet Blocks and one Interface Statistics Block that ends it.
+//! Strict decoder of a capture of the capture agent (TOR-TXCAP-004, 102 to 106, 108, 116, 128,
+//! 131): a pcapng file (draft-ietf-opsawg-pcapng-06) of, in this order, one Section Header Block,
+//! one Interface Description Block, Enhanced Packet Blocks with clock blocks among them, and the
+//! closing block. The last two are Interface Statistics Blocks: the closing block ends the file.
 //!
 //! [`decode`] walks the file once and stops at its first defect, a [`PcapngError`] with its
 //! place; there is no partly read capture. A block or an option the agent does not write is a
@@ -14,13 +15,17 @@
 use std::fmt;
 
 use crate::NS_PER_US;
+use crate::result::codes::Code;
 use blocks::{Block, INTERFACE, PACKET, SECTION, STATISTICS, Walk, padded};
+use clocks::Clocks;
 use text::Totals;
 
 mod blocks;
+mod clocks;
 mod options;
 mod text;
 
+pub use clocks::Reading;
 pub use text::Setup;
 
 /// The version of the format (draft 4.1): major, minor.
@@ -40,12 +45,12 @@ const IDB_LINK_TYPE: usize = 8;
 const IDB_RESERVED: usize = 10;
 const IDB_SNAPLEN: usize = 12;
 const IDB_OPTIONS: usize = 16;
-/// Offset of the interface ID in a packet and in the statistics (draft 4.3 and 4.6, Figures 11
-/// and 14).
+/// Offsets of the interface ID and the stamp in a packet and in the statistics (draft 4.3 and 4.6,
+/// Figures 11 and 14).
 const AT_INTERFACE: usize = 8;
+const AT_STAMP_UPPER: usize = 12;
+const AT_STAMP_LOWER: usize = 16;
 /// Offsets in an Enhanced Packet Block (draft 4.3, Figure 11).
-const EPB_STAMP_UPPER: usize = 12;
-const EPB_STAMP_LOWER: usize = 16;
 const EPB_CAPTURED: usize = 20;
 const EPB_ORIGINAL: usize = 24;
 const EPB_DATA: usize = 28;
@@ -102,6 +107,10 @@ pub struct Capture<'a> {
     pub losses: u32,
     /// The damaged frames the agent counted while the link was lost.
     pub damaged: u32,
+    /// The readings of the card clock against that of the host, in file order.
+    pub readings: Vec<Reading>,
+    /// The boot of the host they were taken in; `None` without a reading.
+    pub boot: Option<&'a str>,
 }
 
 /// What a defect of a capture is.
@@ -188,8 +197,18 @@ pub enum PcapngErrorKind {
         /// The losses of the totals.
         total: u32,
     },
-    /// Bytes follow the Interface Statistics Block.
-    AfterStatistics,
+    /// The capture has a clock block, but its stamps are not written in ns.
+    ClockResolution,
+    /// The stamp of the clock block is not above this one, ns, of the clock block before it.
+    ClockOrder(i64),
+    /// The clock block is of another boot of the host than the first one.
+    ClockBoot,
+    /// The times of the clock block do not fit those of one before it: the clock of the card or
+    /// that of the host did not run at its rate.
+    ClockRates,
+    /// The stamp of the packet is this many ns below that of a clock block before it, more than
+    /// the accuracy of the stamps.
+    BehindClock(i64),
 }
 
 impl fmt::Display for PcapngErrorKind {
@@ -249,7 +268,22 @@ impl fmt::Display for PcapngErrorKind {
             PcapngErrorKind::MarkedLosses { marked, total } => {
                 write!(f, "losses={total}, but the packets mark {marked}")
             }
-            PcapngErrorKind::AfterStatistics => f.write_str("bytes after the last block"),
+            PcapngErrorKind::ClockResolution => {
+                f.write_str("a clock block in a file whose if_tsresol is not 9 (ns)")
+            }
+            PcapngErrorKind::ClockOrder(ns) => write!(
+                f,
+                "stamp of a clock block is not above the {ns} ns of the one before it"
+            ),
+            PcapngErrorKind::ClockBoot => f.write_str("boot is not that of the first clock block"),
+            PcapngErrorKind::ClockRates => f.write_str(
+                "before_ns and after_ns do not fit an earlier clock block at the rates of the two \
+                 clocks",
+            ),
+            PcapngErrorKind::BehindClock(ns) => write!(
+                f,
+                "stamp is {ns} ns below that of a clock block before it, more than stamp_acc_ns"
+            ),
         }
     }
 }
@@ -257,14 +291,16 @@ impl fmt::Display for PcapngErrorKind {
 /// The first defect of a capture, with its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcapngError {
-    /// File offset of the field, option or byte at fault; of the block for a cut block and a
-    /// missing option, of the first length field for a wrong or unequal block total length, of the
-    /// comment when it contradicts another part of the file.
+    /// File offset of the field, option or byte at fault; of the block for a cut block, a missing
+    /// option and a clock block in a file of us stamps, of the first length field for a wrong or
+    /// unequal block total length, of the comment when it contradicts another part of the file.
     pub offset: usize,
     /// The number (from 1) of the Enhanced Packet Block it is in; `None` in any other block.
     pub record: Option<u64>,
     /// What is wrong.
     pub kind: PcapngErrorKind,
+    /// Its code in the result file, which tells more kinds apart than the text.
+    pub code: Code,
 }
 
 impl fmt::Display for PcapngError {
@@ -293,22 +329,32 @@ impl std::error::Error for PcapngError {}
 /// order, then an option missing or a text that contradicts another part.
 ///
 /// Implements: TOR-TXCAP-004, TOR-TXCAP-102, TOR-TXCAP-103, TOR-TXCAP-104, TOR-TXCAP-105,
-/// TOR-TXCAP-106, TOR-TXCAP-108
+/// TOR-TXCAP-106, TOR-TXCAP-108, TOR-TXCAP-116, TOR-TXCAP-128, TOR-TXCAP-131
 pub fn decode(bytes: &[u8]) -> Result<Capture<'_>, PcapngError> {
     let mut walk = Walk::new(bytes)?;
     let section = walk.block(&SECTION)?;
     let agent = agent_version(&section, walk.rest().len())?;
     let interface = interface(&walk.block(&INTERFACE)?, agent)?;
     let mut stamps = Stamps::new(&interface);
+    let mut clocks = Clocks::new(&interface);
     let mut records = Vec::new();
     let mut number: u64 = 0;
     let mut marked: u64 = 0;
-    while walk.next_type()? == PACKET.code {
+    let totals = loop {
+        if walk.next_type()? != PACKET.code {
+            // A block that is no statistics either is refused here by its type.
+            let block = walk.block(&STATISTICS)?;
+            if walk.rest().is_empty() {
+                break totals(&block, marked)?;
+            }
+            clocks.take(&block)?;
+            continue;
+        }
         // A block takes at least 32 bytes of the file, so the count stays far below `u64::MAX`.
         number = number.saturating_add(1);
         let record = walk
             .block(&PACKET)
-            .and_then(|block| record(&block, number, &mut stamps))
+            .and_then(|block| record(&block, number, &mut stamps, &clocks))
             .map_err(|e| PcapngError {
                 record: Some(number),
                 ..e
@@ -316,12 +362,7 @@ pub fn decode(bytes: &[u8]) -> Result<Capture<'_>, PcapngError> {
         // Below 2^64: a 32-bit number per block of at least 32 bytes.
         marked = marked.saturating_add(record.losses.into());
         records.push(record);
-    }
-    // A block that is neither a packet nor the statistics is refused here by its type.
-    let totals = totals(&walk.block(&STATISTICS)?, marked)?;
-    if !walk.rest().is_empty() {
-        return Err(walk.error(0, PcapngErrorKind::AfterStatistics));
-    }
+    };
     Ok(Capture {
         resolution: interface.resolution,
         snaplen: interface.snaplen,
@@ -329,6 +370,8 @@ pub fn decode(bytes: &[u8]) -> Result<Capture<'_>, PcapngError> {
         records,
         losses: totals.losses,
         damaged: totals.damaged,
+        readings: clocks.readings,
+        boot: clocks.boot,
     })
 }
 
@@ -339,14 +382,19 @@ pub fn decode(bytes: &[u8]) -> Result<Capture<'_>, PcapngError> {
 fn agent_version<'a>(block: &Block<'a>, rest: usize) -> Result<&'a [u8], PcapngError> {
     let (major, minor) = (block.u16(SHB_MAJOR)?, block.u16(SHB_MINOR)?);
     if (major, minor) != VERSION {
-        return Err(block.error(SHB_MAJOR, PcapngErrorKind::Version { major, minor }));
+        return Err(block.error(
+            SHB_MAJOR,
+            PcapngErrorKind::Version { major, minor },
+            Code::Cap004,
+        ));
     }
     let length = block.u64(SHB_SECTION_LENGTH)?;
     if length != SECTION_LENGTH_UNKNOWN && u64::try_from(rest) != Ok(length) {
-        return Err(block.error(SHB_SECTION_LENGTH, PcapngErrorKind::SectionLength(length)));
+        let kind = PcapngErrorKind::SectionLength(length);
+        return Err(block.error(SHB_SECTION_LENGTH, kind, Code::Cap005));
     }
-    let options = options::read(block, SHB_OPTIONS, options::SECTION)?;
-    let writer = options.needed(block, options::SHB_USERAPPL)?;
+    let options = options::read(block, SHB_OPTIONS, &options::SECTION)?;
+    let writer = options.needed(block, options::SHB_USERAPPL, Code::Cap026)?;
     writer.read(block, text::agent_version)
 }
 
@@ -364,31 +412,33 @@ struct Interface<'a> {
 fn interface<'a>(block: &Block<'a>, agent: &[u8]) -> Result<Interface<'a>, PcapngError> {
     let link_type = block.u16(IDB_LINK_TYPE)?;
     if link_type != LINK_TYPE_ETHERNET {
-        return Err(block.error(IDB_LINK_TYPE, PcapngErrorKind::LinkType(link_type)));
+        let kind = PcapngErrorKind::LinkType(link_type);
+        return Err(block.error(IDB_LINK_TYPE, kind, Code::Cap008));
     }
     let reserved = block.u16(IDB_RESERVED)?;
     if reserved != 0 {
-        return Err(block.error(IDB_RESERVED, PcapngErrorKind::Reserved(reserved)));
+        let kind = PcapngErrorKind::Reserved(reserved);
+        return Err(block.error(IDB_RESERVED, kind, Code::Cap009));
     }
     let snaplen = block.u32(IDB_SNAPLEN)?;
-    let options = options::read(block, IDB_OPTIONS, options::INTERFACE)?;
+    let options = options::read(block, IDB_OPTIONS, &options::INTERFACE)?;
     let resolution = match options.get(options::IF_TSRESOL) {
         // The resolution of a capture that names none (draft 4.2).
         None => Resolution::Micros,
         // The value is one of the two since `read` took it; an error keeps this without a default.
         Some(o) => options::resolution(o.value).ok_or_else(|| {
             let kind = PcapngErrorKind::OptionValue(options::IF_TSRESOL.name);
-            block.error(IDB_OPTIONS, kind)
+            block.error(IDB_OPTIONS, kind, Code::Cap032)
         })?,
     };
-    let comment = options.needed(block, options::COMMENT)?;
+    let comment = options.needed(block, options::COMMENT, Code::Cap030)?;
     let line = comment.read(block, text::setup)?;
-    let card = options.needed(block, options::IF_HARDWARE)?;
+    let card = options.needed(block, options::IF_HARDWARE, Code::Cap029)?;
     if line.card != card.value {
-        return Err(block.error(comment.at, PcapngErrorKind::Card));
+        return Err(block.error(comment.at, PcapngErrorKind::Card, Code::Setup003));
     }
     if line.agent != agent {
-        return Err(block.error(comment.at, PcapngErrorKind::AgentVersion));
+        return Err(block.error(comment.at, PcapngErrorKind::AgentVersion, Code::Setup010));
     }
     Ok(Interface {
         resolution,
@@ -424,44 +474,50 @@ impl Stamps {
     fn take(&mut self, block: &Block<'_>) -> Result<i64, PcapngError> {
         let units = stamp_units(block)?;
         let Some(stamp_ns) = self.resolution.stamp_ns(units) else {
-            return Err(block.error(EPB_STAMP_UPPER, PcapngErrorKind::Stamp(units)));
+            let kind = PcapngErrorKind::Stamp(units);
+            return Err(block.error(AT_STAMP_UPPER, kind, Code::Cap047));
         };
         // Neither is negative, so the difference fits.
         let back_ns = self.largest_ns.saturating_sub(stamp_ns);
         if back_ns > self.most_back_ns {
-            return Err(block.error(EPB_STAMP_UPPER, PcapngErrorKind::StampStep(back_ns)));
+            let kind = PcapngErrorKind::StampStep(back_ns);
+            return Err(block.error(AT_STAMP_UPPER, kind, Code::Cap048));
         }
         self.largest_ns = self.largest_ns.max(stamp_ns);
         Ok(stamp_ns)
     }
 }
 
-/// Reads the Enhanced Packet Block `block`, the record `number` of the file.
+/// Reads the Enhanced Packet Block `block`, the record `number` of the file, behind the clock
+/// blocks `clocks`.
 ///
 /// Implements: TOR-TXCAP-004, TOR-TXCAP-102, TOR-TXCAP-104, TOR-TXCAP-108
 fn record<'a>(
     block: &Block<'a>,
     number: u64,
     stamps: &mut Stamps,
+    clocks: &Clocks<'_>,
 ) -> Result<Record<'a>, PcapngError> {
-    check_interface(block)?;
+    check_interface(block, Code::Cap011)?;
     let stamp_ns = stamps.take(block)?;
+    clocks.check_behind(block, stamp_ns)?;
     let captured = block.u32(EPB_CAPTURED)?;
     let room = block.body_from(EPB_DATA);
     let len = usize::try_from(captured).ok();
     let written = len.and_then(padded).filter(|n| *n <= room.len());
     let data = len.and_then(|n| room.get(..n));
     let (Some(written), Some(data)) = (written, data) else {
-        return Err(block.error(EPB_CAPTURED, PcapngErrorKind::PacketData(captured)));
+        let kind = PcapngErrorKind::PacketData(captured);
+        return Err(block.error(EPB_CAPTURED, kind, Code::Cap021));
     };
     let original = block.u32(EPB_ORIGINAL)?;
     if captured != original {
         let kind = PcapngErrorKind::PacketLengths { captured, original };
-        return Err(block.error(EPB_ORIGINAL, kind));
+        return Err(block.error(EPB_ORIGINAL, kind, Code::Cap014));
     }
     // The end of the padded data, which lie in the block.
     let at_options = EPB_DATA.saturating_add(written);
-    let options = options::read(block, at_options, options::PACKET)?;
+    let options = options::read(block, at_options, &options::PACKET)?;
     let losses = match options.get(options::COMMENT) {
         None => 0,
         Some(mark) => mark.read(block, text::mark)?,
@@ -474,36 +530,37 @@ fn record<'a>(
     })
 }
 
-/// Reads the totals in the Interface Statistics Block `block` of a capture whose packets mark
-/// `marked` losses. The timestamp of the block is not judged.
+/// Reads the totals in the closing block `block` of a capture whose packets mark `marked` losses.
+/// The timestamp of the block is not judged.
 ///
 /// Implements: TOR-TXCAP-004, TOR-TXCAP-104, TOR-TXCAP-108
 fn totals(block: &Block<'_>, marked: u64) -> Result<Totals, PcapngError> {
-    check_interface(block)?;
-    let options = options::read(block, ISB_OPTIONS, options::STATISTICS)?;
-    let comment = options.needed(block, options::COMMENT)?;
+    check_interface(block, Code::Cap012)?;
+    let options = options::read(block, ISB_OPTIONS, &options::STATISTICS)?;
+    let comment = options.needed(block, options::COMMENT, Code::Cap043)?;
     let totals = comment.read(block, text::totals)?;
     let total = totals.losses;
     if marked > u64::from(total) {
         let kind = PcapngErrorKind::MarkedLosses { marked, total };
-        return Err(block.error(comment.at, kind));
+        return Err(block.error(comment.at, kind, Code::Cap055));
     }
     Ok(totals)
 }
 
-/// Refuses a packet or statistics `block` of another interface than the one of the capture.
-fn check_interface(block: &Block<'_>) -> Result<(), PcapngError> {
+/// Refuses a packet or statistics `block` of another interface than the one of the capture, with
+/// `code`.
+fn check_interface(block: &Block<'_>, code: Code) -> Result<(), PcapngError> {
     match block.u32(AT_INTERFACE)? {
         0 => Ok(()),
-        id => Err(block.error(AT_INTERFACE, PcapngErrorKind::Interface(id))),
+        id => Err(block.error(AT_INTERFACE, PcapngErrorKind::Interface(id), code)),
     }
 }
 
-/// The stamp of the Enhanced Packet Block `block` in units of the resolution: two 32-bit numbers,
+/// The stamp of the packet or statistics `block` in units of the resolution: two 32-bit numbers,
 /// the upper one first in either byte order (draft 4.3).
 fn stamp_units(block: &Block<'_>) -> Result<u64, PcapngError> {
-    let upper = u64::from(block.u32(EPB_STAMP_UPPER)?);
-    let lower = u64::from(block.u32(EPB_STAMP_LOWER)?);
+    let upper = u64::from(block.u32(AT_STAMP_UPPER)?);
+    let lower = u64::from(block.u32(AT_STAMP_LOWER)?);
     Ok(upper << u32::BITS | lower)
 }
 

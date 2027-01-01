@@ -116,9 +116,9 @@ fn tor_txcap_098_one_entry_per_period_is_a_period_after_itself() {
     assert_eq!(limits(&t, NETWORK_A, 63_975_000, 0), Err(refused));
 }
 
-/// The entry distance of `t` on network A, from the refusal of the largest clock data.
-fn distance(t: &Table) -> i64 {
-    match limits(t, NETWORK_A, u32::MAX, u32::MAX) {
+/// The entry distance of `t` on `network`, from the refusal of the largest clock data.
+fn distance(t: &Table, network: u8) -> i64 {
+    match limits(t, network, u32::MAX, u32::MAX) {
         Err(LimitsError::NotBelowEntryDistance { d_ns, .. }) => d_ns,
         other => panic!("{other:?}"),
     }
@@ -127,16 +127,18 @@ fn distance(t: &Table) -> i64 {
 #[test]
 fn tor_txcap_098_the_distance_is_the_smallest_of_a_transmit_vl_of_the_network() {
     // Inside the period and over its end.
-    assert_eq!(distance(&j_50_us(&[1000, 64_999])), 63_999_000);
-    assert_eq!(distance(&j_50_us(&[1000, 65_001])), 63_999_000);
-    // Between entries of one VL only, the smallest of the VLs, without those of B alone.
+    assert_eq!(distance(&j_50_us(&[1000, 64_999]), NETWORK_A), 63_999_000);
+    assert_eq!(distance(&j_50_us(&[1000, 65_001]), NETWORK_A), 63_999_000);
+    // Between entries of one VL only, the smallest of the VLs, without those of the other
+    // network alone.
     let t = table(&[
         Sends(100, DIR_TX, NETWORK_A, &[0, 64_000]),
         Sends(100, DIR_TX, BOTH, &[10, 32_010, 64_010, 96_010]),
         Sends(100, DIR_TX, NETWORK_B, &[20, 1020]),
         Sends(100, DIR_RX, BOTH, &[30, 530]),
     ]);
-    assert_eq!(distance(&t), 32_000_000);
+    assert_eq!(distance(&t, NETWORK_A), 32_000_000);
+    assert_eq!(distance(&t, NETWORK_B), 1_000_000);
 }
 
 #[test]

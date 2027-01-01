@@ -19,15 +19,15 @@
 # finds), rate-hours (how many hours of it count, 3 without the file), bounces (so many losses more
 # each time the cable is cut or closed), bounces-on (the same when a port is switched on),
 # cut-does-nothing,
-# agent-stalls (the installed agent does not answer), viewer-statistics (what the statistics of the
-# viewer file say), route6 (a folder with IPv6 routes, as route has those of IPv4),
+# agent-stalls (the installed agent does not answer), info-counts (what the viewer counts in the
+# recordings), route6 (a folder with IPv6 routes, as route has those of IPv4),
 # stays-away (the link stays cut when it is closed), losses (what a recorder does at a lost link,
 # see there), wrong-mark (part of the path of a recording whose mark is wrong), sudo-pty (sudo
 # gives its command a terminal of its own, see pty-sudo below; the file has the seconds it waits
 # before SIGKILL), txs-seconds, slow-back (the time service takes so many seconds to start),
 # gen-seconds (how long a schedule takes to make), sudo-lasts (so many seconds a typed password is
-# good for), agent-refuses, viewer-misses (a frame), cards-stay (as the capture set them): for the
-# packed capture agent, one-queue (a port whose card has no more), queues-stay (`ethtool -L` says
+# good for), agent-refuses, pcap-misses (a frame), no-note, cards-stay (as the capture set them):
+# for the packed capture agent, one-queue (a port whose card has no more), queues-stay (`ethtool -L` says
 # nothing and changes nothing), late-socket (the list of the packet sockets from the moment on when
 # the root part starts), no-reading (a port whose clock cannot be read), recorder-rights (CapEff of
 # the recorders), recorder-unseen (a port whose recorder is not in the list of the processes).
@@ -806,7 +806,7 @@ exec perl -e '
     sub link_lost {
         my $now = first($count);
         return if $now eq "" || $now == $lost;
-        end(1, "aborted: a loss of the link was found 29395651 ns after the read before, "
+        end(1, "aborted: a loss of the link was found 229395651 ns after the read before, "
             . "too late to mark it") if $what eq "late";
         end(1, "aborted: the driver restarted the port") if $what eq "other";
         add($output, "loss\n" x ($now - $lost)) if $what ne "hides";
@@ -905,7 +905,9 @@ if [ -f "$w/gen-seconds" ]; then
     log "gen_scenario $2"
     perl -e 'select(undef, undef, undef, $ARGV[0])' "$(cat "$w/gen-seconds")"
 fi
-for file in A.sch B.sch table.bin scope.pcapng; do echo "$2" >"$3/$2.$file"; done
+for file in .A.sch .B.sch -A.pcapng -B.pcapng .table.bin .capture.json; do
+    echo "$2" >"$3/$2$file"
+done
 STANDIN
 # The capture agent of the pack. Its `capture` does what the service does for it: it sets the cards,
 # runs the recorders and puts the cards back.
@@ -914,18 +916,32 @@ value() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$w/agent.toml"; }
 case $1 in
 --version) exec echo "softes664-scope 9.9.9" ;;
 info)
-    # Without a number for each network, and without statistics too, they are unknown.
+    # The capture of the recording FILE: the frames in each, no drops, or null for one that failed.
+    # A line REGEX PORT FRAMES DROPS of info-counts is for a file whose path matches.
     exec perl -e '
-        open(my $file, "<:raw", $ARGV[0]) or die;
-        local $/;
-        my $text = <$file>;
-        my $block = substr($text, -unpack("V", substr($text, -4)));
-        my ($type, $length, $pen, $kind) = unpack("V3 v", $block);
-        my $drops = "unknown";
-        if ($type == 0xBAD && $kind == 3 && unpack("v", substr($block, 40)) == 2) {
-            $drops = sprintf("A %d, B %d", unpack("Q<2", substr($block, 48)));
+        my ($world, $file, @ports) = @ARGV;
+        my $stem = $file =~ s/-[AB]\.pcapng$//r;
+        my @lines = -e "$world/info-counts" ? split(/\n/, `cat "$world/info-counts"`) : ();
+        my @all;
+        for my $net ("A", "B") {
+            my $port = shift(@ports);
+            my ($own) = grep { -f } "$stem-$net.pcapng", "$stem-$net.pcapng.failed" or die;
+            my ($frames, $drops) = (0, $own =~ /failed$/ ? "null" : 0);
+            open(my $in, "<:raw", $own) or die;
+            my $text = do { local $/; <$in> };
+            for (my $at = 0; $at < length($text);) {
+                my ($kind, $size) = unpack("V2", substr($text, $at, 8));
+                $frames++ if $kind == 6;
+                $at += $size;
+            }
+            for (map { [split] } @lines) {
+                ($frames, $drops) = @$_[2, 3] if $file =~ $_->[0] && $_->[1] eq $port;
+            }
+            push(@all, qq({\n      "iface": "$port",\n      "net": "$net",\n      "frames": $frames,)
+                . qq(\n      "drops": $drops\n    }));
         }
-        print "end system: card-check\ndrops: $drops\n";' "$2"
+        print qq({\n  "schema": 1,\n  "drops": [\n    ), join(",\n    ", @all), "\n  ]\n}\n";
+    ' "$w" "$3" $(value name)
     ;;
 status)
     alive "${3#unix://}" && exit 0
@@ -958,7 +974,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --host) socket=${2#unix://} ;;
     --table) table=$2 ;;
-    -o) stem=${2%.scope.pcapng} ;;
+    -o) stem=$2 ;;
     esac
     shift
 done
@@ -987,7 +1003,8 @@ for i in "${!ports[@]}"; do
     pids[i]=$!
     until [ -s "$stem-${nets[i]}.text" ]; do sleep 0.05; done
 done
-echo "started a.scope.pcapng; Ctrl-C stops" >&2
+capture=20260101T000000Z-card-check
+echo "started $capture; Ctrl-C stops" >&2
 until [ -n "$stop" ]; do sleep 0.05; done
 end=0 losses=()
 for pid in "${pids[@]}"; do kill -INT "$pid"; done
@@ -1008,16 +1025,14 @@ for i in "${!ports[@]}"; do
     take on "$w/sys/class/net/${ports[i]}/carrier"
     [ "$on" == 0 ] || { carrier "${ports[i]}" 0 && carrier "${ports[i]}" 1; }
 done
-echo "stopped a.scope.pcapng: 6 frames, 1 bytes, drops: some" >&2
-# The drops of a recorder that gave up are not known, and then none are written.
-[[ " ${codes[*]} " != *" 1 "* ]] && drops="0 0" || drops=
-if [ -f "$w/viewer-statistics" ]; then
-    # Lines REGEX WORDS: what a file whose path matches gets.
-    while read -r where words; do
-        [[ ! $stem =~ $where ]] || drops=$words
-    done <"$w/viewer-statistics"
-fi
-frames-files "$stem" "${losses[0]}" "${losses[1]:-0}" "$drops"
+drops=
+for i in "${!ports[@]}"; do
+    [ "${codes[i]}" -eq 0 ] && lost=0 || lost=unknown
+    drops="$drops, ${ports[i]} $lost"
+done
+echo "stopped $capture: 6 frames, 1 bytes, drops: ${drops#, }" >&2
+frames-files "$stem" "${losses[0]}" "${losses[1]:-0}"
+[ -f "$w/no-note" ] || echo '{"format": 1}' >"$stem.capture.json"
 for i in "${!ports[@]}"; do
     [ "${codes[i]}" -ne 0 ] || continue
     end=1
@@ -1025,18 +1040,16 @@ for i in "${!ports[@]}"; do
     mv "$stem-${nets[i]}.pcapng" "$stem-${nets[i]}.pcapng.failed"
 done
 echo "agent.toml sha256 0123"
-echo "cards put back"
+echo "cards put back 2026-01-01T00:00:00.000Z"
 log "capture ends $end"
 exit "$end"
 STANDIN
-# frames-files STEM LOSSES_A LOSSES_B DROPS: the files of a capture of 3 frames on each network, in
-# the forms of the real ones; the losses in a block of the recordings that card_check above looks
-# for. DROPS, for the statistics of the viewer file: two numbers, empty when they are not known,
-# `none` for a file without statistics.
+# frames-files STEM LOSSES_A LOSSES_B: the recordings and pcaps of a capture of 3 frames on each
+# network, in the forms of the real ones; the losses in a block of the recordings that card_check
+# above looks for.
 stand_in "$bin" frames-files <<'STANDIN'
 exec perl -e '
     my ($world, $stem, @losses) = @ARGV;
-    my $drops = pop @losses;
     sub block {
         my $size = length($_[1]) + 12;
         return pack("V2", $_[0], $size) . $_[1] . pack("V", $size);
@@ -1048,7 +1061,6 @@ exec perl -e '
     }
     my $head = block(0x0A0D0D0A, pack("V v2 V2", 0x1A2B3C4D, 1, 0, 0xFFFFFFFF, 0xFFFFFFFF));
     my $interface = block(1, pack("v2 V v2 C x3", 1, 0, 0, 9, 1, 9) . pack("v2", 0, 0));
-    my $scope = $head . block(0xBAD, padded("our own")) . $interface x 2;
     for my $n (0, 1) {
         my ($own, $pcap) = ($head . $interface, pack("V v2 V4", 0xA1B23C4D, 2, 4, 0, 0, 65535, 1));
         for my $i (0 .. 2) {
@@ -1056,19 +1068,12 @@ exec perl -e '
             my $packet = pack("V4", $stamp >> 32, $stamp & 0xFFFFFFFF, (length $data) x 2)
                 . padded($data);
             $own .= block(6, pack("V", 0) . $packet);
-            $scope .= block(6, pack("V", $n) . $packet)
-                unless $n + $i == 3 && -e "$world/viewer-misses";
+            next if $n + $i == 3 && -e "$world/pcap-misses";
             my $ns = $stamp % 1000000000;
             $pcap .= pack("V4", ($stamp - $ns) / 1000000000, $ns, (length $data) x 2) . $data;
         }
         $own .= block(0xBAD, padded("\n" . "loss\n" x $losses[$n]));
         write_to(("-A", "-B")[$n] . ".pcapng", $own);
         write_to(("-A", "-B")[$n] . ".pcap", $pcap);
-    }
-    # Tag, no flags, length and value: the frames, the drops, the time of the stop.
-    my $statistics = pack("V v2 (v2 V Q<2)", 0, 3, 0, 1, 0, 16, 3, 3);
-    $statistics .= pack("v2 V Q<2", 2, 0, 16, split(" ", $drops)) if $drops =~ /\d/;
-    $statistics .= pack("v2 V Q<", 3, 0, 8, 1767225601000000000);
-    $scope .= block(0xBAD, $statistics) if $drops ne "none";
-    write_to(".scope.pcapng", $scope);' "$w" "$@"
+    }' "$w" "$@"
 STANDIN

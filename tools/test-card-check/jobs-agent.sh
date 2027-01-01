@@ -69,9 +69,12 @@ job_agent() {
         '^systemctl start'
     check "agent: both recordings compared, the times too" eval \
         '[ "$(grep -cE "agent-10+/cap[01].pcapng .*--clocks" "$world/checks")" -eq 4 ]'
-    check "agent: recording, viewer file and pcap hold the same frames" eval \
+    check "agent: recording and pcap hold the same frames" eval \
         'result agent-100 "cap0: .* the same 3 frames" &&
             result agent-10 "cap1: .* the same 3 frames"'
+    check "agent: the viewer counts them, and no drops where a recorder gave up" eval \
+        'result agent-10 "counts cap0: frames 3, drops 0, cap1: frames 3, drops 0$" &&
+            result agent-link-down "counts cap0: frames 3, drops 0, cap1: frames 3, drops null$"'
     check "agent: the rights of the recorder and the times are noted" eval \
         'result agent-100 "recorder: CapEff 0000000000003000" && times_told'
     check "agent: the clock that is followed is watched, also with the link cut" \
@@ -83,31 +86,43 @@ job_agent() {
             [ "$(times_logged "^cable-switch close")" -ge 2 ]'
     check "agent: the summary has every step and its result" eval \
         '[ "$(grep -c "^  passed$" "$world/data/agent/summary.txt")" -eq 4 ]'
+    check "agent: passed: no recording, pcap or schedule stays, their SHA-256 do" eval \
+        '[ -z "$(large agent)" ] && [ ! -e "$world/data/schedules" ] && size_told &&
+            summed agent/agent-10 cap0.pcapng capture-A.pcapng capture-A.pcap &&
+            summed agent/agent-link-down capture-B.pcapng.failed &&
+            grep -q " CC-10/CC-10.table.bin" "$world/data/agent/schedules.sha256"'
     check "agent: the results of the earlier pack are untouched" eval '[ "$(kept)" == "$old" ]'
     conf_now
     check "conf with a new pack: the lines of the states of the earlier one" eval \
         '[ "$status" -eq 0 ] && [ "$(wc -l <"$tmp/conf")" -eq 2 ]'
-    : >"$world/viewer-misses"
+    : >"$world/pcap-misses"
     card_check agent
-    check "agent: a frame that the viewer file lacks: failed, named, put back" eval \
+    check "agent: a frame that the pcap lacks: failed, named, put back" eval \
         '[ "$status" -eq 1 ] && put_back &&
-            last_is "The new agent FAILED: agent-100 (cap1: * viewer file*" &&
+            last_is "The new agent FAILED: agent-100 (cap1: * the pcap 2 frames*" &&
             [ -d "$world/data/agent.1" ]'
+    # The pcap lacks it in all three captures.
+    check "agent: the steps that failed keep their files, the probe and agent.1 have none" eval \
+        '[ -s "$world/data/agent/agent-100/capture-B.pcap" ] &&
+            [ -s "$world/data/agent/agent-10/cap1.pcapng" ] &&
+            [ -f "$world/data/agent/probe/passed" ] && [ -z "$(large agent/probe agent.1)" ]'
 }
 
-job_agent_statistics() {
+job_agent_counts() {
     new_world
-    # The frames are whole in all of them.
-    printf '%s\n' "agent-100/ none" "agent-10/ 0 2" "agent-link-down/ 0 0" \
-        >"$world/viewer-statistics"
+    # Recordings and pcaps are whole in all of them.
+    printf '%s\n' "agent-100/ cap1 2 0" "agent-10/ cap1 3 2" "agent-link-down/ cap1 3 0" \
+        >"$world/info-counts"
+    : >"$world/no-note"
     card_check agent
-    check "agent: a viewer file without its statistics: failed, named" eval \
-        '[ "$status" -eq 1 ] && put_back &&
-            last_is "The new agent FAILED: agent-100 (the viewer file: * without its statistics*"'
-    check "agent: a viewer file with drops: failed, the numbers named" \
-        last_is "*agent-10 (the viewer file: *drops 0 2*"
+    check "agent: no note: failed, named" eval '[ "$status" -eq 1 ] && put_back &&
+        last_is "The new agent FAILED: agent-100 (there is no note of the agent*"'
+    check "agent: the viewer counts a frame less: failed, the numbers named" \
+        last_is "*the viewer counts *cap1: frames 2, drops 0, not *cap1: frames 3, drops 0)*"
+    check "agent: the viewer counts drops: failed, the numbers named" \
+        last_is "*agent-10 (*the viewer counts *cap1: frames 3, drops 2, not *"
     check "agent: the link cut, and no word that drops are not known: failed" \
-        last_is "*agent-link-down (the viewer file: *drops 0 0*unknown*"
+        last_is "*agent-link-down (*cap1: frames 3, drops 0, not *cap1: frames 3, drops null*"
 }
 
 job_agent_rights() {
@@ -205,21 +220,13 @@ frames() {
         frames_of "$@"
     )
 }
-# statistics FILE: what the script reads at its end.
-statistics() {
-    (
-        config=/dev/null
-        # shellcheck source=tools/card-check/agent.sh
-        . "$root/tools/card-check/agent.sh"
-        statistics_of "$@"
-    )
-}
 job_agent_files() {
     local file=$tmp/f
-    frames-files "$file" 0 0 "0 0" >/dev/null
+    frames-files "$file" 0 0 >/dev/null
     check "agent: the frames of a file: number and sum, by interface" eval \
-        '[ "$(frames "$file.scope.pcapng" 0)" == "$(frames "$file-A.pcap" 0)" ] &&
-            [ "$(frames "$file.scope.pcapng" 1)" == "$(frames "$file-B.pcapng" 0)" ] &&
+        '[ "$(frames "$file-A.pcapng" 0)" == "$(frames "$file-A.pcap" 0)" ] &&
+            [ "$(frames "$file-B.pcapng" 0)" == "$(frames "$file-B.pcap" 0)" ] &&
+            [[ $(frames "$file-A.pcapng" 1) == "0 frames "* ]] &&
             [ "$(frames "$file-A.pcap" 0)" != "$(frames "$file-B.pcap" 0)" ] &&
             [[ $(frames "$file-A.pcap" 0) == "3 frames "* ]]'
     # A stamp is in bytes 24 to 31, the first byte of the frame is byte 40.
@@ -227,36 +234,26 @@ job_agent_files() {
         perl -e 'my ($file, $at) = @ARGV; open(my $f, "+<", $file) or die; binmode($f);
             seek($f, $at, 0); print $f "\x07"' "$file-A.pcap" "$at"
         check "agent: a file that differs in byte $at has another sum" eval \
-            '[ "$(frames "$file.scope.pcapng" 0)" != "$(frames "$file-A.pcap" 0)" ]'
-        frames-files "$file" 0 0 "0 0" >/dev/null
+            '[ "$(frames "$file-A.pcapng" 0)" != "$(frames "$file-A.pcap" 0)" ]'
+        frames-files "$file" 0 0 >/dev/null
     done
     check "agent: a file of another kind is refused" eval \
         '! frames "$here/ports.toml" 0 2>/dev/null'
     # The last frame, the last block without its second length, the head of a frame.
     for at in "-A.pcap 3" "-A.pcapng 4" "-B.pcap 25"; do
-        frames-files "$file" 0 0 "0 0" >/dev/null
+        frames-files "$file" 0 0 >/dev/null
         perl -e 'truncate($ARGV[0], (-s $ARGV[0]) - $ARGV[1]) or die' "$file${at% *}" "${at#* }"
         check "agent: a file that is cut (${at% *}, ${at#* } bytes): refused, the reason said" \
             eval '! frames "$file${at% *}" 0 2>&1 | grep "sha256\|frames [0-9a-f]" &&
                 [[ $(frames "$file${at% *}" 0 2>&1) == "it is cut after "* ]] &&
                 ! frames "$file${at% *}" 0 2>/dev/null'
     done
-    frames-files "$file" 0 0 "0 0" >/dev/null
+    frames-files "$file" 0 0 >/dev/null
     wanted=$(frames "$file-A.pcapng" 0)
     printf '\006\000\000\000\100' >>"$file-A.pcapng"
     check "agent: the recording of a recorder that gave up may end within a block" eval \
         '[ "$(frames "$file-A.pcapng" 0 1)" == "$wanted" ] &&
             ! frames "$file-A.pcapng" 0 2>/dev/null'
-    for drops in "0 0" "3 0" "" none; do
-        frames-files "$file" 0 0 "$drops"
-        case $drops in
-        none) wanted="it ends without its statistics" ;;
-        *) wanted="frames 3 3, drops ${drops:-unknown}" ;;
-        esac
-        check "agent: the statistics of a viewer file (${drops:-drops not known})" eval \
-            '[ "$(statistics "$file.scope.pcapng" 2>&1)" == "$wanted" ]'
-    done
-    check "agent: a pcap has no statistics" eval '! statistics "$file-A.pcap" 2>/dev/null'
     # Files that nobody can read are not the same.
     (
         config=/dev/null dir=$tmp/nowhere record=(cap0) rec_status=(0)
@@ -268,6 +265,6 @@ job_agent_files() {
         tell() { echo "told $1"; }
         same_frames 0
     ) >"$tmp/same" 2>&1 || true
-    check "agent: three files that cannot be read do not hold the same frames" eval \
+    check "agent: files that cannot be read do not hold the same frames" eval \
         'grep -q "^fault cap0: " "$tmp/same" && ! grep -q "^told" "$tmp/same"'
 }

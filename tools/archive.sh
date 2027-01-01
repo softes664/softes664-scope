@@ -28,9 +28,13 @@
 #   softes664-capture-agent      the capture recorder
 #   capture-recorder.conf        its configuration file, from packaging/
 #   agent.example.toml           packaging/agent.toml, under a name that replaces no agent.toml
-#   softes664-scope-agent.service   the systemd unit, from packaging/
+#   softes664-scope-agent.service   the agent's systemd unit, from packaging/
+#   softes664-traffic-sender     the traffic sender
+#   softes664-traffic-sender.socket, softes664-traffic-sender@.service   its systemd units
+#   install-traffic-sender.sh    installs the sender with its units; the three from packaging/
+#   scope-traffic                the traffic generator, which makes the files the sender sends
 #
-# The version is that of softes664-scope; the analyzer and the recorder have versions of their own.
+# The version is that of softes664-scope; the other programs have versions of their own.
 # Prints the archive's path.
 #
 # Needs the target installed in the toolchain (rustup target add), cargo-about, and for the musl
@@ -96,6 +100,8 @@ if [ "$target" = x86_64-unknown-linux-musl ]; then
     binary=$(tools/build-agent.sh)
     analyzer=$(tools/build-agent.sh scope-analyze)
     recorder=$(tools/build-agent.sh softes664-capture-agent)
+    sender=$(tools/build-agent.sh softes664-traffic-sender)
+    generator=$(tools/build-agent.sh scope-traffic)
 else
     cargo build --release --locked --target "$target" -p softes664-scope >&2
     target_dir=$(cargo metadata --format-version 1 --no-deps --locked |
@@ -105,6 +111,8 @@ else
         --manifest-path crates/scope-analyze/Cargo.toml --target-dir target/analyzer >&2
     analyzer=target/analyzer/$target/release/scope-analyze
     recorder=
+    sender=
+    generator=
 fi
 
 name=softes664-scope-$version-$platform
@@ -118,6 +126,10 @@ if [ -n "$recorder" ]; then
     install -m 755 "$recorder" "$dir/softes664-capture-agent"
     install -m 644 packaging/capture-recorder.conf packaging/softes664-scope-agent.service "$dir/"
     install -m 644 packaging/agent.toml "$dir/agent.example.toml"
+    install -m 755 "$sender" "$dir/softes664-traffic-sender"
+    install -m 755 "$generator" "$dir/scope-traffic"
+    install -m 755 packaging/install-traffic-sender.sh "$dir/"
+    install -m 644 packaging/softes664-traffic-sender.socket packaging/softes664-traffic-sender@.service "$dir/"
 fi
 install -m 644 tools/archive-readme.txt "$dir/README.txt"
 for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md; do

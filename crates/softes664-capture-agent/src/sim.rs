@@ -32,8 +32,8 @@ use crate::ethtool::Request;
 use crate::request::Mode;
 use crate::sysfs::Steering;
 use crate::system::{
-    CLOCK_SAMPLES, CardRead, ClockSample, Driver, Frame, LinkRead, LinkState, PciIds, Setting,
-    System,
+    BootId, CLOCK_SAMPLES, CardRead, ClockSample, Driver, Frame, LinkRead, LinkState, PciIds,
+    Setting, System,
 };
 
 /// A millisecond.
@@ -47,6 +47,8 @@ const RESTART_NS: u64 = 11 * MS;
 const CUT_SEEN_NS: u64 = 2 * MS;
 /// `CLOCK_MONOTONIC_RAW` when the clock of the program begins.
 const RAW_BEGIN_NS: u64 = 5_000_000 * MS;
+/// The boot id of the host, made up.
+pub(crate) const BOOT_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 /// The time of the system then.
 pub(crate) const SYSTEM_BEGIN_NS: i64 = 1_780_000_000_000_000_000;
 
@@ -60,6 +62,7 @@ pub(crate) enum Call {
     Driver,
     OsRelease,
     KernelRelease,
+    BootId,
     IsRight(Setting),
     Correct(Setting),
     SetStampFilterAll,
@@ -71,6 +74,7 @@ pub(crate) enum Call {
     IgnoreOutgoing,
     Bind,
     StopRequested,
+    RawNs,
     Ready,
     Release(usize),
     Wait(u32),
@@ -141,6 +145,10 @@ pub(crate) enum Event {
     Stop,
     /// A frame arrives whole at the card, with its tag, without its FCS.
     Frame(Vec<u8>),
+    /// The same, but the socket gets it so many ns later than the card gives it its stamp.
+    Late(Vec<u8>, u64),
+    /// See [`Event::Late`]: the socket gets the frame, whose stamp of the card is this.
+    Handed(Vec<u8>, Option<u64>),
     /// The host itself sends a frame on the interface.
     OwnFrame(Vec<u8>),
     /// The card counts frames instead of delivering them.
@@ -172,7 +180,7 @@ pub(crate) enum Event {
     Change(fn(&mut Host)),
 }
 
-/// A time in which the system does not let the program run.
+/// A time in which the system does not let the program run, or in which a lock is held.
 #[derive(Debug, Clone, Copy)]
 struct Hold {
     begin_ns: u64,
@@ -198,6 +206,8 @@ pub(crate) struct Host {
     /// The events added so far.
     events: usize,
     holds: Vec<Hold>,
+    /// The times in which another program holds the lock of the kernel, see [`Host::lock_wait_ns`].
+    locks: Vec<Hold>,
     /// The call, how many of its kind go well before it, and what goes wrong then, once.
     troubles: Vec<(Call, usize, Trouble)>,
     /// What cannot be read.
@@ -214,6 +224,8 @@ pub(crate) struct Host {
     pub(crate) lock_wait_ns: LockWait,
     /// Whether the stop request has come.
     pub(crate) stop: bool,
+    /// Whether the program knows of it: a signal that is read ends no later wait.
+    stop_told: bool,
 
     /// Whether the interface exists.
     pub(crate) exists: bool,
@@ -228,6 +240,8 @@ pub(crate) struct Host {
     pub(crate) virtual_functions: u32,
     pub(crate) os_release: Vec<u8>,
     pub(crate) kernel_release: String,
+    /// What the file of the boot id holds.
+    pub(crate) boot_id: &'static str,
     /// `rps_cpus` and `rps_flow_cnt` of each receive queue.
     pub(crate) steering: Vec<[u32; 2]>,
     /// `net.core.rps_default_mask`, the `rps_cpus` of a new queue.
@@ -284,12 +298,14 @@ impl Host {
             script: BTreeMap::new(),
             events: 0,
             holds: Vec::new(),
+            locks: Vec::new(),
             troubles: Vec::new(),
             unreadable: None,
             asked: Vec::new(),
             held_after: None,
             lock_wait_ns: |_, _| 0,
             stop: false,
+            stop_told: false,
             exists: true,
             index: 7,
             up: true,
@@ -302,6 +318,7 @@ impl Host {
             virtual_functions: 0,
             os_release: b"NAME=\"Test Linux\"\nVERSION=\"26.04 LTS\"\n".to_vec(),
             kernel_release: "7.0.0-5-generic".to_owned(),
+            boot_id: BOOT_ID,
             steering: vec![[0, 0]],
             new_queue_cpus: 0,
             net_admin: true,
@@ -333,6 +350,12 @@ impl Host {
     /// Holds the program from `begin_ns` on for `ns`.
     pub(crate) fn hold(&mut self, begin_ns: u64, ns: u64) {
         self.holds.push(Hold { begin_ns, ns });
+    }
+
+    /// Lets another program hold the lock of the kernel from `begin_ns` on for `ns`: whatever needs
+    /// it meanwhile waits until the end, as at the restart of another port (`igb_reset_task`).
+    pub(crate) fn lock(&mut self, begin_ns: u64, ns: u64) {
+        self.locks.push(Hold { begin_ns, ns });
     }
 
     /// Lets `trouble` befall the call `call` after `before` of its kind; a number in `call` does
@@ -393,8 +416,17 @@ impl Host {
     fn happen(&mut self, event: Event) {
         match event {
             Event::Stop => self.stop = true,
-            Event::Frame(bytes) => self.arrive(&bytes, false),
-            Event::OwnFrame(bytes) => self.arrive(&bytes, true),
+            Event::Frame(bytes) if self.card.link => {
+                self.arrive(&bytes, false, self.card_stamp_ns());
+            }
+            Event::Late(bytes, ns) if self.card.link => {
+                let stamp_ns = self.card_stamp_ns();
+                self.at(self.now_ns + ns, Event::Handed(bytes, stamp_ns));
+            }
+            Event::Handed(bytes, stamp_ns) => self.arrive(&bytes, false, stamp_ns),
+            // The card gives a stamp only to a frame it receives.
+            Event::OwnFrame(bytes) if self.card.link => self.arrive(&bytes, true, None),
+            Event::Frame(_) | Event::Late(..) | Event::OwnFrame(_) => {}
             Event::Counted(counts) => self.card.waiting.add(counts),
             Event::Cut => {
                 self.cable = false;
@@ -447,18 +479,19 @@ impl Host {
         self.at(self.now_ns + self.link_up_ns, Event::LinkUp);
     }
 
+    /// The stamp that the card gives a frame now.
+    fn card_stamp_ns(&self) -> Option<u64> {
+        (self.card.filter == FILTER_ALL).then(|| self.card.clock.at(self.now_ns).cast_unsigned())
+    }
+
     /// A frame passes the interface, sent by the host itself or not.
-    fn arrive(&mut self, bytes: &[u8], outgoing: bool) {
+    fn arrive(&mut self, bytes: &[u8], outgoing: bool, card_stamp_ns: Option<u64>) {
         let state = socket::Moment {
-            // The card gives a stamp only to a frame it receives.
-            card_stamp_ns: (!outgoing && self.card.filter == FILTER_ALL)
-                .then(|| self.card.clock.at(self.now_ns).cast_unsigned()),
+            card_stamp_ns,
             system_time_ns: self.system_time_ns().cast_unsigned(),
             now_ns: self.now_ns,
         };
-        if let Some(socket) = &mut self.socket
-            && self.card.link
-        {
+        if let Some(socket) = &mut self.socket {
             socket.arrive(bytes, outgoing, &state);
         }
     }
@@ -503,6 +536,12 @@ impl Host {
     fn wait_for_lock(&mut self, call: Call) {
         let ns = (self.lock_wait_ns)(self, call);
         self.pass(ns);
+        let held = self
+            .locks
+            .iter()
+            .filter(|lock| lock.begin_ns <= self.now_ns);
+        let free_ns = held.map(|lock| lock.begin_ns + lock.ns).max();
+        self.pass(free_ns.unwrap_or(0).saturating_sub(self.now_ns));
     }
 
     /// The driver's answer to `request`, a part of the call `call`.
@@ -674,17 +713,23 @@ impl Access for Answers {
         } else {
             1_000
         };
-        Ok(std::array::from_fn(|_| {
+        let mut is_none = false;
+        let samples = std::array::from_fn(|_| {
             let host_before_ns = RAW_BEGIN_NS + host.now_ns;
             host.pass(half_ns);
             let card_ns = host.card.clock.at(host.now_ns);
             host.pass(half_ns);
+            is_none |= card_ns < 0;
             ClockSample {
                 host_before_ns,
-                card_ns,
+                card_ns: card_ns.max(0).cast_unsigned(),
                 host_after_ns: RAW_BEGIN_NS + host.now_ns,
             }
-        }))
+        });
+        if is_none {
+            return Err(failure(call, "a clock of the card below 0"));
+        }
+        Ok(samples)
     }
 }
 
@@ -725,6 +770,11 @@ impl System for Sim {
         self.host.borrow().now_ns
     }
 
+    fn raw_ns(&mut self) -> Result<u64, OsError> {
+        self.call(Call::RawNs)?;
+        Ok(RAW_BEGIN_NS + self.host.borrow().now_ns)
+    }
+
     fn sleep_ns(&mut self, ns: u64) {
         let mut host = self.host.borrow_mut();
         host.sure(Call::Sleep(ns));
@@ -757,6 +807,12 @@ impl System for Sim {
     fn kernel_release(&mut self) -> Result<String, OsError> {
         self.call(Call::KernelRelease)?;
         Ok(self.host.borrow().kernel_release.clone())
+    }
+
+    fn boot_id(&mut self) -> Result<BootId, OsError> {
+        self.call(Call::BootId)?;
+        let text = self.host.borrow().boot_id;
+        BootId::decode(text).ok_or_else(|| failure(Call::BootId, text))
     }
 
     fn is_right(&mut self, setting: Setting) -> Result<bool, OsError> {
@@ -827,7 +883,9 @@ impl System for Sim {
 
     fn stop_requested(&mut self) -> Result<bool, OsError> {
         self.call(Call::StopRequested)?;
-        Ok(self.host.borrow().stop)
+        let mut host = self.host.borrow_mut();
+        host.stop_told = host.stop;
+        Ok(host.stop)
     }
 
     fn ready(&mut self) -> usize {
@@ -854,7 +912,10 @@ impl System for Sim {
         self.call(call)?;
         let mut host = self.host.borrow_mut();
         let until_ns = host.now_ns + u64::from(ms) * MS;
-        while host.now_ns < until_ns && !host.stop && !host.socket().is_readable() {
+        while host.now_ns < until_ns
+            && (!host.stop || host.stop_told)
+            && !host.socket().is_readable()
+        {
             let next_ns = host.next_event_ns().unwrap_or(until_ns).min(until_ns);
             let ns = next_ns - host.now_ns;
             host.pass(ns);

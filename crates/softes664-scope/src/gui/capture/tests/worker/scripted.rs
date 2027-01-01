@@ -5,7 +5,6 @@
 
 use super::super::live::copies;
 use super::*;
-use crate::gui::capture::worker::discard_copied;
 
 #[test]
 fn a_stop_answered_no_capture_runs_asks_the_status() {
@@ -15,20 +14,18 @@ fn a_stop_answered_no_capture_runs_asks_the_status() {
     script.extend([
         status(Some(cap0_running(10, 1, &[])), None),
         ("stop", line(&Event::error("stop", "no capture runs"))),
-        status(None, Some((FILE, done(4)))),
+        status(None, Some(done(4))),
         released(),
     ]);
-    script.extend(fetched(b"file"));
+    script.extend(fetched());
     let expected = names(&script);
     let peer = scripted(tmp.path(), script);
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(FILE);
-    assert_copied(&mut m, &dest);
-    assert_eq!(fs::read(dest).unwrap(), b"file");
-    assert_eq!(m.frames["cap0"], 7);
+    assert_here(tmp.path(), &mut m);
+    assert_eq!(m.frames["cap0"], Some(7));
     assert_eq!(peer.join().unwrap(), expected);
 }
 
@@ -48,10 +45,10 @@ fn a_started_capture_is_fetched_after_a_refused_stop() {
         status(Some(cap0_running(10, 1, &[])), None),
         stop_refused(),
         status(Some(cap0_running(20, 2, &[])), None),
-        status(None, Some((FILE, done(4)))),
+        status(None, Some(done(4))),
         released(),
     ]);
-    script.extend(fetched(b"file"));
+    script.extend(fetched());
     let expected = names(&script);
     let peer = scripted(tmp.path(), script);
     let (w, mut m) = connect(tmp.path());
@@ -65,9 +62,7 @@ fn a_started_capture_is_fetched_after_a_refused_stop() {
     ];
     assert_eq!(texts_of(&m.refusal), why);
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(FILE);
-    assert_copied(&mut m, &dest);
-    assert_eq!(fs::read(dest).unwrap(), b"file");
+    assert_here(tmp.path(), &mut m);
     assert_eq!(m.refusal, []);
     assert_eq!(peer.join().unwrap(), expected);
 }
@@ -97,18 +92,19 @@ fn a_failed_status_after_a_refused_stop_is_a_lost_connection() {
     }
 }
 
-/// How a started capture ended is no longer known: it is fetched with the size `files` lists.
+/// How a started capture ended is no longer known: the recordings that `files`
+/// lists are fetched.
 #[test]
 fn a_started_capture_is_fetched_when_last_is_of_another_file() {
     let tmp = tempfile::tempdir().unwrap();
     let mut script = greeting(None);
     script.extend(started());
-    script.extend([
-        status(None, Some(("other.scope.pcapng", done(9)))),
-        released(),
-        files(&[FILE]),
-    ]);
-    script.extend(fetched(b"file"));
+    let other = Finished {
+        capture: "other".into(),
+        ..done(9)
+    };
+    script.extend([status(None, Some(other)), released(), files(&[RECORDING])]);
+    script.extend(fetched());
     let expected = names(&script);
     let peer = scripted(tmp.path(), script);
     let (w, mut m) = connect(tmp.path());
@@ -123,6 +119,45 @@ fn a_started_capture_is_fetched_when_last_is_of_another_file() {
     assert_eq!(peer.join().unwrap(), expected);
 }
 
+/// A start that failed after its cards were set, because of a port or not: a card that was not put back
+/// has its own lines behind the reason.
+#[test]
+fn a_card_left_by_a_failed_start_has_its_own_lines() {
+    let port = RefusedPort {
+        port: "cap0".into(),
+        gone: false,
+    };
+    let of_the_port = [
+        "The capture was not started: the recorder refused Channel A.",
+        "The disk is full.",
+    ];
+    let untick = "Fix it on the capture machine, then connect again.";
+    for (refused, why, after) in [
+        (None, &["The disk is full."][..], &[][..]),
+        (Some(port), &of_the_port, &[untick]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = Event::Error {
+            cmd: "start".into(),
+            msg: "the disk is full".into(),
+            refused,
+            cards: without_card().cards,
+        };
+        let mut script = [greeting(None), vec![held("reserve")]].concat();
+        script.extend([("start", line(&error)), released()]);
+        let expected = names(&script);
+        let peer = scripted(tmp.path(), script);
+        let (w, mut m) = connect(tmp.path());
+        m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
+        w.send(m.start().unwrap());
+        until(&w, &mut m, |m| m.phase != Phase::Starting);
+        let lines = [why, &CARD_LEFT, after].concat();
+        assert_eq!(texts_of(&m.under_button()), lines);
+        disconnect(&w, &mut m);
+        assert_eq!(peer.join().unwrap(), expected);
+    }
+}
+
 /// Cancel while a kept file is copied: the agent keeps it, and the card is not forgotten.
 #[test]
 fn cancel_of_a_kept_files_copy_says_both() {
@@ -130,11 +165,10 @@ fn cancel_of_a_kept_files_copy_says_both() {
     let mut script = greeting(Some(cap0_running(10, 1, &[])));
     script.extend([
         status(Some(cap0_running(10, 1, &[])), None),
-        ("stop", line(&Event::error("stop", "a card"))),
-        status(None, Some((FILE, failed(true)))),
+        ("stop", line(&Event::Stopped(Box::new(without_card())))),
         released(),
-        half(),
     ]);
+    script.extend(copying(half()));
     let expected = names(&script);
     let peer = scripted(tmp.path(), script);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -158,58 +192,27 @@ fn cancel_of_a_kept_files_copy_says_both() {
     assert_eq!(told(&m), lines);
     assert_eq!((m.take_opened(), &m.phase), (None, &Phase::Idle));
     assert_eq!(m.back().own, None, "given up");
-    assert_eq!(copies(tmp.path()), [0; 0], "nothing half copied stays");
+    assert_eq!(here(tmp.path()), [""; 0], "nothing half copied stays");
     assert_eq!(peer.join().unwrap(), expected, "no delete");
 }
 
-/// A file that was not finished is not asked for.
+/// The agent says that no port has a recording: nothing is asked for.
 #[test]
-fn a_file_that_was_not_kept_is_not_fetched() {
+fn a_capture_without_a_recording_is_over() {
     let tmp = tempfile::tempdir().unwrap();
     let mut script = greeting(None);
     script.extend(started());
-    script.extend([status(None, Some((FILE, failed(false)))), released()]);
+    script.extend([status(None, Some(nothing_recorded())), released()]);
     let expected = names(&script);
     let peer = scripted(tmp.path(), script);
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
     until_ended(&w, &mut m);
-    let why = format!("finishing {FILE}: no space left on device.");
-    assert_eq!(told(&m), ["The capture failed.", &why]);
+    assert_eq!(told(&m), NOT_RECORDED);
     assert_eq!(m.back().own, None, "there is nothing to fetch");
     assert_eq!(peer.join().unwrap(), expected);
     assert_eq!(m.take_opened(), None);
-    assert!(!tmp.path().join("mac").exists());
-}
-
-#[test]
-fn a_started_capture_whose_file_is_gone_says_so() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut script = greeting(None);
-    script.extend(started());
-    let gone = line(&Event::error("fetch", proto::no_such_file(FILE)));
-    script.extend([status(None, None), released(), files(&[]), ("fetch", gone)]);
-    let peer = scripted(tmp.path(), script);
-    let (w, mut m) = connect(tmp.path());
-    start(&w, &mut m);
-    until_ended(&w, &mut m);
-    assert!(said(&m).contains("no longer on"), "{}", said(&m));
-    assert_eq!(m.back().own, None);
-    peer.join().unwrap();
-}
-
-/// Cancel that comes when the copy is already in place: the agent keeps its file too.
-#[test]
-fn a_copied_file_is_deleted_unless_cancelled() {
-    for (cancelled, commands) in [(true, &["hello"][..]), (false, &["hello", "delete"])] {
-        let tmp = tempfile::tempdir().unwrap();
-        let deleted = line(&Event::Deleted { file: FILE.into() });
-        let peer = scripted(tmp.path(), vec![("delete", deleted)]);
-        let mut s = other_client(tmp.path());
-        discard_copied(&mut s, FILE, &AtomicBool::new(cancelled));
-        drop(s);
-        assert_eq!(peer.join().unwrap(), commands);
-    }
+    assert_eq!(here(tmp.path()), KEPT);
 }
 
 /// The viewer quits: the session is closed, with its ssh, before the process ends.

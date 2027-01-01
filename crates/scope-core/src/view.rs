@@ -74,7 +74,8 @@ impl ViewWindow {
         }
         let dt = (f64::from(dx_px) * self.span_ns as f64 / f64::from(width_px)).round() as i64;
         Self {
-            v0_ns: self.v0_ns - dt,
+            // the times of a damaged capture can fill most of the range of `i64`
+            v0_ns: self.v0_ns.saturating_sub(dt),
             span_ns: self.span_ns,
         }
         .clamped(run)
@@ -292,6 +293,14 @@ mod tests {
         let w = win(1_000, 1_000_000);
         assert_eq!(w.pan(1e6, W, RUN).v0_ns, 0);
         assert_eq!(w.pan(-1e9, W, RUN).v0_ns, RUN.1 - 1_000_000);
+    }
+
+    #[test]
+    fn pan_in_a_run_of_absurd_length_stays_in_it() {
+        const FAR: i64 = 6_000_000_000_000_000_000;
+        let (w, run) = (win(FAR / 2, FAR / 2), (0, FAR));
+        assert_eq!(w.pan(-4.0 * W, W, run), w);
+        assert_eq!(w.pan(4.0 * W, W, run), win(0, FAR / 2));
     }
 
     #[test]

@@ -47,7 +47,7 @@ fn the_time_counts_from_the_question_and_only_when_the_answer_shows_the_capture(
     let (w, mut m) = connect(tmp.path());
     m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
     w.send(m.start().unwrap());
-    let mut first = until(&w, &mut m, |m| m.frames.get("cap0") == Some(&7));
+    let mut first = until(&w, &mut m, |m| m.frames.get("cap0") == Some(&Some(7)));
     w.send(Job::Links);
     first.extend(until_ended(&w, &mut m));
     let again = |m: &mut Machine| {

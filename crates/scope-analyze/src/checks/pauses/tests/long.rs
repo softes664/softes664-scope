@@ -17,14 +17,17 @@ use std::path::Path;
 
 use scope_decode::table;
 
+use super::super::reach::{Reach, over_pauses};
 use super::super::schedule::tx_entries;
-use super::super::search::REMEMBERED_BYTES;
+use super::super::search::{REMEMBERED_BYTES, Remembered};
+use super::super::segments::segments;
 use super::super::{Pauses, PlacedFrame, Placement, Seen, Tolerances, place, seen};
-use super::kit::{bench, counted, every_ms, fast_clock, sent, single, stamped};
+use super::doubt::in_steps;
+use super::kit::{bench, counted, doubt_of, every_ms, fast_clock, sent, single, stamped};
 use super::*;
 use crate::checks::board;
 use crate::checks::testkit::{self, Rec};
-use crate::cli::Net;
+use crate::cli::{Net, Role};
 use crate::{inputs, run};
 
 /// How late a frame of these captures is at most, ns: J of [`bench`].
@@ -70,22 +73,28 @@ const SEGMENT: u64 = 9900;
 /// 10^6 frames on the entries of `schedule` from the fourth on, with 100 pauses of up to nearly an
 /// hour, and the sizes of these.
 fn hundred_pauses(schedule: &Schedule) -> (Vec<Seen>, Vec<u64>) {
+    let (frames, sizes) = hundred_pauses_of(schedule, SEGMENT);
+    assert_eq!(frames.len(), 1_000_000);
+    (frames, sizes)
+}
+
+/// Such a capture with `segment` frames in a segment.
+fn hundred_pauses_of(schedule: &Schedule, segment: u64) -> (Vec<Seen>, Vec<u64>) {
     let sizes: Vec<u64> = (1..=100).map(|j| j * j * 523 % 5_000_000).collect();
-    let mut runs = vec![(3, 3 + SEGMENT)];
+    let mut runs = vec![(3, 3 + segment)];
     for size in &sizes {
         let first = runs.last().unwrap().1 + size;
-        runs.push((first, first + SEGMENT));
+        runs.push((first, first + segment));
     }
     runs.last_mut().unwrap().1 += 100;
     let mut frames = sent(schedule, &runs);
-    assert_eq!(frames.len(), 1_000_000);
     delay(&mut frames);
     (frames, sizes)
 }
 
 /// The placement of `frames`, its time printed under the name `what`.
 fn placed(what: &str, schedule: Schedule, frames: &[Seen]) -> Pauses {
-    match timed(what, || place(schedule, frames, &bench())) {
+    match timed(what, || place(schedule, frames, &bench(), None)) {
         Ok(Placement::Placed(pauses)) => pauses,
         other => panic!("{what}: {:?}", other.err()),
     }
@@ -247,17 +256,17 @@ fn ordinary() -> Vec<Rec> {
 fn failing_run(what: &str, recs: &[Rec], pause: usize) -> (Pauses, Vec<usize>) {
     let file = testkit::marked_file(recs, &[(pause, 1)]);
     let table = table::decode(TX100_TABLE).unwrap().table;
-    let capture = inputs::capture(&file, &table).unwrap();
+    let capture = inputs::capture(&file, Role::Capture, &table).unwrap();
     let limits = inputs::limits(&table, Net::A, &capture.setup).unwrap();
     let frames = seen(&capture, &board::select(&table, &capture, Net::A));
-    let schedule = Schedule::new(tx_entries(&table));
+    let schedule = Schedule::new(tx_entries(&table, Net::A));
     let what = format!(
         "{what}, {} frames, {} entries",
         frames.len(),
         schedule.len()
     );
     let tolerances = Tolerances::of(&limits, &capture.setup);
-    let found = timed(&what, || place(schedule, &frames, &tolerances));
+    let found = timed(&what, || place(schedule, &frames, &tolerances, None));
     let Ok(Placement::Placed(found)) = found else {
         panic!("{what}: {:?}", found.err());
     };
@@ -341,6 +350,75 @@ fn a_fast_clock_with_300_pauses() {
     without_a_fit("fast clock, 300 pauses", &every_ms(), &capture);
 }
 
+/// How far `frames` fit over their pauses; prints the time and the regions searched.
+fn how_far(
+    what: &str,
+    schedule: &Schedule,
+    frames: &[Seen],
+    tolerances: &Tolerances,
+) -> (usize, u64) {
+    let mut remembered = Remembered::new(REMEMBERED_BYTES);
+    let cut = segments(frames);
+    let search = || over_pauses(schedule, &cut, tolerances, &mut remembered);
+    let found = timed(what, search);
+    let (regions, bytes) = (remembered.counts.searched, remembered.bytes);
+    eprintln!("{what}: {regions} regions searched, {bytes} bytes remembered");
+    let Some(Reach::Below(first)) = found else {
+        panic!("{what}: {found:?}");
+    };
+    (first, regions)
+}
+
+/// Verifies TOR-TXCAP-150: 100 pauses, segments of `segment` frames and one missing in the middle
+/// of the last one. The next frame is the first that fits nowhere: it lies on another entry than
+/// its own, 500 us or more from it.
+fn a_frame_missing_behind_a_hundred_pauses(segment: u64) {
+    let schedule = two_hundred();
+    let (mut frames, _) = hundred_pauses_of(&schedule, segment);
+    let missing = usize::try_from(100 * segment + segment / 2).unwrap();
+    assert_eq!(frames.remove(missing).losses_before, 0);
+    let what = format!(
+        "{} frames, 100 pauses, one frame missing at the end",
+        frames.len()
+    );
+    let (first, regions) = how_far(&what, &schedule, &frames, &bench());
+    assert_eq!(first, missing);
+    assert!(regions >= 100, "{regions}");
+}
+
+/// Verifies TOR-TXCAP-150: the capture of [`fast_clock`] with so many pauses, the last frame of no
+/// VL. All regions up to the last pause are searched, where the search of the run ends at once. To
+/// be compared with the time of [`a_fast_clock_with_300_pauses`]: twice that at most.
+fn a_wrong_end_behind_many_pauses_of_a_fast_clock(pauses: usize) {
+    let (mut frames, tolerances) = fast_clock(pauses, 0);
+    frames.last_mut().unwrap().vl = None;
+    let what = format!("fast clock, {pauses} pauses, a wrong frame at the end");
+    let (first, regions) = how_far(&what, &every_ms(), &frames, &tolerances);
+    // In the last segment, of 128 frames, half of them later than any clock takes up.
+    let last = frames.len() - 128..frames.len();
+    assert!(last.contains(&first), "{first} of {}", frames.len());
+    assert!(regions > 10 * u64::try_from(pauses).unwrap(), "{regions}");
+}
+
+/// The two captures of the next tests with few frames and few pauses.
+#[test]
+fn tor_txcap_150_a_fault_behind_the_last_pause_is_found_through_all_of_them() {
+    a_frame_missing_behind_a_hundred_pauses(401);
+    a_wrong_end_behind_many_pauses_of_a_fast_clock(12);
+}
+
+#[test]
+#[ignore = "timing, in release"]
+fn a_million_frames_with_a_frame_missing_behind_a_hundred_pauses() {
+    a_frame_missing_behind_a_hundred_pauses(SEGMENT);
+}
+
+#[test]
+#[ignore = "timing, in release"]
+fn a_wrong_end_behind_300_pauses_of_a_fast_clock() {
+    a_wrong_end_behind_many_pauses_of_a_fast_clock(300);
+}
+
 /// One entry a period and one frame a segment, three in the last, every pause 4 to 5 periods
 /// shorter than the longest one that is judged and of any phase.
 #[test]
@@ -356,4 +434,32 @@ fn sixteen_pauses_of_nearly_an_hour() {
     }
     let capture = (stamped(&segments), bench());
     without_a_fit("pauses of nearly an hour, 16 of them", &single(), &capture);
+}
+
+/// Verifies TOR-TXCAP-158: the search for the pauses in doubt among 100, of which `is_certain`
+/// names those of one size.
+fn a_hundred_pauses_in_doubt(what: &str, is_certain: impl Fn(i64) -> bool) {
+    let (frames, tolerances) = in_steps(100, &is_certain);
+    let search = || doubt_of(&every_ms(), &frames, &tolerances, REMEMBERED_BYTES);
+    let (doubt, _) = timed(what, search);
+    let want = (0..100).filter(|&j| !is_certain(i64::try_from(j).unwrap()));
+    assert_eq!(doubt.pauses, want.collect::<Vec<usize>>());
+}
+
+#[test]
+#[ignore = "timing, in release"]
+fn a_hundred_pauses_of_which_the_first_is_in_doubt() {
+    a_hundred_pauses_in_doubt("100 pauses, the first in doubt", |j| j > 0);
+}
+
+#[test]
+#[ignore = "timing, in release"]
+fn a_hundred_pauses_of_which_the_last_is_in_doubt() {
+    a_hundred_pauses_in_doubt("100 pauses, the last in doubt", |j| j < 99);
+}
+
+#[test]
+#[ignore = "timing, in release"]
+fn a_hundred_pauses_all_in_doubt() {
+    a_hundred_pauses_in_doubt("100 pauses, all in doubt", |_| false);
 }

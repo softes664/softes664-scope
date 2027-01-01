@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use super::super::pauses::LOST_OUT_OF_RANGE;
 use super::super::timing::{LastFrame, advanced};
 use super::super::{Inputs, Outcome};
-use super::{UID_040, UID_101, vl_id};
-use crate::out::Failure;
+use super::{UID_040, UID_101, at_frame, vl_id};
+use crate::result::codes::Code;
 
 /// 040: fails at each ES frame of a VL whose sequence number (its last byte) is not the next after
 /// that of the frame of its VL before it. The first frame of the VL may have any number, and so may
@@ -22,7 +22,7 @@ use crate::out::Failure;
 pub(in crate::checks) fn check_040(inputs: &Inputs<'_>) -> Outcome {
     // Per VL record its last frame.
     let mut last: BTreeMap<usize, LastFrame> = BTreeMap::new();
-    let mut out = Outcome::default();
+    let mut out = Outcome::of(inputs);
     let of_frames = inputs.board.frames.iter().zip(&inputs.datagrams.passed);
     for (f, &passed) in of_frames {
         let (Some(vl), Some(&sn)) = (f.vl, f.record.data.last()) else {
@@ -35,16 +35,21 @@ pub(in crate::checks) fn check_040(inputs: &Inputs<'_>) -> Outcome {
         };
         let next = advanced(before.sn, 0);
         if sn != next {
-            out.failures.push(Failure {
-                uid: UID_040,
-                place: f.place,
-                text: format!(
+            at_frame(&mut out, UID_040, f, |found| {
+                let text = format!(
                     "sequence number {sn} is not {next}, the successor of {} of the frame of VL {} \
                      before it, frame {}",
                     before.sn,
                     vl_id(&inputs.table, vl),
                     before.record
-                ),
+                );
+                let (want, before) = (next.into(), before.record.into());
+                if sn == 0 {
+                    found.fails(Code::Seq002, &[want, before], text);
+                } else {
+                    found.fails(Code::Seq001, &[sn.into(), want, before], text);
+                }
+                Ok(())
             });
         }
     }
@@ -84,13 +89,13 @@ fn later(cycle: &[u8], sub_vl: u8, turns: u64) -> Option<u8> {
 /// 101: fails, on a VL whose transmit ports have two sub-VLs or more, at a frame of known sub-VL
 /// that is not the one whose turn it is by the frame of known sub-VL before it: the sub-VLs take
 /// turns in rising order, one for each frame of the VL and for each of its TX entries lost in a
-/// pause. Only the first such frame of a VL in each segment fails.
+/// pause. Only the first such frame of a VL in each segment fails, each of them has its reason.
 ///
 /// Implements: TOR-TXCAP-101
 pub(in crate::checks) fn check_101(inputs: &Inputs<'_>) -> Outcome {
     let datagrams = &inputs.datagrams;
     let mut turns: BTreeMap<usize, Turns> = BTreeMap::new();
-    let mut out = Outcome::default();
+    let mut out = Outcome::of(inputs);
     let of_frames = datagrams.sub_vls.iter().zip(&datagrams.passed);
     for (f, (&sub_vl, passed)) in inputs.board.frames.iter().zip(of_frames) {
         let Some(vl) = f.vl else {
@@ -105,10 +110,10 @@ pub(in crate::checks) fn check_101(inputs: &Inputs<'_>) -> Outcome {
         // Frames and entries of a capture, both far below 2^64: neither sum saturates.
         of_vl.frames = frames_before.saturating_add(1);
         let Some(lost) = passed.lost else {
-            out.failures.push(Failure {
-                uid: UID_101,
-                place: f.place,
-                text: format!("VL {}: {LOST_OUT_OF_RANGE}", vl_id(&inputs.table, vl)),
+            at_frame(&mut out, UID_101, f, |found| {
+                let vl = vl_id(&inputs.table, vl);
+                found.texts.push(format!("VL {vl}: {LOST_OUT_OF_RANGE}"));
+                Ok(())
             });
             continue;
         };
@@ -130,19 +135,20 @@ pub(in crate::checks) fn check_101(inputs: &Inputs<'_>) -> Outcome {
         let Some(due) = later(cycle, before.sub_vl, k).filter(|&due| due != sub_vl) else {
             continue;
         };
-        if of_vl.failed.replace(passed.pauses) != Some(passed.pauses) {
-            out.failures.push(Failure {
-                uid: UID_101,
-                place: f.place,
-                text: format!(
+        at_frame(&mut out, UID_101, f, |found| {
+            let values = [sub_vl.into(), due.into(), before.record.into()];
+            found.reason(Code::Seq005, &values);
+            if of_vl.failed.replace(passed.pauses) != Some(passed.pauses) {
+                found.texts.push(format!(
                     "sub-VL {sub_vl} of VL {}: turn {k} after frame {} of sub-VL {} is that of \
                      sub-VL {due}",
                     vl_id(&inputs.table, vl),
                     before.record,
                     before.sub_vl
-                ),
-            });
-        }
+                ));
+            }
+            Ok(())
+        });
     }
     out
 }

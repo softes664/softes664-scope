@@ -5,20 +5,19 @@
 //! to the agent's socket. A client that crashes leaves its ssh and the folder behind.
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::address::{self, SshTarget};
 use super::client::{Error, Unreached, with_said};
-use super::process::Process;
+use crate::private_folder::PrivateFolder;
+use crate::process::Process;
 
 /// Environment variable naming the ssh program.
 const SSH_ENV: &str = "SCOPE_SSH";
@@ -52,9 +51,6 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// After ssh was ended, the wait for the rest of its stderr.
 const STDERR_WAIT: Duration = Duration::from_secs(2);
-
-/// Names tried for the private folder.
-const FOLDER_TRIES: u32 = 100;
 
 /// How to run ssh.
 pub struct Ssh {
@@ -123,7 +119,7 @@ impl Tunnel {
         }
         let folder = PrivateFolder::make(&ssh.temp)
             .map_err(|e| Error::Io(format!("a folder in {}: {e}", ssh.temp.display())))?;
-        let socket = folder.0.join("s.sock");
+        let socket = folder.path().join("s.sock");
         let local = socket.to_string_lossy();
         address::check_forwarded_path(&local)
             .map_err(|e| Error::Io(format!("the temp folder cannot hold the tunnel: {e}")))?;
@@ -316,34 +312,6 @@ fn forward_in(text: &str) -> Option<&str> {
             _ => false,
         }
     })
-}
-
-/// A new folder that only this user can enter; removed with what is in it when dropped.
-struct PrivateFolder(PathBuf);
-
-impl PrivateFolder {
-    /// Makes one in `temp`. Its name is short: the path of a socket in it has a limit.
-    fn make(temp: &Path) -> io::Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let mut tries = 0;
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = temp.join(format!("scope-{}-{n}", process::id()));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < FOLDER_TRIES => {
-                    tries += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-impl Drop for PrivateFolder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 #[cfg(test)]

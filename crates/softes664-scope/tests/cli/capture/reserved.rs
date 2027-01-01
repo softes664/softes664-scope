@@ -51,7 +51,7 @@ fn a_capture_in_an_ended_reservation_fails_before_it_starts() {
     assert!(r.stderr.contains(&why), "{}", r.stderr);
     assert!(!r.stderr.contains("started"), "{}", r.stderr);
     assert!(env.host_files().is_empty(), "{:?}", env.host_files());
-    assert!(!env.path("out.scope.pcapng").exists());
+    assert_eq!(env.outputs(), [""; 0]);
 }
 
 #[test]

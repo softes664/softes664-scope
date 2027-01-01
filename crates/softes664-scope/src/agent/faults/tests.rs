@@ -4,7 +4,10 @@
 //! What is judged of the ports, the recorder and its configuration file, with cards made of files.
 
 use std::fs::{self, Permissions};
+use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt as _;
+
+use softes664_capture_agent::config::Sending;
 
 use super::super::ports::Port;
 use super::*;
@@ -43,10 +46,11 @@ impl Host {
         let file = FileConfig {
             socket: path("agent.sock"),
             data_dir: path("home"),
-            table_roots: Vec::new(),
             recorder: path("recorder"),
             recorder_config: path("recorder.conf"),
             sysfs: path("sys"),
+            sender_run: path("sender"),
+            max_capture_mb: NonZeroU32::MIN,
             ports: vec![port("cap0", Network::A), port("cap1", Network::B)],
         };
         let host = Self { _dir: dir, file };
@@ -275,11 +279,13 @@ fn a_card_that_is_off_or_without_a_link_is_judged() {
 }
 
 /// The recorder reads the packaged configuration file and finds in it every model of card that was
-/// checked with it: the I350, the I340 and the I210.
+/// checked with it: the I350, the I340 and the I210. The I210 is the one that was tried for sending.
 #[test]
 fn the_packaged_recorder_configuration_has_a_line_for_each_checked_card() {
     let config = RecorderConfig::decode(PACKAGED).unwrap();
     for card in ["8086:1521", "8086:150e", "8086:1533"] {
         assert!(config.line_of(card, Mode::Adapter).is_some(), "{card}");
     }
+    let sending = ["8086:1521", "8086:150e", "8086:1533"].map(|card| config.sending_of(card));
+    assert_eq!(sending, [None, None, Some(Sending::LaunchTime)]);
 }

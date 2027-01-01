@@ -42,8 +42,8 @@ fn a_speed_that_no_card_gets_is_refused() {
     }
     assert_eq!(cards(&env), before);
     assert!(env.files().is_empty(), "{:?}", env.files());
-    let file = started_file(c.cmd(&start_at(&["pa", "pb"], 10)));
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    let capture = started(c.cmd(&start_at(&["pa", "pb"], 10)));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
 }
 
 #[test]
@@ -68,8 +68,8 @@ fn what_the_cards_support_is_read_once() {
     let mut c = server.connect();
     env.set_sys("pa", "card", &AUTO.replace("supported=6f", "supported=0"));
     for _ in 0..2 {
-        let file = started_file(c.cmd(&start_line(&["pa"])));
-        assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+        let capture = started(c.cmd(&start_line(&["pa"])));
+        assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     }
     let log = env.card_log("pa");
     let count = |what: &str| log.iter().filter(|l| *l == what).count();
@@ -90,12 +90,12 @@ fn a_card_that_appears_later_needs_a_restart_of_the_agent() {
     }
     assert_put_back(&env);
     // the other port works
-    let file = started_file(c.cmd(&start_line(&["pa"])));
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    let capture = started(c.cmd(&start_line(&["pa"])));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     server.terminate();
     drop(server);
     let server = env.serve();
-    started_file(server.connect().cmd(&start_line(&["pa", "pb"])));
+    started(server.connect().cmd(&start_line(&["pa", "pb"])));
 }
 
 #[test]
@@ -104,13 +104,11 @@ fn the_cards_run_at_the_speed_of_the_start_until_the_stop() {
     let server = env.serve();
     let mut c = server.connect();
     for mbps in [10, 100] {
-        let file = started_file(c.cmd(&start_at(&["pa", "pb"], mbps)));
+        let capture = started(c.cmd(&start_at(&["pa", "pb"], mbps)));
         assert_eq!(cards(&env), [fixed(mbps), fixed(mbps)]);
-        assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+        assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
         assert_put_back(&env);
-        let cap = env.capture(&file);
-        assert_eq!(cap.meta.unwrap().speed_mbps, Some(mbps));
-        assert_eq!(cap.table, Some(fs::read(data("tx_100.table.bin")).unwrap()));
+        assert_eq!(env.note(&capture).speed_mbps, mbps);
     }
 }
 
@@ -120,8 +118,8 @@ fn a_card_that_runs_so_already_is_not_touched() {
     env.set_sys("pb", "card", &fixed(100));
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     assert_eq!(cards(&env), [AUTO.to_owned(), fixed(100)]);
     // read again at the stop, not set
     assert_eq!(env.card_log("pb"), ["supported", "current", "current"]);
@@ -143,12 +141,12 @@ fn a_failed_port_puts_its_card_back_at_the_stop() {
     let env = negotiating("pa=idle;pb=net:B,exit_after:10");
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until("the failed port", || {
         (!c.running().errors.is_empty()).then_some(())
     });
     assert_eq!(cards(&env), [fixed(100), fixed(100)], "not while it runs");
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     assert_put_back(&env);
 }
 
@@ -156,62 +154,55 @@ fn a_failed_port_puts_its_card_back_at_the_stop() {
 fn the_end_of_the_agent_puts_the_cards_back() {
     let env = negotiating("pa=idle;pb=idle");
     let mut server = env.serve();
-    let file = started_file(server.connect().cmd(&start_line(&["pa", "pb"])));
+    let capture = started(server.connect().cmd(&start_line(&["pa", "pb"])));
     assert_eq!(server.terminate().code(), Some(0));
     assert_put_back(&env);
-    assert_eq!(env.files(), [file]);
+    assert_eq!(env.files(), files_of(&capture, &["A", "B"]));
 }
 
-/// A card that cannot be put back fails the stop, which names the port; the capture is kept whole,
-/// and the other cards are put back.
+/// A card that cannot be put back is named by the result; the capture is whole, and the other cards are
+/// put back.
 #[test]
-fn a_card_that_cannot_be_put_back_fails_the_stop_and_keeps_the_capture() {
+fn a_card_that_cannot_be_put_back_is_named_and_the_capture_kept() {
     let env = negotiating("pa=nopace,drops:2;pb=nopace,net:B,no_carrier");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     c.frames_reach(&[("pa", 2240), ("pb", 2240)]);
     env.set_sys("pa", "card.error", &libc::EIO.to_string());
-    let msg = error_msg(c.cmd(&stop_line(&file)), "stop");
+    let finished = c.stop(&capture);
+    let told = finished.cards.as_deref().unwrap();
     assert!(
-        msg.contains(&file) && msg.contains("port pa: its former setting is not back"),
-        "{msg}"
+        told.starts_with("port pa: its former setting is not back"),
+        "{told}"
     );
     assert_eq!(cards(&env), [fixed(100), AUTO.to_owned()]);
-    assert_eq!(env.files(), [file.as_str()]);
-    assert!(env.capture(&file).stats.is_some());
-    let (captures, last) = c.status();
-    assert!(captures.is_empty(), "{captures:?}");
-    let [
-        Finished {
-            outcome:
-                proto::Outcome::Failed {
-                    error,
-                    kept: Some(totals),
-                    recorded: None,
-                },
-            ..
-        },
-    ] = &last[..]
-    else {
-        panic!("{last:?}")
-    };
-    assert_eq!(*error, msg);
+    let names = [
+        name_of(&capture, "A", ""),
+        name_of(&capture, "B", ".failed"),
+    ];
+    let files = [&names[..], &[proto::note_name(&capture)]].concat();
+    assert_eq!(env.files(), files);
+    assert_eq!(c.status(), (Vec::new(), vec![finished.clone()]));
     // what it holds, and the port that failed too
-    assert_eq!((totals.frames["pa"], totals.frames["pb"]), (2240, 2240));
-    assert_eq!((totals.drops["pa"], totals.drops["pb"]), (Some(2), None));
-    assert_eq!(totals.failed_at_stop, ["pb"]);
-    let size = fs::metadata(env.captures().join(&file)).unwrap().len();
-    assert_eq!(totals.size, size);
-    // it can be fetched
-    let bytes = c.fetch(&file);
-    assert!(scope_file::pcapng::read(&bytes).is_ok());
+    assert_eq!(
+        (finished.frames["pa"], finished.frames["pb"]),
+        (Some(2240), Some(2240))
+    );
+    assert_eq!(
+        (finished.drops["pa"], finished.drops["pb"]),
+        (Some(2), None)
+    );
+    assert_eq!(finished.failed_at_stop, ["pb"]);
+    // the recordings can be fetched
+    let sizes = names.map(|name| c.fetch(&name).len() as u64);
+    assert_eq!(finished.size(), sizes.iter().sum::<u64>());
     let log = server.end_log();
     assert_in_order(&log, &["port pa: its former setting is not back"]);
 }
 
 /// A start that fails after the cards were set, and a card that then cannot be put back: the
-/// refusal of the start says so too.
+/// refusal of the start says so in a field of its own.
 #[test]
 fn a_failed_start_says_when_a_card_is_not_put_back() {
     let env = negotiating("pa=no_file;pb=idle");
@@ -222,10 +213,18 @@ fn a_failed_start_says_when_a_card_is_not_put_back() {
         (env.card("pa") == fixed(100)).then_some(())
     });
     env.set_sys("pa", "card.error", &libc::EIO.to_string());
-    let msg = error_msg(c.ev(), "start");
+    let ev = c.ev();
+    let Event::Error {
+        msg, cards: told, ..
+    } = &ev
+    else {
+        panic!("{ev:?}")
+    };
+    assert!(msg.contains("10 s") && !msg.contains("not back"), "{msg}");
+    let told = told.as_deref().unwrap();
     assert!(
-        msg.contains("10 s") && msg.contains("port pa: its former setting is not back"),
-        "{msg}"
+        told.starts_with("port pa: its former setting is not back"),
+        "{told}"
     );
     assert_eq!(cards(&env), [fixed(100), AUTO.to_owned()]);
 }
@@ -262,7 +261,7 @@ fn a_card_that_was_off_is_on_for_the_capture_only() {
         let env = half_off(fake);
         let server = env.serve();
         let mut c = server.connect();
-        let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+        let capture = started(c.cmd(&start_line(&["pa", "pb"])));
         assert_eq!((env.flags("pa"), env.flags("pb")), (ON.into(), ON.into()));
         assert_eq!(cards(&env), [fixed(100), fixed(100)]);
         if fake != "pa=idle;pb=idle" {
@@ -271,7 +270,7 @@ fn a_card_that_was_off_is_on_for_the_capture_only() {
             });
             assert_eq!(env.flags("pa"), ON, "not while the capture runs");
         }
-        assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+        assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
         assert_off_again(&env, fake);
     }
 
@@ -283,7 +282,7 @@ fn a_card_that_was_off_is_on_for_the_capture_only() {
     for sig in ENDING {
         let env = half_off("pa=idle;pb=idle");
         let mut server = env.serve();
-        started_file(server.connect().cmd(&start_line(&["pa", "pb"])));
+        started(server.connect().cmd(&start_line(&["pa", "pb"])));
         server.signal(sig);
         assert_eq!(server.wait_exit(WAIT).code(), Some(0), "signal {sig}");
         assert_off_again(&env, &format!("signal {sig}"));
@@ -297,11 +296,11 @@ fn a_card_that_is_only_off_is_only_switched() {
     env.set_sys("pa", "flags", OFF);
     let server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa"])));
+    let capture = started(c.cmd(&start_line(&["pa"])));
     assert_eq!(env.flags("pa"), ON);
     // a flag that someone else sets meanwhile stays
     env.set_sys("pa", "flags", "0x1103");
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     assert_eq!(env.flags("pa"), "0x1102");
     assert_eq!(
         env.card_log("pa"),
@@ -331,12 +330,12 @@ fn the_cards_enclose_the_capture() {
     let env = half_off("pb=net:B");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until("the frames", || {
         let frames = c.running().frames;
-        frames.values().all(|n| *n == 2240).then_some(())
+        frames.values().all(|n| *n == Some(2240)).then_some(())
     });
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     let log = server.end_log();
     for port in ["pa", "pb"] {
         assert_in_order(
@@ -354,21 +353,38 @@ fn the_cards_enclose_the_capture() {
             ],
         );
     }
-    let clocks = env.capture(&file).stats.unwrap().clocks;
-    assert!(clocks.is_some(), "both readings are in the file");
+    assert!(env.note(&capture).clocks.is_some(), "both were read");
 }
 
-/// A `start` that says who stamps the frames, even that the cards do, is refused before any card is
-/// set.
+/// A `start` has a speed and no table: the card runs at that speed until the stop and is put back then, and the
+/// note says which it was.
 #[test]
-fn a_start_with_stamps_is_refused() {
+fn a_start_without_a_table_captures_at_its_speed() {
+    let env = Env::new("cap0=idle");
+    env.set_sys("cap0", "card", AUTO);
+    let server = env.serve();
+    let mut c = server.connect();
+    let line = r#"{"cmd":"start","ports":["cap0"],"speed_mbps":10}"#;
+    let capture = started(c.cmd(line));
+    assert_eq!(env.card("cap0"), fixed(10));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
+    assert_eq!(env.card("cap0"), AUTO);
+    assert_eq!(env.note(&capture).speed_mbps, 10);
+}
+
+/// A `start` of an older client, that sends a table or says who stamps the frames, is refused by the name
+/// of the key before any card is set.
+#[test]
+fn a_start_of_an_older_client_is_refused() {
     let env = negotiating("pa=idle;pb=idle,net:B");
     let server = env.serve();
     let mut c = server.connect();
-    let with = r#"{"cmd":"start","stamps":"adapter","#;
-    let line = start_line(&["pa", "pb"]).replacen(r#"{"cmd":"start","#, with, 1);
-    let msg = error_msg(c.cmd(&line), "start");
-    assert!(msg.contains("unknown field `stamps`"), "{msg}");
+    for (key, value) in [("stamps", "adapter"), ("table_b64", "AA==")] {
+        let with = format!(r#"{{"cmd":"start","{key}":"{value}","#);
+        let line = start_line(&["pa", "pb"]).replacen(r#"{"cmd":"start","#, &with, 1);
+        let msg = error_msg(c.cmd(&line), "start");
+        assert!(msg.contains(&format!("unknown field `{key}`")), "{msg}");
+    }
     for port in ["pa", "pb"] {
         assert_eq!(env.card(port), AUTO, "{port}");
         assert!(env.card_log(port).iter().all(|l| !l.starts_with("set")));
@@ -379,7 +395,7 @@ fn a_start_with_stamps_is_refused() {
 /// Waits until the frames of the only capture have grown past `n`; gives their count.
 fn frames_past(c: &mut Client, port: &str, n: u64) -> u64 {
     until("more frames", || {
-        let got = c.running().frames.get(port).copied().unwrap_or(0);
+        let got = c.running().frames[port].unwrap();
         (got > n).then_some(got)
     })
 }
@@ -392,7 +408,7 @@ fn a_card_changed_from_outside_gets_the_setting_of_the_start_back() {
         let env = negotiating("pa=loop");
         let server = env.serve();
         let mut c = server.connect();
-        let file = started_file(c.cmd(&start_line(&["pa"])));
+        let capture = started(c.cmd(&start_line(&["pa"])));
         let n = frames_past(&mut c, "pa", 0);
         env.set_sys("pa", "card", &fixed(10));
         let n = frames_past(&mut c, "pa", n);
@@ -400,7 +416,7 @@ fn a_card_changed_from_outside_gets_the_setting_of_the_start_back() {
             env.set_sys("pa", "card", &fixed(100));
             frames_past(&mut c, "pa", n);
         }
-        c.stop(&file);
+        c.stop(&capture);
         assert_eq!(env.card("pa"), AUTO, "undone: {undone}");
     }
 }
@@ -414,11 +430,11 @@ fn a_card_that_ran_so_already_gets_its_setting_back_only_when_changed() {
         env.set_sys("pa", "card", &fixed(100));
         let server = env.serve();
         let mut c = server.connect();
-        let file = started_file(c.cmd(&start_line(&["pa"])));
+        let capture = started(c.cmd(&start_line(&["pa"])));
         if let Some(card) = &changed {
             env.set_sys("pa", "card", card);
         }
-        c.stop(&file);
+        c.stop(&capture);
         assert_eq!(env.card("pa"), fixed(100), "{changed:?}");
         let mut want = vec!["supported".to_owned(), "current".into(), "current".into()];
         if changed.is_some() {

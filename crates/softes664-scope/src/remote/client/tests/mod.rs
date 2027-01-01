@@ -25,15 +25,11 @@ use crate::test_data::{fixed, recordable_card};
 
 mod fetch;
 mod follow;
+mod home;
 mod open;
 mod reserve;
 mod session;
-
-fn data(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/data")
-        .join(name)
-}
+mod table;
 
 fn sha256_hex(b: &[u8]) -> String {
     proto::hex(&Sha256::digest(b))
@@ -87,12 +83,12 @@ impl Env {
 }
 
 fn start() -> Start {
-    let table = CaptureTable::read(&data("tx_100.table.bin")).unwrap();
-    Request {
+    Start {
         ports: vec!["cap0".into()],
-        ..Request::default()
+        speed_mbps: 100,
+        reservation: None,
+        max_mb: None,
     }
-    .with(&table)
 }
 
 fn quick() -> Timeouts {

@@ -14,6 +14,12 @@ fn igb_is_found_by_its_name() {
     assert_eq!(KnownDriver::names(), "igb");
 }
 
+/// Verifies: TOR-CAPAG-035 (holds)
+#[test]
+fn the_clock_of_a_card_of_igb_goes_in_steps_of_8_ns() {
+    assert_eq!(KnownDriver::Igb.clock_step_ns(), 8);
+}
+
 /// Verifies: TOR-CAPAG-011 (fails)
 #[test]
 fn any_other_name_is_no_known_driver() {

@@ -135,9 +135,9 @@ pub fn pick(
     net: Option<Net>,
 ) -> Result<(usize, u32), PickError> {
     if let Some(n) = net
-        && !run.channels.iter().any(|c| c.net == n)
+        && !run.channels.iter().any(|c| c.net == Some(n))
     {
-        let mut present: Vec<Net> = run.channels.iter().map(|c| c.net).collect();
+        let mut present: Vec<Net> = run.channels.iter().filter_map(|c| c.net).collect();
         present.sort_unstable();
         present.dedup();
         return Err(PickError::UnknownNet { net: n, present });
@@ -158,7 +158,7 @@ pub fn pick(
     // key: (distance, time, channel, frame); the smallest wins
     let mut best: Option<(u64, i64, usize, u32)> = None;
     for (c, ch) in run.channels.iter().enumerate() {
-        if net.is_some_and(|n| n != ch.net) {
+        if net.is_some_and(|n| Some(n) != ch.net) {
             continue;
         }
         for (i, f) in ch.frames.iter().enumerate() {

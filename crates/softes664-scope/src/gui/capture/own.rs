@@ -11,8 +11,8 @@ use std::time::Duration;
 use super::ChosenTable;
 use super::machine::Line;
 use super::steady::Steady;
-use crate::remote::client::Status;
-use crate::remote::proto::{Network, Running, SILENCE, Totals};
+use crate::remote::client::{Place, Status};
+use crate::remote::proto::{Network, Running, SILENCE};
 
 /// Why the dialog holds an End System. Whoever is refused reads it, and a later run of the viewer
 /// knows by it the capture that this one left behind.
@@ -25,8 +25,8 @@ pub struct Own {
     /// The reservation it runs in.
     pub id: String,
     pub end_system: String,
-    /// Its file on the capture machine; `None` until the answer to its start is here.
-    pub file: Option<String>,
+    /// Its name on the capture machine; `None` until the answer to its start is here.
+    pub capture: Option<String>,
 }
 
 /// An own capture that a later Connect comes back to, with what was chosen for it. Without a
@@ -38,9 +38,11 @@ pub struct Remembered {
     pub own: Own,
     pub unticked: Option<Network>,
     pub table: Option<ChosenTable>,
+    /// Where its files go, with the table and the note as long as they are not written there.
+    pub place: Place,
     /// The connection ended before the answer to its Stop, which the next Connect carries out.
     pub stopping: bool,
-    /// Its file could not be copied, although the connection held.
+    /// Its files could not be copied, although the connection held.
     pub copy_failed: bool,
     /// When the agent ends it unless it hears a command; `None` once it has ended.
     ends: Option<Steady>,
@@ -53,12 +55,14 @@ impl Remembered {
         own: Own,
         unticked: Option<Network>,
         table: Option<ChosenTable>,
+        place: Place,
         heard: Steady,
     ) -> Self {
         Self {
             own,
             unticked,
             table,
+            place,
             stopping: false,
             copy_failed: false,
             ends: Some(heard + SILENCE),
@@ -89,7 +93,7 @@ impl Remembered {
 
     /// What is known of it without a connection.
     pub fn known(&self) -> Known {
-        if self.own.file.is_none() {
+        if self.own.capture.is_none() {
             Known::StartAsked
         } else if self.stopping {
             Known::StopAsked
@@ -104,7 +108,7 @@ impl Remembered {
 pub enum Known {
     /// It ran.
     Runs,
-    /// Its Start had no answer: there may be none, and the name of its file is not known.
+    /// Its Start had no answer: there may be none, and its name is not known.
     StartAsked,
     /// Its Stop had no answer: it may have ended.
     StopAsked,
@@ -122,7 +126,9 @@ pub struct Back {
     /// The reservations of the captures that are [`Remembered::stopping`], at any address: another
     /// spelling of it may lead to the same capture.
     pub stopping: Vec<String>,
-    /// Where its file goes. Without a folder no capture is started or taken up, so there is no
+    /// [`Remembered::place`] of every remembered capture, by its reservation, for the same reason.
+    pub places: Vec<(String, Place)>,
+    /// Where the captures go. Without a folder no capture is started or taken up, so there is no
     /// `own`.
     pub dir: Option<PathBuf>,
 }
@@ -136,19 +142,16 @@ pub enum Found {
     Running {
         /// Its reservation.
         id: String,
-        running: Running,
+        running: Box<Running>,
         heard: Steady,
         /// The Stop that had no answer is carried out now.
         stopping: bool,
+        /// Where its files go.
+        place: Place,
     },
-    /// It has ended, as `line` says, and its file is being copied to `dest`.
-    Ended {
-        line: Line,
-        size: u64,
-        dest: PathBuf,
-        /// What the file holds, when the agent still knows it.
-        totals: Option<Totals>,
-    },
+    /// It has ended, as `line` says, and is being copied. `size`: the bytes of its recordings, 0 when
+    /// they are not known yet.
+    Ended { line: Line, size: u64 },
 }
 
 /// An End System that somebody else uses: no capture of it can be started.

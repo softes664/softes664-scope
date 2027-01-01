@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 # SPDX-License-Identifier: Apache-2.0
 # softes664-scope: capture and visualization tool of softes664
-# What the scripts that use the bench share (tools/bench-smoke.sh, tools/scenario-bench.sh): the
+# What a script that uses the bench from another computer needs (tools/bench-smoke.sh): the
 # configuration, waking a host and waiting for its ssh. Sourced, not run. The script that sources
 # it sets `root` (this checkout), `ssh_cmd` (the ssh program) and `wake_wait` (seconds to wait for
 # ssh after a magic packet), and has the functions `say` (a line on stderr) and `die` (the same,

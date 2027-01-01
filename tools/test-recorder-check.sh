@@ -88,7 +88,7 @@ trace_files() {
     {
         printf '%s\n' '//! What the sample builds.' '' '/// Three at once.' '///' \
             '/// Implements: TOR-CAPAG-005, TOR-CAPAG-006,' '/// TOR-CAPAG-007' 'pub(crate) fn f005() {}'
-        for number in $(printf '%03d ' 1 2 3 4 8 $(seq 10 34)); do
+        for number in $(printf '%03d ' 1 2 3 4 8 $(seq 10 37) 46); do
             printf '%s\n' "/// Implements: TOR-CAPAG-$number" "fn f$number() {}"
         done
         printf '%s\n' '#[cfg(test)]' 'mod tests;'
@@ -97,7 +97,7 @@ trace_files() {
         printf '%s\n' '/// Verifies: TOR-CAPAG-005 (holds), TOR-CAPAG-005 (fails), TOR-CAPAG-006 (holds),' \
             '/// TOR-CAPAG-006 (fails), TOR-CAPAG-007 (holds), TOR-CAPAG-007 (fails)' '///' \
             '/// More words.' '#[test]' '#[expect(' '    dead_code' ')]' 'fn t005() {}'
-        for number in $(printf '%03d ' 1 2 3 4 8 $(seq 10 34)); do
+        for number in $(printf '%03d ' 1 2 3 4 8 $(seq 10 37) 46); do
             printf '%s\n' "/// Verifies: TOR-CAPAG-$number (holds)" '#[test]' "fn h$number() {}"
             case $number in
             013 | 025 | 029 | 030) ;;
@@ -349,7 +349,7 @@ done
 code x.rs '/// Implements: TOR-CAPAG-012 (holds)
 fn f() {}'
 fails "a function with the mark of a test" "src/x.rs:1: \`Implements:\` is not followed by its list"
-for number in 009 035; do
+for number in 009 038; do
     code x.rs "/// Implements: TOR-CAPAG-$number
 fn f() {}"
     fails "TOR-CAPAG-$number in the program" "src/x.rs:1: TOR-CAPAG-$number is no requirement built"

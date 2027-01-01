@@ -5,7 +5,7 @@
 name = "scope-decode"
 description = "Strict decoders of the frames and tables of softes664-scope (no dependencies)"
 # The library's own version, not that of the workspace.
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true

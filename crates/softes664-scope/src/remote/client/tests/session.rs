@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::remote::address::Address;
-use crate::remote::proto::{FileInfo, Finished, Outcome, Recorded, Stopped, TableInfo, Totals};
+use crate::remote::proto::{FileInfo, Finished, Network};
 
 fn client(env: &Env) -> Session {
     let addr = Address::parse(&format!("unix://{}", env.socket().display())).unwrap();
@@ -20,144 +20,85 @@ fn a_session_runs_a_whole_capture() {
     let ports = s.list(None).unwrap();
     assert_eq!(ports.len(), 1);
     assert!(ports[0].link);
-    let file = s.start(start(), None).unwrap();
+    let capture = s.start(start(), None).unwrap();
     // Until the fake has sent all of tx_100.
     let deadline = Instant::now() + Duration::from_secs(15);
-    while s.status(None).unwrap().captures[0].frames["cap0"] < 2240 {
+    while s.status(None).unwrap().captures[0].frames["cap0"] < Some(2240) {
         assert!(Instant::now() < deadline, "not 2240 frames within 15 s");
         thread::sleep(Duration::from_millis(50));
     }
-    let stopped = s.stop(&file, None).unwrap();
-    assert_eq!(stopped.file, file);
-    assert_eq!(stopped.totals.frames["cap0"], 2240);
-    assert_eq!(stopped.totals.drops["cap0"], Some(0));
+    let stopped = s.stop(&capture, None).unwrap();
+    assert_eq!(stopped.capture, capture);
+    assert_eq!(stopped.frames["cap0"], Some(2240));
+    assert_eq!(stopped.drops["cap0"], Some(0));
+    let file = proto::recording_name(&capture, Network::A, true);
     let host = env.path("home/captures").join(&file);
     let host_sha = sha256_hex(&fs::read(&host).unwrap());
-    assert!(s.files().unwrap().iter().any(|f| f.name == file));
+    assert!(s.files(None).unwrap().iter().any(|f| f.name == file));
 
-    let dest = env.path("mac/out.scope.pcapng");
+    let dest = env.path("mac/out-A.pcapng");
     let got = s.fetch(&file, &dest, &AtomicBool::new(false)).unwrap();
-    assert_eq!(got.size, stopped.totals.size);
+    assert_eq!(got.size, stopped.size());
     assert_eq!(got.sha256, host_sha);
     assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), host_sha);
     assert!(!part_path(&dest).exists());
-    assert_eq!(
-        scope_file::open(&dest).unwrap().channels[0].frames.len(),
-        2240
-    );
-    s.discard(&file).unwrap();
+    assert_eq!(count_frames(&dest, &AtomicBool::new(false)), Some(2240));
+    for of_it in s.files(None).unwrap() {
+        s.discard(&of_it.name, None).unwrap();
+    }
     assert!(!host.exists());
-    let left = s.files().unwrap();
+    let left = s.files(None).unwrap();
     assert!(left.is_empty(), "{left:?}");
     drop(s);
 }
 
 #[test]
-fn file_names_from_the_agent_must_be_bare() {
+fn capture_names_from_the_agent_must_be_bare() {
     let mut s = answered(vec![
-        Event::Stopped(Stopped {
-            file: "../x.scope.pcapng".into(),
-            totals: Totals {
-                frames: [].into(),
-                drops: [].into(),
-                size: 1,
-                ..Totals::default()
-            },
-        }),
+        Event::Stopped(Box::new(Finished {
+            capture: "../x".into(),
+            ..Finished::default()
+        })),
         Event::Started {
-            file: ".x.scope.pcapng".into(),
+            capture: ".x".into(),
         },
     ]);
     for err in [
-        s.stop("x.scope.pcapng", None).unwrap_err(),
+        s.stop("x", None).unwrap_err(),
         s.start(start(), None).unwrap_err(),
     ] {
-        assert!(
-            err.to_string().contains("not a bare capture file name"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("not a bare name"), "{err}");
     }
 }
 
-/// A pcap name from the agent becomes a local path as well.
+/// The name of a recording becomes a local path.
 #[test]
-fn pcap_names_from_the_agent_must_be_bare() {
-    let totals = |name: &str| Totals {
-        pcap: vec![FileInfo {
+fn recording_names_from_the_agent_must_be_bare() {
+    let recorded = |name: &str| Finished {
+        capture: "x".into(),
+        recordings: vec![FileInfo {
             name: name.into(),
             size: 1,
         }],
-        ..Totals::default()
-    };
-    let last = Finished {
-        file: "x.scope.pcapng".into(),
-        end_system: "es-1".into(),
-        outcome: Outcome::Done(totals("x-C.pcap")),
+        ..Finished::default()
     };
     let mut s = answered(vec![
-        Event::Stopped(Stopped {
-            file: "x.scope.pcapng".into(),
-            totals: totals("../x-A.pcap"),
-        }),
+        Event::Stopped(Box::new(recorded("x-C.pcapng.failed"))),
         Event::Status {
             captures: Vec::new(),
-            last: vec![last],
+            last: vec![recorded("../x-A.pcapng")],
             reservations: Vec::new(),
+            max_capture_mb: 2000,
             owed: Vec::new(),
         },
     ]);
-    for err in [
-        s.stop("x.scope.pcapng", None).unwrap_err(),
-        s.status(None).unwrap_err(),
-    ] {
-        assert!(err.to_string().contains("not a bare pcap name"), "{err}");
-    }
-}
-
-/// So does the name of a recording, also in a capture that failed without its file.
-#[test]
-fn recording_names_from_the_agent_must_be_bare() {
-    let recorded = |name: &str| {
-        let name = name.into();
-        Some(Box::new(Recorded {
-            recording: vec![FileInfo { name, size: 1 }],
-            ..Recorded::default()
-        }))
-    };
-    let last = Finished {
-        file: "x.scope.pcapng".into(),
-        end_system: "es-1".into(),
-        outcome: Outcome::Failed {
-            error: "disk".into(),
-            kept: None,
-            recorded: recorded("../x-A.pcapng"),
-        },
-    };
-    let mut s = answered(vec![
-        Event::Stopped(Stopped {
-            file: "x.scope.pcapng".into(),
-            totals: Totals {
-                recorded: recorded("x-C.pcapng.failed"),
-                ..Totals::default()
-            },
-        }),
-        Event::Status {
-            captures: Vec::new(),
-            last: vec![last],
-            reservations: Vec::new(),
-            owed: Vec::new(),
-        },
-    ]);
-    for err in [
-        s.stop("x.scope.pcapng", None).unwrap_err(),
-        s.status(None).unwrap_err(),
-    ] {
+    for err in [s.stop("x", None).unwrap_err(), s.status(None).unwrap_err()] {
         let err = err.to_string();
         assert!(err.contains("not a bare recording name"), "{err}");
     }
 }
 
-/// `files` gives captures, pcaps and recordings alike, and refuses any other name.
+/// `files` gives recordings and notes, and refuses any other name.
 #[test]
 fn files_gives_every_file_of_a_capture() {
     let files = |names: &[&str]| Event::Files {
@@ -169,35 +110,17 @@ fn files_gives_every_file_of_a_capture() {
             })
             .collect(),
     };
-    let all = [
-        "x-A.pcap",
-        "x-A.pcapng",
-        "x-B.pcapng.failed",
-        "x.scope.pcapng",
-    ];
-    let bad = ["x.scope.pcapng.failed", "x-C.pcapng", "../x-A.pcapng"];
+    let all = ["x-A.pcapng", "x-B.pcapng.failed", "x.capture.json"];
+    let bad = ["x.scope.pcapng", "x-C.pcapng", "../x-A.pcapng"];
     let mut answers = vec![files(&all)];
-    answers.extend(bad.map(|name| files(&["x.scope.pcapng", name])));
+    answers.extend(bad.map(|name| files(&["x-A.pcapng", name])));
     let mut s = answered(answers);
-    let names: Vec<String> = s.files().unwrap().into_iter().map(|f| f.name).collect();
+    let names: Vec<String> = s.files(None).unwrap().into_iter().map(|f| f.name).collect();
     assert_eq!(names, all);
     for name in bad {
-        let err = s.files().unwrap_err().to_string();
+        let err = s.files(None).unwrap_err().to_string();
         assert!(err.contains(&format!("{name:?}, not a bare name")), "{err}");
     }
-}
-
-#[test]
-fn the_newest_table_comes_first() {
-    let t = |path: &str, mtime| TableInfo {
-        path: path.into(),
-        size: 1,
-        mtime,
-    };
-    let tables = vec![t("/a", 5), t("/b", 9), t("/c", 9), t("/d", 1)];
-    let mut s = answered(vec![Event::Tables { tables }]);
-    let sorted = [t("/c", 9), t("/b", 9), t("/a", 5), t("/d", 1)];
-    assert_eq!(s.tables(None).unwrap(), sorted);
 }
 
 /// A command may wait behind the slow starts and stops of other clients' captures; a payload
@@ -242,7 +165,7 @@ fn an_unanswered_command_times_out_and_ends_the_session() {
     let (mut s, peer) = scripted(t, |_, _| {});
     let err = s.list(None).unwrap_err();
     assert!(matches!(err, Error::Timeout(_)), "{err}");
-    let err = s.files().unwrap_err();
+    let err = s.files(None).unwrap_err();
     assert!(err.to_string().contains("out of step"), "{err}");
     // A late answer could be taken for one of the next command, so none is sent.
     assert_eq!(peer.commands(s), ["list"]);
@@ -264,7 +187,7 @@ fn a_closed_session_ends_a_write_that_is_held() {
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let large = Start {
-            table_b64: Some("A".repeat(16 << 20)),
+            ports: vec!["p".repeat(16 << 20)],
             ..start()
         };
         tx.send(s.start(large, None)).unwrap();
@@ -285,9 +208,9 @@ fn payload_bytes_outside_a_fetch_break_the_session() {
     });
     let err = s.list(None).unwrap_err();
     assert!(err.to_string().contains("unexpected answer"), "{err}");
-    let err = s.files().unwrap_err();
+    let err = s.files(None).unwrap_err();
     assert!(err.to_string().contains("payload bytes"), "{err}");
-    let err = s.files().unwrap_err();
+    let err = s.files(None).unwrap_err();
     assert!(err.to_string().contains("out of step"), "{err}");
     assert_eq!(peer.commands(s), ["list", "files"]);
 }
@@ -297,12 +220,12 @@ fn agent_errors_are_returned() {
     let env = Env::new();
     let _server = env.serve();
     let mut s = client(&env);
-    let err = s.stop("x.scope.pcapng", None).unwrap_err();
+    let err = s.stop("x", None).unwrap_err();
     assert!(
         matches!(&err, Error::Agent { cmd, .. } if cmd == "stop"),
         "{err}"
     );
     // The session goes on.
-    let files = s.files().unwrap();
+    let files = s.files(None).unwrap();
     assert!(files.is_empty(), "{files:?}");
 }

@@ -5,20 +5,22 @@
 //! ([`Session::open`]), on this machine or through an ssh tunnel.
 //!
 //! A session reads the agent's answers on a thread (events, and payloads in chunks) through a
-//! bounded channel, so every wait has a deadline. An abort flag ends the waits of a fetch, of a
-//! table and of what is asked before a capture.
+//! bounded channel, so every wait has a deadline. An abort flag ends the waits of a fetch and of
+//! what is asked before a capture.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod follow;
+mod home;
 mod io;
 mod ports;
 mod session;
 mod table;
 
 pub use follow::Followed;
-pub use io::{beside_dest, free_set, rename_new, taken};
+pub use home::{Place, count_frames, make_pcap};
+pub use io::{rename_new, write_new};
 pub use ports::{end_systems, ports_of};
 #[cfg(feature = "gui")]
 pub use session::Closer;
@@ -26,7 +28,7 @@ pub(super) use session::with_said;
 pub use session::{ANSWER, Error, Fetched, Session, Status, Timeouts, Unreached};
 #[cfg(feature = "gui")]
 pub use table::BadTable;
-pub use table::{CaptureTable, Request, TableSource};
+pub use table::CaptureTable;
 
 /// Where captures go without `-o`, under `HOME` (the capture dialog's too).
 pub const DEFAULT_OUT_DIR: &str = "Documents/softes664-scope/captures";

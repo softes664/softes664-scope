@@ -194,6 +194,7 @@ fn tor_txcap_007_each_place_of_a_failure_line() {
             },
         ],
         values: Vec::new(),
+        ..Results::default()
     };
     let out = body(&Report::checked(Identification::default(), results));
     assert_eq!(
@@ -210,6 +211,7 @@ fn tor_txcap_007_blocked_and_not_built_lines() {
     let results = Results {
         failures: vec![Failure::blocked(52, 50), Failure::not_built(54)],
         values: Vec::new(),
+        ..Results::default()
     };
     let report = Report::checked(Identification::default(), results);
     assert_eq!(
@@ -313,6 +315,7 @@ fn tor_txcap_010_the_values_stand_between_the_failures_and_the_verdict() {
         let results = Results {
             failures,
             values: four_values(),
+            ..Results::default()
         };
         Report::checked(Identification::default(), results)
     };
@@ -325,6 +328,39 @@ fn tor_txcap_010_the_values_stand_between_the_failures_and_the_verdict() {
         format!("FAIL TOR-TXCAP-077 run not built\n{FOUR_LINES}FAIL\n")
     );
     assert_eq!(failed.status(), 1);
+}
+
+/// Verifies TOR-TXCAP-007: the network before the record, the frames of A before those of B.
+#[test]
+fn tor_txcap_007_the_places_of_a_comparison() {
+    let failure = |uid, net, record, ns| {
+        let resolution = Resolution::Nanos;
+        let stamp = Stamp { ns, resolution };
+        Failure {
+            uid,
+            place: Place::Compared { net, record, stamp },
+            text: "x".to_owned(),
+        }
+    };
+    let results = Results {
+        failures: vec![
+            failure(123, Net::A, 1, 1),
+            failure(121, Net::B, 3, 2_000_000_007),
+            failure(121, Net::A, 100, 0),
+            failure(121, Net::A, 67, 1_100_640_010_000),
+        ],
+        values: Vec::new(),
+        ..Results::default()
+    };
+    let out = body(&Report::checked(Identification::default(), results));
+    assert_eq!(
+        out,
+        "FAIL TOR-TXCAP-121 frame A 67 1100.640010000 x\n\
+         FAIL TOR-TXCAP-121 frame A 100 0.000000000 x\n\
+         FAIL TOR-TXCAP-121 frame B 3 2.000000007 x\n\
+         FAIL TOR-TXCAP-123 frame A 1 0.000000001 x\n\
+         FAIL\n"
+    );
 }
 
 #[test]
@@ -404,6 +440,76 @@ fn tor_txcap_010_107_the_values_of_the_placement() {
         ),
         (spread(Some(0)), "value spread_ns=0"),
         (spread(None), "value spread_ns=none"),
+    ] {
+        assert_eq!(value.to_string(), line);
+    }
+}
+
+#[test]
+fn tor_txcap_126_the_values_of_a_comparison() {
+    let gap = |net, before, after| Value::Gap {
+        net,
+        before,
+        after,
+        losses: 4_294_967_295,
+        length_ns: 9_223_372_036_854_775_808,
+        no_copy: 12,
+    };
+    let rest = "losses=4294967295 length_ns=9223372036854775808 no_copy=12";
+    let copies = |vl_id, pairs, skew_ns| Value::Copies {
+        vl_id,
+        pairs,
+        skew_ns,
+    };
+    for (value, line) in [
+        (
+            Value::SetupOf {
+                net: Net::B,
+                fields: EXAMPLE_FIELDS.to_owned(),
+            },
+            format!("value setup net=B {EXAMPLE_FIELDS}"),
+        ),
+        (
+            Value::File {
+                net: Net::A,
+                skipped: 1,
+                frames: 20,
+                judged: 19,
+                readings: 3,
+                losses: 7,
+                damaged: 5,
+            },
+            "value file net=A skipped=1 frames=20 judged=19 readings=3 losses=7 damaged=5"
+                .to_owned(),
+        ),
+        (
+            Value::CommonTime { length_ns: 1 },
+            "value common_ns=1".to_owned(),
+        ),
+        (
+            gap(Net::A, Some(7), Some(9)),
+            format!("value gap net=A before=7 after=9 {rest}"),
+        ),
+        (
+            gap(Net::B, None, Some(9)),
+            format!("value gap net=B before=start after=9 {rest}"),
+        ),
+        (
+            gap(Net::B, Some(7), None),
+            format!("value gap net=B before=7 after=end {rest}"),
+        ),
+        (
+            gap(Net::A, None, None),
+            format!("value gap net=A before=start after=end {rest}"),
+        ),
+        (
+            copies(0xABC, 4, Some((-1, 0))),
+            "value copy vl_id=0x0abc pairs=4 skew_min_ns=-1 skew_max_ns=0".to_owned(),
+        ),
+        (
+            copies(17, 0, None),
+            "value copy vl_id=0x0011 pairs=0 skew_min_ns=none skew_max_ns=none".to_owned(),
+        ),
     ] {
         assert_eq!(value.to_string(), line);
     }
@@ -493,6 +599,7 @@ fn tor_txcap_009_failure_lines_in_a_fixed_order_whatever_order_they_were_added_i
         let results = Results {
             failures,
             values: Vec::new(),
+            ..Results::default()
         };
         let out = body(&Report::checked(Identification::default(), results));
         let lines: Vec<&str> = out.lines().collect();
@@ -507,6 +614,7 @@ fn tor_txcap_008_a_failed_write_ends_the_output_with_its_error() {
     let results = Results {
         failures: vec![Failure::not_built(77), Failure::not_built(91)],
         values: vec![Value::Skipped { records: 1 }],
+        ..Results::default()
     };
     for report in [
         Report::checked(ident(), results),

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The `scope-analyze` binary as a user runs it (TOR-TXCAP-001, 008, 009): runs on the `tx_100`
-//! files, whole and with a frame changed, and on a table of one VL, input errors after the
-//! identification, and the same output for the same arguments whatever the environment and the
-//! current folder (exit 2 when its output cannot be written is `failed_write.rs`).
+//! files, whole and with a frame changed, and on a table of one VL, comparisons, input errors
+//! after the identification, and the same output for the same arguments whatever the environment
+//! and the current folder (exit 2 when its output cannot be written is `failed_write.rs`).
 //!
 //! A run without a network is not made here (it needs `unshare` on Linux); the crate's
 //! `clippy.toml` is the guard: it forbids the network types (and the clock, environment, working
@@ -25,7 +25,7 @@ use std::fs;
 use std::path::Path;
 
 use agent_capture::{AgentCapture, Order};
-use common::{Run, Scratch, binary, form_error, output, run_args};
+use common::{Run, Scratch, binary, compare_args, form_error, output, run_args};
 
 /// The environment and folder a run of the binary starts in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +252,46 @@ fn tor_txcap_008_109_a_step_that_could_hide_a_frame_ends_a_run_without_a_failure
     let error = lines.last().unwrap();
     let names = |word: u16| error.split(' ').any(|w| w == word.to_string());
     assert!(names(FRAMES / 2) && names(FRAMES / 2 + 1), "{error}");
+}
+
+/// Verifies TOR-TXCAP-008, 009, 115: a comparison ends with status 0 for a right pair, 1 with a
+/// byte of a frame changed on B and 2 without a clock block on B, and gives the same output twice.
+#[test]
+fn tor_txcap_008_009_115_a_comparison_ends_with_each_status_and_the_same_output_twice() {
+    let dir = Scratch::new("binary-comparison");
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let table = write("table.bin", &one_vl::table_of_both());
+    let [a, b] = one_vl::pair(FRAMES);
+    let a = write("a.pcapng", &a.bytes());
+    let mut changed = b.clone();
+    changed.packets[CHANGED].data[50] ^= 1;
+    let mut no_clock = b.clone();
+    no_clock.clocks.clear();
+    let ends = [(b, 0, "PASS"), (changed, 1, "FAIL"), (no_clock, 2, "ERROR")];
+    for (b, status, end) in ends {
+        let b = write("b.pcapng", &b.bytes());
+        let args = compare_args(&table, &a, &b).into_iter();
+        let args: Vec<String> = args.map(|a| a.into_string().unwrap()).collect();
+        let lines = lines_of(&args, status);
+        assert_eq!(
+            lines[1..4],
+            [
+                format!("input table {table}"),
+                format!("input capture-a {a}"),
+                format!("input capture-b {b}"),
+            ]
+        );
+        assert_eq!(lines.last().unwrap().split(' ').next(), Some(end));
+        let fails = lines
+            .iter()
+            .filter(|l| l.starts_with("FAIL TOR-TXCAP-123 "));
+        assert_eq!(fails.count(), if status == 1 { 2 } else { 0 }, "{lines:?}");
+        assert_eq!(lines_of(&args, status), lines);
+    }
 }
 
 #[test]

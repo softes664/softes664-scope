@@ -120,3 +120,26 @@ fn bytes_that_are_no_utf_8_are_replaced() {
     let os = OsRelease::decode(b"NAME=\"a\xffb\"\n");
     assert_eq!(os.name.as_deref(), Some("a\u{fffd}b"));
 }
+
+/// Verifies: TOR-CAPAG-035 (holds), TOR-CAPAG-035 (fails)
+#[test]
+fn a_boot_id_has_five_groups_of_lower_case_digits() {
+    const ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    for text in [ID.to_owned(), format!("{ID}\n")] {
+        assert_eq!(BootId::decode(&text).unwrap().to_string(), ID);
+    }
+    for text in [
+        "",
+        "\n",
+        "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0",
+        "0f1e2d3c-4b5a-6978-a5b4c3d2e1f0",
+        "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "0f1e2d3-c4b5a-6978-8796-a5b4c3d2e1f0",
+        "0f1e2d3g-4b5a-6978-8796-a5b4c3d2e1f0",
+        " 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n\n",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0-",
+    ] {
+        assert_eq!(BootId::decode(text), None, "{text:?}");
+    }
+}

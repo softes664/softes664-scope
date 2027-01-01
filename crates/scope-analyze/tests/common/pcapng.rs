@@ -282,7 +282,24 @@ pub struct Statistics {
     pub options: Vec<Opt>,
 }
 
+/// The boot of the host in the clock blocks of [`Statistics::clock`].
+pub const BOOT: &str = "0b5c1f3e-9a27-4d10-8e6b-2f4a7c9d0e13";
+
 impl Statistics {
+    /// A clock block of the agent: the card clock stood at `card_ns` between the times `before_ns`
+    /// and `after_ns` of the host clock, with the link up.
+    pub fn clock(card_ns: u64, before_ns: u64, after_ns: u64) -> Statistics {
+        let text = format!(
+            "softes664-clock/1 before_ns={before_ns} after_ns={after_ns} link=up boot={BOOT}"
+        );
+        Statistics {
+            frame: Frame::of(5),
+            interface: 0,
+            stamp: card_ns,
+            options: vec![Opt::bytes(COMMENT, text), Opt::end()],
+        }
+    }
+
     fn block(&self, style: Style) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend(style.order.u32(self.interface));
@@ -299,6 +316,9 @@ pub struct AgentCapture {
     pub section: Section,
     pub interface: Interface,
     pub packets: Vec<Packet>,
+    /// The clock blocks, each before the packet of its index or, at their number, behind the last;
+    /// the indices never fall.
+    pub clocks: Vec<(usize, Statistics)>,
     pub statistics: Statistics,
 }
 
@@ -335,6 +355,7 @@ impl AgentCapture {
                 ],
             },
             packets,
+            clocks: Vec::new(),
             statistics: Statistics {
                 frame: Frame::of(5),
                 interface: 0,
@@ -364,10 +385,19 @@ impl AgentCapture {
         set_comment(&mut self.statistics.options, &text);
     }
 
-    /// The blocks in file order, each made when it is asked for: section, interface, packets,
-    /// statistics.
+    /// The blocks in file order, each made when it is asked for: section, interface, packets with
+    /// the clock blocks among them, statistics.
     pub fn blocks(&self) -> impl Iterator<Item = Vec<u8>> {
-        let packets = self.packets.iter().map(|p| p.block(self.style));
+        assert!(self.clocks.is_sorted_by_key(|(at, _)| *at));
+        assert!(self.clocks.iter().all(|(at, _)| *at <= self.packets.len()));
+        let packets = (0..=self.packets.len()).flat_map(|i| {
+            let from = self.clocks.partition_point(|(at, _)| *at < i);
+            let clocks = self.clocks[from..]
+                .iter()
+                .take_while(move |(at, _)| *at == i);
+            let clocks = clocks.map(|(_, clock)| clock.block(self.style));
+            clocks.chain(self.packets.get(i).map(|p| p.block(self.style)))
+        });
         [
             self.section.block(self.style),
             self.interface.block(self.style),

@@ -3,7 +3,7 @@
 // softes664-scope: capture and visualization tool of softes664
 //! Our pcapng: write then read back, custom blocks, skipping unknown parts, cut and bad files.
 
-use scope_core::model::{LbSource, Meta, Net, RawChannel, Warning, WarningKind};
+use scope_core::model::{Fact, FactKind, LbSource, Meta, Net, RawChannel};
 use scope_file::blocks::{self, KIND_META, KIND_STATS, Stats, Tlv};
 use scope_file::pcapng::{self, PcapngError, Writer};
 
@@ -55,17 +55,17 @@ const NETS: [Option<Net>; 2] = [Some(Net::A), Some(Net::B)];
 
 /// A file: meta, table, 2 IDBs, the frames, stats when `finish`.
 fn write(meta: &Meta, table: Option<&[u8]>, recs: &[(u32, i64, Vec<u8>)], finish: bool) -> Vec<u8> {
-    let mut w = Writer::new(Vec::new(), meta, &NETS, table).unwrap();
+    let mut out = Vec::new();
+    let mut w = Writer::new(&mut out, meta, &NETS, table).unwrap();
     assert_eq!(w.add_interface("enp1s0f0").unwrap(), 0);
     assert_eq!(w.add_interface("enp1s0f1").unwrap(), 1);
     for (i, s, b) in recs {
         w.write_frame(*i, *s, b).unwrap();
     }
     if finish {
-        w.finish(&stats()).unwrap()
-    } else {
-        w.get_ref().clone()
+        w.finish(&stats()).unwrap();
     }
+    out
 }
 
 /// Frames of a channel as (stamp, bytes).
@@ -97,6 +97,25 @@ fn meta_block(d: &[u8]) -> (usize, usize) {
 }
 
 #[test]
+fn a_cut_frame_keeps_its_original_length() {
+    let mut out = Vec::new();
+    let mut w = Writer::new(&mut out, &full_meta(), &[Some(Net::A)], None).unwrap();
+    w.add_interface("cap0").unwrap();
+    // cut, whole, and an original length below that of the bytes
+    for original in [1518, 61, 5] {
+        w.write_cut_frame(0, 7, &[0x11; 61], original).unwrap();
+    }
+    w.write_frame(0, 7, &[0x11; 61]).unwrap();
+    let e = w.write_cut_frame(1, 7, &[1], 2).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    w.finish(&Stats::default()).unwrap();
+    let read = pcapng::read(&out).unwrap();
+    let ch = &read.channels[0];
+    assert_eq!(records(ch), vec![(7, vec![0x11; 61]); 4]);
+    assert_eq!(ch.cut, [(0, 1518)].into());
+}
+
+#[test]
 fn full_file_round_trips_field_by_field() {
     let t = table(4000);
     let recs = frames();
@@ -120,7 +139,7 @@ fn full_file_round_trips_field_by_field() {
     assert_eq!(records(&c.channels[0]), expected(&recs, 0));
     assert_eq!(records(&c.channels[1]), expected(&recs, 1));
     assert_eq!(c.stats, Some(stats()));
-    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert!(c.facts.is_empty(), "{:?}", c.facts);
 }
 
 #[test]
@@ -291,8 +310,8 @@ fn file_cut_in_an_epb_gives_the_frames_before_it() {
         );
         assert_eq!(c.stats, None);
         assert_eq!(
-            c.warnings,
-            vec![Warning::run(WarningKind::FileTruncated { frames: 3 })],
+            c.facts,
+            vec![Fact::of_run(FactKind::FileTruncated { frames: 3 })],
             "cut {cut}"
         );
     }
@@ -304,7 +323,7 @@ fn no_stats_block_is_no_error() {
     let d = write(&full_meta(), Some(&table(10)), &recs, false);
     let c = pcapng::read(&d).unwrap();
     assert_eq!(c.stats, None);
-    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert!(c.facts.is_empty(), "{:?}", c.facts);
     assert_eq!(c.meta, Some(full_meta()));
     assert_eq!(records(&c.channels[1]), expected(&recs, 1));
 }
@@ -625,10 +644,8 @@ fn idb_with_mac(mac: &[u8]) -> Vec<u8> {
 #[test]
 fn malformed_mac_option_gives_no_mac_and_no_error() {
     // SHB and meta, then IDBs whose if_MACaddr is 0, 4 or 7 bytes, then one with 6 bytes.
-    let head = Writer::new(Vec::new(), &Meta::default(), &[], None)
-        .unwrap()
-        .get_ref()
-        .clone();
+    let mut head = Vec::new();
+    Writer::new(&mut head, &Meta::default(), &[], None).unwrap();
     for bad in [&[][..], &[1, 2, 3, 4], &[1, 2, 3, 4, 5, 6, 7]] {
         let mut short = head.clone();
         short.extend(idb_with_mac(bad));

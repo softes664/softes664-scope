@@ -3,7 +3,9 @@
 // softes664-scope: capture and visualization tool of softes664
 //! The bytes of a complete datagram and its UDP checksum.
 
-use super::super::{Part, checksum_holds, payload};
+use scope_decode::frame::Addresses;
+
+use super::super::{Part, checksum, payload};
 use super::ADDR_17;
 use crate::checks::testkit;
 
@@ -72,6 +74,11 @@ fn udp(length: u16, checksum: u16, data: &[u8]) -> Vec<u8> {
         .collect();
     d.extend_from_slice(data);
     d
+}
+
+/// Whether the checksum in the datagram `d` is the one of its other bytes.
+fn checksum_holds(addresses: Addresses, length: u16, d: &[u8]) -> bool {
+    checksum(addresses, length, d).to_be_bytes() == d[6..8]
 }
 
 #[test]

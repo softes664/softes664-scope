@@ -31,7 +31,9 @@
 # with virtual functions, a sending one with a qdisc of somebody;
 # a rate of which fewer hours count than asked for; links that bounce as they come up, and a
 # recorder that hides it;
-# runs that are kept; `first`, the rate and state 1 in one: what it keeps, what ends it, a rate that
+# runs that are kept; the recordings, pcaps and schedules that go once a run has passed, those of
+# one that failed and with --keep;
+# `first`, the rate and state 1 in one: what it keeps, what ends it, a rate that
 # fails or is measured anew, a wrong cable before it; the wait of `rate` until the links rest and
 # the steps of the clocks it counts; the word about tmux; a locale whose numbers have a comma: no
 # program runs in it, the offsets of the time service are whole (these skipped where `locale -a` has
@@ -42,7 +44,7 @@
 # schedules; the link that is cut and closed by the commands of the ports file, with contacts that
 # bounce, with each of them failing, a signal and SIGKILL meanwhile, and without them; which rate of
 # the clocks counts; the command `agent`: the packed agent and recorder at 100 and 10 Mb/s and with
-# the link cut, its files compared, the statistics of the viewer file too, and the results of an
+# the link cut, its files compared, what the viewer counts in them too, and the results of an
 # earlier pack untouched; a sending port that has recorded before, in every state, `first` and
 # `agent`: its queues and receive offloads given back once, before any clock is set or followed, and
 # kept; one that cannot have two queues, refused at the start, and one that does not get them, which

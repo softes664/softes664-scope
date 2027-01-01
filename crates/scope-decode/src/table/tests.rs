@@ -89,12 +89,15 @@ fn offsets_are_those_of_hlr_cfg() {
     let vl = [
         (V_ID, 0),
         (V_LMAX, 2),
+        (V_SKEW_MAX, 4),
         (V_DIR, 6),
         (V_BAG, 7),
         (V_NETWORKS, 8),
         (V_SUB_VL_COUNT, 9),
         (V_SRC_PARTITION, 10),
         (V_RX_SLOTS, 11),
+        (V_INTEGRITY, 12),
+        (V_REDUNDANCY, 13),
     ];
     let port = [
         (P_MAX_MSG, 0),
@@ -105,6 +108,7 @@ fn offsets_are_those_of_hlr_cfg() {
         (P_DST_USER_ID, 10),
         (P_MODE, 12),
         (P_DIR, 13),
+        (P_RX_NETWORK, 14),
         (P_PARTITION, 15),
         (P_SUB_VL, 16),
         (P_DST_KIND, 17),
@@ -117,14 +121,14 @@ fn offsets_are_those_of_hlr_cfg() {
     }
     let sizes = [HEADER_LEN, VL_LEN, PORT_LEN, ENTRY_LEN, NAME_LEN, CRC_START];
     assert_eq!(sizes, [64, 16, 56, 8, 32, 16]);
-    assert_eq!((MAGIC, VERSION, NO_VL), (0x4553_4354, 5, 0xFFFF));
+    assert_eq!((MAGIC, VERSION, NO_VL), (0x4553_4354, 6, 0xFFFF));
     assert_eq!((PERIOD_US, PERIOD_MS), (128_000, 128));
 }
 
 #[test]
 fn tx100_header() {
     let t = tx100();
-    // xxd: 4553 4354 0005 0040 0000 06d8 fbea 4620 | 2026 1210 0000 0001 0103 0300
+    // xxd: 4553 4354 0006 0040 0000 06d8 fbea 4620 | 2026 1210 0000 0001 0103 0300
     assert_eq!((t.header_size, t.total_size), (64, 1752));
     assert_eq!(t.total_size as usize, TX100.len());
     assert_eq!(t.crc32, 0xFBEA_4620);
@@ -139,7 +143,7 @@ fn tx100_header() {
     assert_eq!((t.vl_off, t.port_off), (64, 112));
     // the header line of the text
     let head = TX100_TXT.lines().next().unwrap();
-    assert!(head.starts_with("format version 5, total_size 1752 bytes, crc32 0xfbea4620"));
+    assert!(head.starts_with("format version 6, total_size 1752 bytes, crc32 0xfbea4620"));
 }
 
 #[test]
@@ -266,9 +270,7 @@ fn port_destination_address() {
 fn reserved_bytes_change_no_field_of_the_table() {
     let b = edited(|b| {
         b[27..36].fill(0xEE);
-        b[64 + 4..64 + 6].fill(0xEE);
-        b[64 + 12..64 + 16].fill(0xEE);
-        b[port_at(0, 14)] = 2;
+        b[64 + 14..64 + 16].fill(0xEE);
         b[port_at(0, 19)..port_at(0, 24)].fill(0xEE);
         b[entry_at(5, 7)] = 0xEE;
     });
@@ -422,7 +424,7 @@ fn port_off_not_after_the_vl_records() {
 }
 
 #[test]
-fn table_crc_and_check_head() {
+fn table_crc_is_over_the_bytes_present() {
     assert_eq!(table_crc(TX100), 0xFBEA_4620);
     // a total size past the end counts the bytes present; one that cannot be read, all of them
     let mut b = TX100.to_vec();
@@ -430,10 +432,6 @@ fn table_crc_and_check_head() {
     assert_eq!(table_crc(&b), crc32(&b[16..]));
     assert_eq!(table_crc(&TX100[..10]), crc32(&[]));
     assert_eq!(table_crc(&TX100[..20]), crc32(&TX100[16..20]));
-    assert_eq!(check_head(&TX100[..6]), Ok(()));
-    assert_eq!(check_head(&TX100[..5]), Err(TableError::NotTable));
-    assert_eq!(check_head(b"ESCT\x00\x04"), Err(TableError::Version(4)));
-    assert_eq!(check_head(b"XSCT\x00\x05"), Err(TableError::NotTable));
 }
 
 #[test]
@@ -490,21 +488,64 @@ fn not_a_table() {
 }
 
 #[test]
-fn version_other_than_5() {
-    for v in [4, 6] {
-        let b = edited(|b| b[5] = v);
-        assert_eq!(decode(&b), Err(TableError::Version(v.into())));
+fn version_6_alone_is_judged_and_version_5_read_too() {
+    let of = |v| edited(|b| b[5] = v);
+    assert_eq!(of(6), TX100);
+    for v in [4, 5, 7] {
+        let refused = TableError::Version(v.into());
+        assert_eq!(decode(&of(v)), Err(refused));
+        assert_eq!(decode_first(&of(v)), Err(refused));
+        assert_eq!(header_check(&of(v)), Err(refused));
+    }
+    for v in [5, 6] {
+        assert_eq!(read(&of(v)), Ok(tx100()));
+    }
+    for v in [4, 7] {
+        assert_eq!(read(&of(v)), Err(TableError::Version(v.into())));
     }
     assert_eq!(
         TableError::Version(4).to_string(),
-        "table format version 4, expected 5"
+        "table format version 4, expected 6"
     );
+}
+
+#[test]
+fn a_table_with_many_defects_is_read_as_it_is_decoded() {
+    let mut b = TX100.to_vec();
+    b[6..12].fill(0xEE);
+    b[24..48].fill(0xEE);
+    b[PORTS - 16..PORTS].fill(0xEE);
+    b[port_at(1, 0)..].fill(0xEE);
+    let all = decode(&b).unwrap();
+    assert!(all.diagnostics.len() > 184, "{}", all.diagnostics.len());
+    assert_eq!(read(&b), Ok(all.table.clone()));
+    b[5] = 5;
+    assert_eq!(read(&b), Ok(all.table));
+}
+
+#[test]
+fn the_receive_settings_are_read_as_they_stand() {
+    let mut b = edited(|b| {
+        b[64 + 16 + 4..64 + 16 + 6].copy_from_slice(&[1, 2]);
+        b[64 + 16 + 12..64 + 16 + 14].copy_from_slice(&[3, 4]);
+        b[port_at(1, 14)] = 5;
+    });
+    let mut want = tx100();
+    want.vls[1].skew_max_ms = 0x0102;
+    (want.vls[1].integrity, want.vls[1].redundancy) = (3, 4);
+    want.ports[1].rx_network = 5;
+    want.crc32 = table_crc(&b);
+    assert_eq!(decode(&b).unwrap().table, want);
+    assert_eq!(read(&b).as_ref(), Ok(&want));
+    b[5] = 5;
+    assert_eq!(read(&b), Ok(want));
 }
 
 #[test]
 fn records_past_the_end_are_short() {
     assert_eq!(decode(&TX100[..TX100.len() - 1]), Err(TableError::Short));
     assert_eq!(decode(&TX100[..64]), Err(TableError::Short));
+    assert_eq!(read(&TX100[..TX100.len() - 1]), Err(TableError::Short));
     assert_eq!(
         TableError::Short.to_string(),
         "table shorter than its counts"
@@ -632,35 +673,4 @@ fn no_record_is_read_of_a_table_its_header_refuses() {
         };
         assert_eq!(first.table, header_alone);
     }
-}
-
-#[test]
-fn of_a_table_with_many_defects_the_first_wanted_one_alone_is_kept() {
-    // Every schedule entry has two defects, entries 1 and 4 also a time past the period.
-    let many = edited(|b| {
-        b[46] = 0;
-        for entry in b[ENTRIES..].chunks_mut(8) {
-            entry[6..8].fill(0xFF);
-        }
-        for (i, time_us) in [(1, 128_000_u32), (4, 129_000)] {
-            b[entry_at(i, 0)..entry_at(i, 4)].copy_from_slice(&time_us.to_be_bytes());
-        }
-    });
-    let is_late = |d: &TableDiagnostic| matches!(d.kind, TableDiagnosticKind::EntryTime(_));
-    let all = decode(&many).unwrap();
-    assert!(all.diagnostics.len() > 2 * all.table.entries.len());
-    let late = TableDiagnostic {
-        place: TablePlace::Entry(1),
-        kind: TableDiagnosticKind::EntryTime(128_000),
-    };
-    let first = decode_first_of(&many, is_late).unwrap();
-    assert_eq!(first.diagnostics, [late]);
-    // The header's own defect is not wanted: the records are read.
-    assert_eq!(first.table, all.table);
-    let none = decode_first_of(TX100, is_late).unwrap();
-    assert_eq!(none, decode(TX100).unwrap());
-    assert_eq!(
-        decode_first_of(&many[..63], is_late),
-        Err(TableError::NotTable)
-    );
 }

@@ -6,28 +6,18 @@
 
 use egui::Shape;
 
-use super::ends::a_stops_first;
 use super::*;
 use crate::gui::capture::tests::states;
 
-/// The texts of the list for every file, in order.
-const TEXTS: [&str; 8] = [
+/// The texts of the list for every file without a result, in order.
+const TEXTS: [&str; 2] = [
     "preamble · captured frame · FCS · IFG (light = computed)",
-    "late, or copy missing on the other network",
-    "copies too far apart or with different SNs",
-    "wrong SN or frame field",
-    "not parsed",
-    "allowed jitter",
-    "slot",
-    "slot without frame",
+    "other traffic, or not parsed",
 ];
-/// The texts after them for a file with ends of a capture.
-const ENDS: [&str; 2] = [
-    "no frames of this network",
-    "no copy or message cut at the edge of the capture: not a fault",
-];
+/// The text after them for a file with a lost link.
+const LOST: [&str; 1] = ["link lost: no frames"];
 /// The colours of the parts of each mark, in the order of the texts.
-const MARKS: [&[Color32]; 10] = [
+const MARKS: [&[Color32]; 3] = [
     // the IFG is empty
     &[
         pal::FRAME_LIGHT,
@@ -35,15 +25,8 @@ const MARKS: [&[Color32]; 10] = [
         pal::FRAME_LIGHT,
         Color32::TRANSPARENT,
     ],
-    &[pal::ALERT_DARK],
-    &[pal::APART_DARK],
-    &[pal::RED_DARK],
     &[pal::UNPARSED_DARK],
-    &[pal::JITTER_SWATCH],
-    &[pal::SLOT],
-    &[pal::SLOT_MISSING],
     &[pal::NO_FRAMES],
-    &[pal::AT_END_DARK, pal::AT_END_BORDER],
 ];
 /// The windows the legend is tried in: the least, a smaller one and the one at the start.
 const SIZES: [Vec2; 3] = [Vec2::new(640.0, 360.0), Vec2::new(1280.0, 800.0), SCREEN];
@@ -115,10 +98,10 @@ pub(super) fn line(w: &Window) -> Line {
     }
 }
 
-/// The texts of a file, with those of the ends of a capture if it has `ends`.
-fn wanted(ends: bool) -> Vec<&'static str> {
-    let ends = if ends { &ENDS[..] } else { &[] };
-    [&TEXTS[..], ends].concat()
+/// The texts of a file, with that of a lost link if it has one (`lost`).
+fn wanted(lost: bool) -> Vec<&'static str> {
+    let lost = if lost { &LOST[..] } else { &[] };
+    [&TEXTS[..], lost].concat()
 }
 
 /// The rectangles of the `wanted` texts of the list, `None` unless all of them are painted.
@@ -139,14 +122,14 @@ fn ground(painted: &[&Shape]) -> (usize, Rect) {
 
 /// No text of the list is painted.
 fn closed(w: &Window) -> bool {
-    let all = TEXTS.iter().chain(&ENDS);
+    let all = TEXTS.iter().chain(&LOST);
     !texts(w).iter().any(|t| all.clone().any(|a| *a == t.0))
 }
 
-/// The viewer on the bench capture, or on one with `ends`.
-fn opened(ends: bool) -> Window {
-    if ends {
-        a_stops_first()
+/// The viewer on the bench capture, or on one with a `lost` link.
+fn opened(lost: bool) -> Window {
+    if lost {
+        link_lost::window(true)
     } else {
         Window::open(|_| Start::default())
     }
@@ -203,10 +186,10 @@ fn check_list(w: &Window, wanted: &[&str]) {
 
 #[test]
 fn the_line_holds_the_word_and_the_marks_centred_in_every_window() {
-    for ends in [false, true] {
-        let wanted = wanted(ends);
+    for lost in [false, true] {
+        let wanted = wanted(lost);
         for size in SIZES {
-            let w = resized(opened(ends), size);
+            let w = resized(opened(lost), size);
             let l = line(&w);
             assert_eq!(l.colours, MARKS[..wanted.len()], "{size}: {:?}", l.marks);
             let r = l.rect();
@@ -220,7 +203,7 @@ fn the_line_holds_the_word_and_the_marks_centred_in_every_window() {
             let on_line = on_line.filter(|t| r.y_range().contains(t.1.center().y));
             let words: Vec<String> = on_line.map(|t| t.0).collect();
             assert_eq!(words, ["Legend"], "{size}");
-            // for a screen reader
+            // in the tree of the window
             let named = w.text(&format!("Legend: {}", wanted.join("; ")));
             assert!(named.expand(0.1).contains_rect(r), "{size}: {named}");
         }
@@ -233,24 +216,24 @@ fn the_list_opens_on_the_word_a_mark_and_between_two_marks() {
         let mut w = sized(size);
         let l = line(&w);
         let mid = l.word.center().y;
-        let gap = f32::midpoint(l.marks[1].right(), l.marks[2].left());
+        let gap = f32::midpoint(l.marks[0].right(), l.marks[1].left());
         let on = [
             l.word.center(),
             l.marks[0].center(),
-            l.marks[7].center(),
+            l.marks[1].center(),
             Pos2::new(gap, mid),
             Pos2::new(f32::midpoint(l.word.right(), l.marks[0].left()), mid),
         ];
         let off = [
             Pos2::new(l.word.left() - 8.0, mid),
-            Pos2::new(l.marks[7].right() + 8.0, mid),
-            Pos2::new(l.marks[3].center().x, l.word.top() - 20.0),
+            Pos2::new(l.marks[1].right() + 8.0, mid),
+            Pos2::new(l.marks[1].center().x, l.word.top() - 20.0),
         ];
         for p in on {
             assert!(closed(&w), "{size}: closed before {p}");
             w.hover(p);
             check_list(&w, &TEXTS);
-            assert!(list(&w, &ENDS[..1]).is_none());
+            assert!(list(&w, &LOST[..1]).is_none());
             for q in off {
                 w.hover(p);
                 w.hover(q);
@@ -271,35 +254,23 @@ fn the_list_opens_on_the_word_a_mark_and_between_two_marks() {
     }
 }
 
-/// Without room above the line the list moves down, the longer one over the line, and stays as long
-/// as the pointer does.
 #[test]
 fn the_list_is_whole_in_the_least_window_with_the_details_open() {
-    for ends in [false, true] {
-        let mut w = opened(ends);
+    for lost in [false, true] {
+        let mut w = opened(lost);
         w.app.select_frame(0, 0);
         let mut w = resized(w, SIZES[0]);
-        let wanted = wanted(ends);
+        let wanted = wanted(lost);
         let l = line(&w);
-        w.hover(l.marks[2].center());
+        w.hover(l.marks[1].center());
         for _ in 0..4 {
             check_list(&w, &wanted);
             w.pass(vec![]);
         }
         let last = *list(&w, &wanted).expect("open").last().expect("a text");
-        assert_eq!(last.bottom() > l.word.top(), ends, "{last} over the line");
+        assert!(last.bottom() <= l.word.top(), "{last} above the line");
         w.hover(Pos2::new(20.0, l.word.center().y));
         assert!(closed(&w));
-    }
-}
-
-#[test]
-fn a_file_with_ends_has_their_marks_and_texts_after_the_others() {
-    for size in SIZES {
-        let mut w = resized(a_stops_first(), size);
-        let l = line(&w);
-        w.hover(l.marks[9].center());
-        check_list(&w, &wanted(true));
     }
 }
 
@@ -310,7 +281,7 @@ fn the_open_list_moves_nothing_in_the_window() {
         let l = line(&w);
         w.hover(Pos2::new(20.0, l.word.center().y));
         let before = w.shapes.clone();
-        w.hover(l.marks[4].center());
+        w.hover(l.marks[1].center());
         assert!(!closed(&w));
         assert!(w.shapes.len() > before.len());
         assert!(w.shapes.starts_with(&before), "{size}: only the list added");
@@ -321,7 +292,7 @@ fn the_open_list_moves_nothing_in_the_window() {
 fn clicks_and_keys_on_the_line_do_what_they_do_without_the_list() {
     let mut w = sized(SCREEN);
     let l = line(&w);
-    let p = l.marks[3].center();
+    let p = l.marks[1].center();
     let view = w.app.view;
     w.click(p);
     w.pass(vec![]);
@@ -339,12 +310,47 @@ fn clicks_and_keys_on_the_line_do_what_they_do_without_the_list() {
     assert!(!w.app.search.open);
 }
 
+/// With a result the list is at its longest.
+#[test]
+fn the_list_of_a_file_with_a_result_is_whole_in_the_least_window() {
+    let (mut w, _dir) = judged::opened("missed");
+    w.app.doc.as_mut().expect("a run").reasons.show(false);
+    let mut w = resized(w, SIZES[0]);
+    let l = line(&w);
+    let colours: Vec<_> = l.colours[1..].iter().map(|c| c[0]).collect();
+    let of_schedule = [pal::SLOT, pal::MISSED, pal::NOT_RECORDED];
+    let of_result = [pal::RED_DARK, pal::UNPARSED_DARK];
+    assert_eq!(
+        colours,
+        [&of_result[..], &of_schedule, &[pal::NO_FRAMES]].concat()
+    );
+    w.hover(l.word.center());
+    let wanted = [
+        TEXTS[0],
+        "fault",
+        "check not made, other traffic, or not parsed",
+        "time in the table",
+        "missed",
+        "lost with the link",
+        LOST[0],
+    ];
+    let window = Rect::from_min_size(Pos2::ZERO, w.screen);
+    let rows = list(&w, &wanted).expect("the list is open");
+    assert!(rows.iter().all(|r| window.contains_rect(*r)), "{rows:?}");
+    assert!(rows.is_sorted_by(|a, b| a.bottom() < b.top()), "{rows:?}");
+    // without the places of the frames there is nothing of the schedule
+    let (mut w, _dir) = judged::opened("not-determined");
+    w.hover(line(&w).word.center());
+    assert!(list(&w, &wanted[..3]).is_some());
+    assert!(wanted[3..].iter().all(|t| w.painted_text(t).is_none()));
+}
+
 /// The press comes with the move, before a pass without the list.
 #[test]
 fn a_click_reaches_what_the_open_list_covered() {
     let click = |open: bool| {
         let mut w = sized(SIZES[0]);
-        let (before, mark) = (w.app.view, line(&w).marks[3].center());
+        let (before, mark) = (w.app.view, line(&w).marks[1].center());
         let p = Pos2::new(mark.x, w.geom().rows_rect.bottom() + 25.0);
         if open {
             w.hover(mark);
@@ -363,7 +369,7 @@ fn a_click_reaches_what_the_open_list_covered() {
 #[test]
 fn a_drag_over_the_line_does_not_open_the_list() {
     let mut w = sized(SCREEN);
-    let on = line(&w).marks[3].center();
+    let on = line(&w).marks[1].center();
     let g = w.geom();
     let overview = Pos2::new(600.0, g.rows_rect.bottom() + 25.0);
     for from in [g.rows_rect.center(), overview] {
@@ -387,7 +393,7 @@ fn the_list_does_not_open_through_the_capture_dialog_nor_over_it() {
     let temp = tempfile::tempdir().unwrap();
     for (size, over) in [(SIZES[0], true), (SCREEN, false)] {
         let mut w = sized(size);
-        let on = line(&w).marks[3].center();
+        let on = line(&w).marks[1].center();
         w.app.capture = states::dialog("running", temp.path());
         for _ in 0..3 {
             w.pass(vec![]);
@@ -397,7 +403,7 @@ fn the_list_does_not_open_through_the_capture_dialog_nor_over_it() {
         assert_eq!(closed(&w), over, "{size}");
         if !over {
             let place = |t: &str| texts(&w).iter().position(|p| p.0 == t);
-            assert!(place(TEXTS[7]) < place("Capture"), "under the dialog");
+            assert!(place(TEXTS[1]) < place("Capture"), "under the dialog");
         }
         w.app.capture.open = false;
         w.pass(vec![]);

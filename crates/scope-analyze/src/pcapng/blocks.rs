@@ -7,6 +7,7 @@
 use scope_decode::bytes::{be16, be32, be64, le16, le32, le64};
 
 use super::{PcapngError, PcapngErrorKind};
+use crate::result::codes::Code;
 
 /// The unit every block, option and packet is padded to, bytes (draft 3.1, 3.5, 4.3).
 const ALIGNMENT: usize = 4;
@@ -104,13 +105,14 @@ pub(super) struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
-    /// The defect `kind` at offset `at` of the block.
-    pub(super) fn error(&self, at: usize, kind: PcapngErrorKind) -> PcapngError {
+    /// The defect `kind`, `code` in the result file, at offset `at` of the block.
+    pub(super) fn error(&self, at: usize, kind: PcapngErrorKind, code: Code) -> PcapngError {
         PcapngError {
             // `at` lies in the block and the block in the file, so the sum is at most its length.
             offset: self.offset.saturating_add(at),
             record: None,
             kind,
+            code,
         }
     }
 
@@ -130,7 +132,7 @@ impl<'a> Block<'a> {
     }
 
     fn field<T>(&self, value: Option<T>) -> Result<T, PcapngError> {
-        value.ok_or_else(|| self.error(0, PcapngErrorKind::CutBlock))
+        value.ok_or_else(|| self.error(0, PcapngErrorKind::CutBlock, Code::Cap020))
     }
 
     /// The bytes from `at` to the last total length; none when that comes first.
@@ -146,6 +148,8 @@ pub(super) struct Walk<'a> {
     order: ByteOrder,
     /// File offset of the next block.
     at: usize,
+    /// The number of blocks taken.
+    taken: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -155,17 +159,19 @@ impl<'a> Walk<'a> {
             file,
             order: ByteOrder::Big,
             at: 0,
+            taken: 0,
         };
         let found = walk.next_type()?;
         if found != SECTION.code {
-            return Err(walk.error(0, PcapngErrorKind::BlockType(found)));
+            return Err(walk.error(0, PcapngErrorKind::BlockType(found), Code::Cap001));
         }
         let magic = ByteOrder::Big.u32(file, AT_MAGIC);
-        let magic = magic.ok_or_else(|| walk.error(0, PcapngErrorKind::CutBlock))?;
+        let magic = magic.ok_or_else(|| walk.cut())?;
         if magic == MAGIC.swap_bytes() {
             walk.order = ByteOrder::Little;
         } else if magic != MAGIC {
-            return Err(walk.error(AT_MAGIC, PcapngErrorKind::ByteOrderMagic(magic)));
+            let kind = PcapngErrorKind::ByteOrderMagic(magic);
+            return Err(walk.error(AT_MAGIC, kind, Code::Cap003));
         }
         Ok(walk)
     }
@@ -174,10 +180,14 @@ impl<'a> Walk<'a> {
     pub(super) fn next_type(&self) -> Result<u32, PcapngError> {
         let rest = self.rest();
         if rest.is_empty() {
-            return Err(self.error(0, PcapngErrorKind::MissingBlock));
+            let code = match self.taken {
+                0 => Code::Cap001,
+                1 => Code::Cap006,
+                _ => Code::Cap016,
+            };
+            return Err(self.error(0, PcapngErrorKind::MissingBlock, code));
         }
-        let found = self.order.u32(rest, 0);
-        found.ok_or_else(|| self.error(0, PcapngErrorKind::CutBlock))
+        self.order.u32(rest, 0).ok_or_else(|| self.cut())
     }
 
     /// Takes the next block, which has to be one of `form`.
@@ -186,23 +196,36 @@ impl<'a> Walk<'a> {
     pub(super) fn block(&mut self, form: &BlockForm) -> Result<Block<'a>, PcapngError> {
         let found = self.next_type()?;
         if found != form.code {
-            return Err(self.error(0, PcapngErrorKind::BlockType(found)));
+            let code = match (self.taken, found) {
+                (0, _) => Code::Cap001,
+                (1, _) => Code::Cap006,
+                (_, code) if code == SECTION.code => Code::Cap002,
+                (_, code) if code == INTERFACE.code => Code::Cap007,
+                _ => Code::Cap013,
+            };
+            return Err(self.error(0, PcapngErrorKind::BlockType(found), code));
         }
-        let cut = self.error(0, PcapngErrorKind::CutBlock);
+        let cut = self.cut();
         let rest = self.rest();
         let first = self.order.u32(rest, AT_LENGTH).ok_or(cut)?;
         let len = usize::try_from(first).map_err(|_| cut)?;
         // The sum of two small constants.
         let least = EMPTY_BLOCK_LEN.saturating_add(form.fixed_len);
         if len < least || !len.is_multiple_of(ALIGNMENT) {
-            return Err(self.error(AT_LENGTH, PcapngErrorKind::BlockLength(first)));
+            let code = if len.is_multiple_of(ALIGNMENT) {
+                Code::Cap020
+            } else {
+                Code::Cap018
+            };
+            return Err(self.error(AT_LENGTH, PcapngErrorKind::BlockLength(first), code));
         }
         let bytes = rest.get(..len).ok_or(cut)?;
         // The block holds at least its two total lengths.
         let at_last = len.saturating_sub(LAST_LENGTH_LEN);
         let last = self.order.u32(bytes, at_last).ok_or(cut)?;
         if first != last {
-            return Err(self.error(AT_LENGTH, PcapngErrorKind::BlockLengths { first, last }));
+            let kind = PcapngErrorKind::BlockLengths { first, last };
+            return Err(self.error(AT_LENGTH, kind, Code::Cap017));
         }
         let block = Block {
             offset: self.at,
@@ -211,6 +234,7 @@ impl<'a> Walk<'a> {
         };
         // The block lies in the file, so its end is at most the length of the file.
         self.at = self.at.saturating_add(len);
+        self.taken = self.taken.saturating_add(1);
         Ok(block)
     }
 
@@ -219,13 +243,19 @@ impl<'a> Walk<'a> {
         self.file.get(self.at..).unwrap_or_default()
     }
 
-    /// The defect `kind` at offset `at` of the next block.
-    pub(super) fn error(&self, at: usize, kind: PcapngErrorKind) -> PcapngError {
+    /// The defect of a next block that runs past the end of the file.
+    fn cut(&self) -> PcapngError {
+        self.error(0, PcapngErrorKind::CutBlock, Code::Cap019)
+    }
+
+    /// The defect `kind`, `code` in the result file, at offset `at` of the next block.
+    fn error(&self, at: usize, kind: PcapngErrorKind, code: Code) -> PcapngError {
         PcapngError {
             // `at` is the offset of a field in a block header, `self.at` at most the file's length.
             offset: self.at.saturating_add(at),
             record: None,
             kind,
+            code,
         }
     }
 }

@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
+use egui::text_edit::TextEditState;
 use egui::{
-    Color32, FontId, Galley, Id, Key, MouseWheelSource, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    Color32, FontId, Galley, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
-use super::table_search::{Row, Step};
 use crate::gui::palette as pal;
 
 /// Height of a field, a button and an item of a list.
@@ -35,8 +35,6 @@ const RADIUS: f32 = 7.0;
 const WIDE_RADIUS: f32 = 8.0;
 /// From the border of a button to its text.
 const BUTTON_PAD: f32 = 16.0;
-/// The least width of a chosen item's name that gives way to its folder: some ten letters.
-const NAME_LEAST: f32 = 80.0;
 /// Opacity of what cannot be used now.
 const OFF: f32 = 0.6;
 /// Items of a list that show at once; a longer one scrolls.
@@ -147,7 +145,7 @@ pub fn paragraph(ui: &mut Ui, text: &str, ink: Ink) {
     draw(ui, rect.min, &galley, ink);
 }
 
-/// Gives a drawn text to screen readers.
+/// Names a drawn text in egui's tree of the window, where the tests find it.
 pub fn named(ui: &Ui, rect: Rect, text: &str) {
     let r = ui.interact(rect, ui.scope_id().with(("text", text)), Sense::hover());
     r.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
@@ -192,14 +190,65 @@ pub struct FieldText<'a> {
     pub hint: &'a str,
 }
 
-/// Id of the [`field`] `name` of `ui`.
-pub fn field_id(ui: &Ui, name: &str) -> Id {
-    ui.scope_id().with(("field", name))
+/// The id of the field `about`.
+fn field_id(ui: &Ui, about: &FieldText) -> Id {
+    ui.scope_id().with(("field", about.name))
 }
 
 /// A field to type in; `wrong` gives it the border of an error.
 pub fn field(ui: &mut Ui, rect: Rect, about: &FieldText, text: &mut String, wrong: bool) {
-    let id = field_id(ui, about.name);
+    field_in(ui, rect, about, text, wrong, pal::DIALOG_TEXT);
+}
+
+/// A [`field`] for the path of a file: while nobody types there, a path too long for it shows its end, where
+/// the name is.
+pub fn path_field(
+    ui: &mut Ui,
+    rect: Rect,
+    about: &FieldText,
+    text: &mut String,
+    wrong: bool,
+) -> Response {
+    let id = field_id(ui, about);
+    let inner = rect.shrink2(vec2(PAD, 0.0));
+    let end = tail(ui, text, inner.width());
+    if end == *text || ui.memory(|m| m.has_focus(id)) {
+        return field_in(ui, rect, about, text, wrong, pal::DIALOG_TEXT);
+    }
+    // egui shows the beginning: it is there for the pointer and the keyboard, and the end is drawn over it
+    let r = field_in(ui, rect, about, text, wrong, Color32::TRANSPARENT);
+    text_in(ui, inner, Side::Left, &end, ink(TEXT, pal::DIALOG_TEXT));
+    if r.has_focus()
+        && let Some(mut state) = TextEditState::load(ui.ctx(), id)
+    {
+        let end = CCursor::new(text.chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::one(end)));
+        state.store(ui.ctx(), id);
+    }
+    r
+}
+
+/// `text` as a field of this `width` shows it: one that is too long begins with `…`.
+pub fn tail(ui: &Ui, text: &str, width: f32) -> String {
+    let fits = |text: &str| width_of(ui, text, ink(TEXT, pal::DIALOG_TEXT)) <= width;
+    if fits(text) {
+        return text.to_owned();
+    }
+    let from: Vec<&str> = text.char_indices().map(|(i, _)| &text[i..]).collect();
+    let cut = from.partition_point(|end| !fits(&format!("…{end}")));
+    format!("…{}", from.get(cut).unwrap_or(&""))
+}
+
+/// A field whose text has this `colour`.
+fn field_in(
+    ui: &mut Ui,
+    rect: Rect,
+    about: &FieldText,
+    text: &mut String,
+    wrong: bool,
+    colour: Color32,
+) -> Response {
+    let id = field_id(ui, about);
     let border = if ui.memory(|m| m.has_focus(id)) {
         pal::FIELD_FOCUS
     } else if wrong {
@@ -216,7 +265,7 @@ pub fn field(ui: &mut Ui, rect: Rect, about: &FieldText, text: &mut String, wron
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO)
         .font(FontId::proportional(TEXT))
-        .text_color(pal::DIALOG_TEXT)
+        .text_color(colour)
         .hint_text(
             egui::RichText::new(about.hint)
                 .size(TEXT)
@@ -231,6 +280,7 @@ pub fn field(ui: &mut Ui, rect: Rect, about: &FieldText, text: &mut String, wron
     if around.on_hover_cursor(egui::CursorIcon::Text).clicked() {
         r.request_focus();
     }
+    r
 }
 
 /// A field that cannot be changed now.
@@ -244,80 +294,37 @@ pub fn locked_field(ui: &Ui, rect: Rect, text: &str) {
 /// What a drop-down shows.
 pub struct Choice<'a> {
     pub name: &'a str,
-    pub chosen: Option<Chosen<'a>>,
-    pub wrong: bool,
+    pub chosen: Option<&'a str>,
     pub open: bool,
 }
 
-/// The chosen item of a drop-down, and what stands beside it, or empty.
-#[derive(Clone, Copy)]
-pub struct Chosen<'a> {
-    pub name: &'a str,
-    /// The folder that tells it from others of its name.
-    pub folder: &'a str,
-    /// Where it comes from.
-    pub origin: &'a str,
-}
-
 /// The closed part of a drop-down: the chosen item and the arrow. Its list is [`list`].
-pub fn drop_down(ui: &mut Ui, rect: Rect, choice: &Choice, enabled: bool) -> Response {
-    let mut info = WidgetInfo::labeled(Role::ComboBox, enabled, choice.name);
-    info.current_text_value = choice.chosen.map(|c| {
-        let parts = [c.name, c.folder, c.origin];
-        let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-        parts.join(", ")
-    });
+pub fn drop_down(ui: &mut Ui, rect: Rect, choice: &Choice) -> Response {
+    let mut info = WidgetInfo::labeled(Role::ComboBox, true, choice.name);
+    info.current_text_value = choice.chosen.map(str::to_owned);
     let r = clickable(ui, rect, ("drop-down", choice.name), &info);
     let border = if r.has_focus() {
         pal::FIELD_FOCUS
-    } else if choice.wrong {
-        pal::TEXT_ERROR
-    } else if r.hovered() && enabled {
+    } else if r.hovered() {
         pal::CHECK_BORDER
     } else {
         pal::FIELD_BORDER
     };
-    faded(ui, enabled, |ui| {
-        panel(ui, rect, pal::FIELD, border);
-        let mut inner = rect.shrink2(vec2(PAD, 0.0));
-        let arrow = cut_right(&mut inner, 10.0);
-        triangle(
-            ui,
-            arrow.center(),
-            if choice.open { Turn::Up } else { Turn::Down },
-            pal::DIALOG_WEAK,
-        );
-        if let Some(chosen) = &choice.chosen {
-            chosen_texts(ui, inner, chosen);
-        } else {
-            let hint = ink(TEXT, pal::FIELD_HINT);
-            text_in(ui, inner, Side::Left, "not chosen", hint);
-        }
-    });
+    panel(ui, rect, pal::FIELD, border);
+    let mut inner = rect.shrink2(vec2(PAD, 0.0));
+    let arrow = cut_right(&mut inner, 10.0);
+    triangle(
+        ui,
+        arrow.center(),
+        if choice.open { Turn::Up } else { Turn::Down },
+        pal::DIALOG_WEAK,
+    );
+    let (text, colour) = match choice.chosen {
+        Some(name) => (name, pal::DIALOG_TEXT),
+        None => ("not chosen", pal::FIELD_HINT),
+    };
+    text_in(ui, inner, Side::Left, text, ink(TEXT, colour));
     r
-}
-
-/// The name in the main colour and, weak at the right, `folder · origin`. The origin is always
-/// whole. The name gives way to the folder, but not below [`NAME_LEAST`]; then the folder is cut.
-fn chosen_texts(ui: &Ui, mut rect: Rect, chosen: &Chosen) {
-    let main = ink(TEXT, pal::DIALOG_TEXT);
-    let weak = ink(TEXT, pal::DIALOG_MORE);
-    if !chosen.origin.is_empty() {
-        let cut = cut_right(&mut rect, width_of(ui, chosen.origin, weak).ceil());
-        text_in(ui, cut, Side::Right, chosen.origin, weak);
-        if !chosen.folder.is_empty() {
-            let gap = Rect::from_x_y_ranges(rect.right()..=cut.left(), rect.y_range());
-            text_in(ui, gap, Side::Centre, "·", weak);
-        }
-    }
-    if !chosen.folder.is_empty() {
-        let name = width_of(ui, chosen.name, main).ceil().min(NAME_LEAST);
-        let room = rect.width() - GAP - name;
-        let width = width_of(ui, chosen.folder, weak).ceil().min(room);
-        let cut = cut_right(&mut rect, width);
-        text_in(ui, cut, Side::Right, chosen.folder, weak);
-    }
-    text_in(ui, rect, Side::Left, chosen.name, main);
 }
 
 /// `left` in the main colour and the weak `right`, on one line. When both are long each has half of
@@ -332,24 +339,6 @@ fn two_texts(ui: &Ui, mut rect: Rect, left: &str, right: &str) {
         text_in(ui, cut, Side::Right, right, weak);
     }
     text_in(ui, rect, Side::Left, left, main);
-}
-
-/// The box of an open list, `rows` items high, in which `items` draws them, given the part of it
-/// that shows; more of them scroll.
-fn list_box(ui: &mut Ui, name: &str, rows: usize, items: impl FnOnce(&mut Ui, Rect)) -> Rect {
-    // display only: a list is short
-    let rect = space(ui, rows as f32 * FIELD_HEIGHT + 2.0);
-    panel(ui, rect, pal::FIELD, pal::FIELD_BORDER);
-    let inner = rect.shrink(1.0);
-    let builder = egui::UiBuilder::new()
-        .max_rect(inner)
-        .id_salt(("list", name));
-    ui.scope_builder(builder, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| items(ui, inner));
-    });
-    rect
 }
 
 /// The ground of an item, with the corners of the list's box at its `top` and `bottom`.
@@ -382,7 +371,15 @@ pub fn list(
     chosen: Option<usize>,
 ) -> (Rect, Option<usize>) {
     let mut clicked = None;
-    let rect = list_box(ui, name, items.len().min(LIST_ITEMS), |ui, _| {
+    // display only: a list is short
+    let height = items.len().min(LIST_ITEMS) as f32 * FIELD_HEIGHT + 2.0;
+    let rect = space(ui, height);
+    panel(ui, rect, pal::FIELD, pal::FIELD_BORDER);
+    let builder = egui::UiBuilder::new()
+        .max_rect(rect.shrink(1.0))
+        .id_salt(("list", name));
+    let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    let show = |ui: &mut Ui| {
         for (i, (text, detail)) in items.iter().enumerate() {
             let item = space(ui, FIELD_HEIGHT);
             let is = chosen == Some(i);
@@ -401,167 +398,9 @@ pub fn list(
                 clicked = Some(i);
             }
         }
-    });
-    (rect, clicked)
-}
-
-/// A key of a list with a search field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListKey {
-    Move(Step),
-    Take,
-    Close,
-}
-
-/// Gives the keyboard to the field with the id `field` and takes the keys of its list out of the
-/// input: for egui Enter and Esc would end the typing, and Tab or an arrow could move the keyboard,
-/// which is held here. Call it before the field is drawn.
-pub fn list_keys(ui: &Ui, field: Id) -> Vec<ListKey> {
-    let mut keys = Vec::new();
-    ui.input_mut(|i| {
-        i.events.retain(|e| {
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = e
-            else {
-                return true;
-            };
-            let taken = match key {
-                _ if modifiers.any() => return true,
-                Key::ArrowUp => ListKey::Move(Step::Up),
-                Key::ArrowDown => ListKey::Move(Step::Down),
-                Key::Enter => ListKey::Take,
-                Key::Escape => ListKey::Close,
-                _ => return true,
-            };
-            // an Enter still held from opening the list takes nothing
-            if taken != ListKey::Take || !repeat {
-                keys.push(taken);
-            }
-            false
-        });
-    });
-    ui.memory_mut(|m| {
-        m.request_focus(field);
-        // egui has read the keys already
-        m.move_focus(egui::FocusDirection::None);
-    });
-    keys
-}
-
-/// A list whose rows a search field above it leaves.
-pub struct SearchedList<'a> {
-    pub name: &'a str,
-    pub rows: &'a [Row],
-    /// The chosen table.
-    pub chosen: Option<usize>,
-    /// The marked one of `rows`.
-    pub marked: Option<usize>,
-    /// The mark goes to the row under the pointer, by [`pointer_marks`].
-    pub follow: bool,
-    /// Bring the marked row into view.
-    pub reveal: bool,
-    /// Rows its box has room for, however many there are.
-    pub height: usize,
-    /// What stands in it when there are none.
-    pub none: &'a str,
-}
-
-/// What the pointer does in a [`SearchedList`].
-pub struct Pointed {
-    pub clicked: Option<usize>,
-    /// The table whose row it came to, with [`SearchedList::follow`].
-    pub reached: Option<usize>,
-}
-
-/// Rows of a list of `all` that fit in `height` with its border, at least one.
-pub fn rows_in(height: f32, all: usize) -> usize {
-    let fit = |rows: &usize| *rows as f32 * FIELD_HEIGHT + 2.0 <= height;
-    let most = all.min(LIST_ITEMS);
-    (1..=most).rev().find(fit).unwrap_or(1)
-}
-
-/// Whether the pointer marks the row under it in this pass: it moved or the wheel turned. Rows that
-/// keys or text bring under a pointer at rest do not count, nor do those of a scroll that ran when
-/// the text changed (`anew`). That one is kept in `running` until it ends, a new one begins or the
-/// pointer moves.
-pub fn pointer_marks(ui: &Ui, anew: bool, running: &mut Option<MouseWheelSource>) -> bool {
-    use MouseWheelSource::{Momentum, Trackpad, Wheel};
-    use egui::TouchPhase::{End, Start};
-    ui.input(|i| {
-        let mut wheel = i.events.iter().filter_map(|e| match e {
-            egui::Event::MouseWheel { phase, source, .. } => Some((*phase, *source)),
-            _ => None,
-        });
-        if anew {
-            // the momentum may still come after the fingers
-            let lifted = wheel.any(|w| w == (End, Trackpad));
-            *running = i.scroll_source().or(lifted.then_some(Trackpad));
-            return false;
-        }
-        let moved = i.pointer.delta() != Vec2::ZERO;
-        // the momentum of a trackpad begins too, but goes on with the scroll of the fingers
-        let of_fingers = matches!(running, Some(Trackpad | Momentum));
-        let begins = wheel.any(|(phase, source)| {
-            phase == Start && source != Momentum || source == Wheel && of_fingers
-        });
-        let ended = |of: &MouseWheelSource| !i.is_scrolling() && *of != Trackpad;
-        *running = running.filter(|of| !moved && !begins && !ended(of));
-        moved || running.is_none() && i.smooth_scroll_delta() != Vec2::ZERO
-    })
-}
-
-/// Draws a [`SearchedList`]. The keyboard stays in its field: the rows do not take it.
-pub fn searched_list(ui: &mut Ui, list: &SearchedList) -> (Rect, Pointed) {
-    let mut pointed = Pointed {
-        clicked: None,
-        reached: None,
     };
-    let rect = list_box(ui, list.name, list.height, |ui, inner| {
-        if list.rows.is_empty() {
-            let item = space(ui, FIELD_HEIGHT);
-            let grey = ink(TEXT, pal::DIALOG_WEAK);
-            let at = item.shrink2(vec2(PAD - 1.0, 0.0));
-            text_in(ui, at, Side::Left, list.none, grey);
-            named(ui, item, list.none);
-        }
-        for (i, row) in list.rows.iter().enumerate() {
-            let item = space(ui, FIELD_HEIGHT);
-            let is = list.chosen == Some(row.table);
-            let r = ui.interact(item, ui.scope_id().with(("item", row.table)), Sense::CLICK);
-            r.widget_info(|| {
-                let comma = if row.detail.is_empty() { "" } else { ", " };
-                let name = format!("{}{comma}{}", row.name, row.detail);
-                WidgetInfo::selected(Role::ListBoxOption, true, is, name)
-            });
-            let marked = list.marked == Some(i);
-            if marked && list.reveal {
-                ui.scroll_to_rect_animation(item, None, egui::style::ScrollAnimation::none());
-            }
-            let ground = if is {
-                Some(pal::LIST_CHOSEN)
-            } else {
-                marked.then_some(pal::LIST_HOVER)
-            };
-            if let Some(colour) = ground {
-                // the row in which the box begins or ends, as it is scrolled now
-                let at_box = (item.top() <= inner.top(), item.bottom() >= inner.bottom());
-                item_ground(ui, item.intersect(inner), at_box, colour);
-            }
-            item_texts(ui, item, i == 0, &row.name, &row.detail);
-            if list.follow && r.hovered() {
-                pointed.reached = Some(row.table);
-            }
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                pointed.clicked = Some(row.table);
-            }
-        }
-    });
-    (rect, pointed)
+    ui.scope_builder(builder, |ui| scroll.show(ui, show));
+    (rect, clicked)
 }
 
 /// Width of a button with `text`.
@@ -613,7 +452,7 @@ pub fn wide_button(ui: &mut Ui, rect: Rect, text: &str, ground: Color32, enabled
                 .rect_stroke(rect, WIDE_RADIUS, focus, StrokeKind::Inside);
         }
         // a grey button that is off looks like any other one
-        let label = if coloured || enabled {
+        let label = if enabled {
             strong(16.0, pal::FRAME_TEXT)
         } else {
             ink(16.0, pal::DIALOG_TEXT)
@@ -631,8 +470,8 @@ pub struct ChannelRow<'a> {
     pub port: &'a str,
     /// At the right end, and whether all is well.
     pub state: (&'a str, bool),
-    /// With a box to tick: its state, and whether it can be changed.
-    pub tick: Option<(bool, bool)>,
+    /// With a box to tick: its state.
+    pub tick: Option<bool>,
 }
 
 /// The row of a channel; `true` when its box was clicked.
@@ -643,8 +482,8 @@ pub fn channel_row(ui: &mut Ui, row: &ChannelRow) -> bool {
     let mut inner = rect.shrink2(vec2(PAD, 0.0));
     let mut clicked = false;
     let whole = format!("{}, {}, {}", row.name, row.port, row.state.0);
-    if let Some((ticked, enabled)) = row.tick {
-        let info = WidgetInfo::selected(Role::CheckBox, enabled, ticked, &whole);
+    if let Some(ticked) = row.tick {
+        let info = WidgetInfo::selected(Role::CheckBox, true, ticked, &whole);
         let r = clickable(ui, rect, ("channel", row.name), &info);
         clicked = r.clicked();
         let centre = pos2(inner.left() + BOX / 2.0, inner.center().y);
@@ -779,6 +618,20 @@ pub fn progress_bar(ui: &mut Ui, part: f32, text: &str) -> Rect {
     text_in(ui, rect, Side::Centre, text, ink(TEXT, pal::DIALOG_TEXT));
     named(ui, rect, text);
     rect
+}
+
+/// Ground, border and shadow of a window over the main view.
+pub fn window_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(pal::DIALOG)
+        .stroke(Stroke::new(1.0, pal::DIALOG_BORDER))
+        .corner_radius(12)
+        .shadow(egui::Shadow {
+            offset: [0, 12],
+            blur: 40,
+            spread: 0,
+            color: pal::DIALOG_SHADOW,
+        })
 }
 
 /// Id of the remembered state of the dialog's window.

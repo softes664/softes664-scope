@@ -10,6 +10,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use scope_decode::table::Table;
+
 use super::*;
 use crate::checks::testkit::Random;
 
@@ -19,10 +21,11 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// The records of six periods of 131 frames that are lost, a mark on the record after each.
 const LOST: [Range<usize>; 2] = [270..275, 420..480];
 
-/// A capture of the kit's table of the largest J with the records of [`LOST`] gone, changed 1 to 3
-/// times as `seed` gives: some frames late by about J, all from one on, a frame gone without a
+/// The kit's table of the largest J, the records of a capture of it and the losses marked on them,
+/// each by the index of its record. The records of [`LOST`] are gone and the capture is changed 1
+/// to 3 times as `seed` gives: some frames late by about J, all from one on, a frame gone without a
 /// mark, a mark more, a mark gone, another sequence number, a frame of no VL, or a frame too early.
-fn changed(seed: u64) -> Setup {
+pub(super) fn changed(seed: u64) -> (Table, Vec<Rec>, Vec<(usize, u32)>) {
     let t = testkit::sample_most_jitter();
     let mut random = Random(seed);
     let all = testkit::recs(&testkit::run(&t, 6));
@@ -60,14 +63,12 @@ fn changed(seed: u64) -> Setup {
     }
     let marks: Vec<(usize, u32)> = recs.iter().map(|r| r.1).enumerate().collect();
     let marks: Vec<(usize, u32)> = marks.into_iter().filter(|mark| mark.1 > 0).collect();
-    let recs: Vec<Rec> = recs.into_iter().map(|r| r.0).collect();
-    let file = testkit::marked_file(&recs, &marks);
-    Setup::n().table(&testkit::encode(&t)).capture(&file)
+    (t, recs.into_iter().map(|r| r.0).collect(), marks)
 }
 
 /// The output lines and the status of the run on `setup`, which must end within [`DEADLINE`]; a
 /// panic of it is one of the test, which names its `seed`.
-fn run_in_time(seed: u64, setup: Setup) -> (Vec<String>, u8) {
+pub(super) fn run_in_time(seed: u64, setup: Setup) -> (Vec<String>, u8) {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let _ = send.send(setup.run());
@@ -135,7 +136,10 @@ const ENDS: [(&str, u32); 7] = [
 fn tor_txcap_012_109_changed_captures_with_marks_reach_each_end() {
     let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
     for seed in 1..=200 {
-        let (lines, status) = run_in_time(seed, changed(seed));
+        let (t, recs, marks) = changed(seed);
+        let file = testkit::marked_file(&recs, &marks);
+        let setup = Setup::n().table(&testkit::encode(&t)).capture(&file);
+        let (lines, status) = run_in_time(seed, setup);
         *counts.entry(end_of(seed, &lines, status)).or_default() += 1;
     }
     for (end, least) in ENDS {

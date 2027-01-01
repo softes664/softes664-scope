@@ -145,7 +145,11 @@ put_back() {
 }
 
 first() { head -n 1 "$out"; }
-last() { tail -n 1 "$out"; }
+# last: the last line but that with the size of the results, which `size_told` looks at.
+last() { sed '/^The results in .* take [0-9]* MB\.$/d' "$out" | tail -n 1; }
+size_told() {
+    [[ $(tail -n 1 "$out") == "The results in ${results:-$world/data} take "[0-9]*" MB." ]]
+}
 # last_is PATTERN
 # shellcheck disable=SC2053 # a pattern
 last_is() { [[ $(last) == $1 ]] || { last >&2 && return 1; }; }

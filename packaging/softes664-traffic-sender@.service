@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The traffic sender, started by softes664-traffic-sender.socket for one connection.
+# install-traffic-sender.sh puts it into /etc/systemd/system/, with a file beside it that says which
+# ports may be sent on; docs/traffic-sender.md tells what each right is for.
+
+[Unit]
+Description=Traffic sender of softes664-scope
+# The program ends with status 2 when it refuses; such a unit is not kept as failed.
+CollectMode=inactive-or-failed
+
+[Service]
+# AGENT_DATA, the data folder of the capture agent, and PORTS come from the file of the installation,
+# softes664-traffic-sender@.service.d/ports.conf.
+ExecStart=/usr/local/bin/softes664-traffic-sender serve --config /etc/softes664-scope/capture-recorder.conf --agent-data $AGENT_DATA $PORTS
+# After every end, also when the program was killed: puts back what is still changed.
+ExecStopPost=/usr/local/bin/softes664-traffic-sender put-back
+
+# The connection is the input and the output of the program; what it says beside goes to the journal.
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+
+# There is no User=: the program runs as root, because the clock of a port (/dev/ptpN) belongs to
+# root. Of the rights of root it has these alone.
+# CAP_NET_ADMIN: the settings and queues of the ports. CAP_NET_RAW: to send whole frames.
+# CAP_SYS_NICE: real-time priority. CAP_IPC_LOCK: to keep its memory from being paged out.
+# Without CAP_SYS_TIME it cannot touch the system time; without CAP_DAC_OVERRIDE and
+# CAP_DAC_READ_SEARCH the modes of files hold for it too.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
+# To see from the agent's lock files, which this group may read, whether a port is being recorded.
+SupplementaryGroups=softes664-scope
+# The limits that go with CAP_IPC_LOCK and CAP_SYS_NICE.
+LimitMEMLOCK=infinity
+LimitRTPRIO=50
+
+# No program that it starts gets more rights.
+NoNewPrivileges=yes
+# It writes no file but in its folder below, in /sys, /proc and /dev, and in a /tmp of its own.
+ProtectSystem=strict
+PrivateTmp=yes
+# It sees no home folder.
+ProtectHome=yes
+
+# /run/softes664-traffic-sender, for the notes of what is changed and the marks of the ports, which
+# the capture agent reads. It is kept after the end, as they are when something was not put back.
+RuntimeDirectory=softes664-traffic-sender
+RuntimeDirectoryPreserve=yes
+
+# A stop goes to the program alone, which puts everything back; what it has started just then (`tc`)
+# is not ended with it.
+KillMode=mixed
+# Each program that it starts has 20 s. When all of them hang, it takes 35 s until a stop is heeded and 40 s
+# for each port: 115 s. The put-back above has as long again.
+TimeoutStopSec=180

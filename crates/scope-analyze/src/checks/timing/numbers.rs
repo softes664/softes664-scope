@@ -10,6 +10,8 @@ use super::super::pauses::{LOST_OUT_OF_RANGE, Passed};
 use super::super::placement::{placed, vl_name};
 use super::super::{Inputs, Outcome};
 use crate::out::Failure;
+use crate::result::codes::Code;
+use crate::result::reasons::Place;
 
 /// The UID of the check of the sequence numbers across a pause.
 const UID_077: u16 = 77;
@@ -34,7 +36,7 @@ pub(in crate::checks) struct LastFrame {
 ///
 /// Implements: TOR-TXCAP-077
 pub(in crate::checks) fn check_077(inputs: &Inputs<'_>) -> Outcome {
-    let mut out = Outcome::default();
+    let mut out = Outcome::of(inputs);
     // Without a placement the entries that went by in the pauses are not known.
     if placed(inputs).is_none() {
         return out;
@@ -58,6 +60,14 @@ pub(in crate::checks) fn check_077(inputs: &Inputs<'_>) -> Outcome {
                 let next = advanced(before.sn, entries);
                 if sn == next {
                     continue;
+                }
+                let place = Place::Frame(record);
+                let before_record = before.record.into();
+                if sn == 0 {
+                    out.reasons.add(Code::Seq004, place, &[before_record]);
+                } else {
+                    let values = [sn.into(), next.into(), before_record, entries.into()];
+                    out.reasons.add(Code::Seq003, place, &values);
                 }
                 format!(
                     "sequence number {sn} is not {next}: frame {} has {}, TX entries of the VL in \

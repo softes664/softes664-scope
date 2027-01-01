@@ -12,8 +12,8 @@ use super::super::segments::{Chosen, long_enough, pauses_in_range, segments};
 use super::super::{PlacementError, Seen, Tolerances};
 use super::captures::{Draw, judged_lengths, one_of};
 use super::kit::{
-    BOUND_NS, bench, counted, equal_stamps, every_ms, fast_clock, hundredths, limit, search_with,
-    sent, seven, single, step_of,
+    BOUND_NS, assert_doubt, bench, counted, equal_stamps, every_ms, fast_clock, hundredths, limit,
+    search_with, sent, seven, single, step_of,
 };
 use super::oracle::{self, Text};
 use super::*;
@@ -369,6 +369,8 @@ struct Outcomes {
     fit: u32,
     none: u32,
     not_unique: u32,
+    /// Of these the captures with a pause of one size only.
+    certain: u32,
     /// Captures without a fit whose frames all lie on entries of their VLs.
     spread: u32,
     /// Captures with a pause of 3 to 40 repeated parts and Ls within 1 % of the smallest BAG.
@@ -418,6 +420,7 @@ fn compare(draw: &Draw, seeds: Range<u64>, drops: bool) -> Outcomes {
             segments: &segments,
             tolerances,
             drops,
+            left_out: &[],
         };
         let want = match text.placement() {
             Ok(Some((opening, sizes))) => {
@@ -431,6 +434,8 @@ fn compare(draw: &Draw, seeds: Range<u64>, drops: bool) -> Outcomes {
             }
             Err(()) => {
                 outcomes.not_unique += 1;
+                outcomes.certain +=
+                    u32::from(assert_doubt(&text, &frames).len() + 1 < segments.len());
                 Err(PlacementError::NotUnique)
             }
         };
@@ -509,7 +514,10 @@ fn random_captures_with_many_pauses_have_the_placement_of_the_text() {
     let outcomes = compare(&draw, 0..2000, true);
     assert!(outcomes.fit > 400, "{outcomes:?}");
     assert!(outcomes.spread > 200, "{outcomes:?}");
-    assert!(outcomes.not_unique > 100, "{outcomes:?}");
+    assert!(
+        outcomes.not_unique > 100 && outcomes.certain > 10,
+        "{outcomes:?}"
+    );
     assert!(outcomes.cut > 50, "{outcomes:?}");
 }
 

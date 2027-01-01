@@ -14,8 +14,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use scope_core::model::Net;
+use scope_core::model::Run;
+use scope_file::capture::Note;
 use scope_file::pcapng;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -28,8 +28,9 @@ mod killed_run;
 mod lifecycle;
 mod link;
 mod locks;
+mod max_size;
 mod networks;
-mod raw;
+mod note;
 mod recorder;
 mod recordings;
 mod reserve;
@@ -39,7 +40,6 @@ mod several;
 mod speed;
 mod stand_in;
 mod success;
-mod table;
 mod two_ports;
 
 // The binary crate has no library: the protocol module is compiled into this test from its source
@@ -53,10 +53,13 @@ mod proto;
 mod test_group;
 
 #[path = "../../src/test_data.rs"]
-#[expect(dead_code, reason = "these tests send the table as it is")]
+#[expect(
+    dead_code,
+    reason = "these tests need the cards and the recorder's keys alone"
+)]
 mod test_data;
 
-use proto::{Event, Finished, Running, Stopped};
+use proto::{Event, Finished, Running};
 use test_data::{AUTO, fixed, recordable_card, recorder_keys};
 use test_group::{ENDING, Group, start_with};
 
@@ -124,7 +127,7 @@ end_system = "spare-3"
 network = "A"
 "#;
 
-/// A temp data folder, sysfs and table root. Every card runs at the fixed 100 Mb/s of
+/// A temp data folder and sysfs. Every card runs at the fixed 100 Mb/s of
 /// [`start_line`], so a capture does not touch it.
 struct Env {
     dir: TempDir,
@@ -151,7 +154,6 @@ impl Env {
             fs::write(p.join("card"), fixed(100)).unwrap();
             recordable_card(&p);
         }
-        fs::create_dir_all(dir.path().join("build/case1/tables")).unwrap();
         Self {
             dir,
             fake_modes: fake_modes.to_string(),
@@ -165,6 +167,11 @@ impl Env {
             fake_phc: fake_phc.to_string(),
             ..Self::new(fake_modes)
         }
+    }
+
+    /// The folder of the traffic sender, which is not there at first.
+    fn sender_run(&self) -> PathBuf {
+        self.dir.path().join("sender")
     }
 
     fn home(&self) -> PathBuf {
@@ -204,18 +211,37 @@ impl Env {
             .collect()
     }
 
-    /// The capture file `file`.
-    fn capture(&self, file: &str) -> pcapng::Capture {
-        pcapng::read(&fs::read(self.captures().join(file)).unwrap()).unwrap()
+    /// The recording `name`.
+    fn recording(&self, name: &str) -> pcapng::Capture {
+        pcapng::read(&fs::read(self.captures().join(name)).unwrap()).unwrap()
+    }
+
+    /// The frames in the recording of the network `net` of the capture `capture`, whole or failed.
+    #[track_caller]
+    fn frames(&self, capture: &str, net: &str) -> Frames {
+        let names = ["", ".failed"].map(|end| name_of(capture, net, end));
+        let name = names
+            .iter()
+            .find(|name| self.captures().join(name).exists());
+        channel(&self.recording(name.expect("a recording")).channels[0])
+    }
+
+    /// The agent's note of the capture `capture`.
+    fn note(&self, capture: &str) -> Note {
+        let name = proto::note_name(capture);
+        Note::from_json(&fs::read(self.captures().join(name)).unwrap()).unwrap()
+    }
+
+    /// The run of the capture `capture`, read from its whole recording of the network `net`, what lies
+    /// beside it and the table `table`.
+    fn run(&self, capture: &str, net: &str, table: &[u8]) -> Run {
+        let beside = self.captures().join(format!("{capture}.table.bin"));
+        fs::write(beside, table).unwrap();
+        scope_file::open(&self.captures().join(name_of(capture, net, ""))).unwrap()
     }
 
     fn captures(&self) -> PathBuf {
         self.home().join("captures")
-    }
-
-    /// The one table root (`<tmp>/build/*/tables` matches it).
-    fn root(&self) -> PathBuf {
-        self.dir.path().join("build/case1/tables")
     }
 
     /// The socket of [`Env::serve`].
@@ -284,17 +310,16 @@ impl Env {
         found.unwrap_or_else(|| panic!("{port}: {all:?}")).0
     }
 
-    /// `agent --config` on `socket`, with this environment's data folder, ports and table root.
+    /// `agent --config` on `socket`, with this environment's data folder and ports.
     fn server_command(&self, socket: &Path) -> Command {
         let dir = self.dir.path();
         let config = dir.join("agent.toml");
         let text = format!(
-            "socket = '{}'\ndata_dir = '{}'\ntable_roots = ['{}']\n\
-             sysfs = '{}'\n{}{AGENT_PORTS}",
+            "socket = '{}'\ndata_dir = '{}'\nsysfs = '{}'\nsender_run = '{}'\n{}{AGENT_PORTS}",
             socket.display(),
             self.home().display(),
-            dir.join("build/*/tables").display(),
             dir.join("sys").display(),
+            self.sender_run().display(),
             recorder_keys(dir, &self.recorder()),
         );
         fs::write(&config, text).unwrap();
@@ -343,7 +368,7 @@ impl Env {
         (server, client)
     }
 
-    /// Capture files in `captures/` (sorted).
+    /// The files in `captures/` (sorted).
     fn files(&self) -> Vec<String> {
         let Ok(rd) = fs::read_dir(self.captures()) else {
             return Vec::new();
@@ -353,13 +378,6 @@ impl Env {
             .collect();
         v.sort();
         v
-    }
-
-    /// [`Env::files`] without the hidden ones: the recorders' files of running captures.
-    fn shown_files(&self) -> Vec<String> {
-        let mut files = self.files();
-        files.retain(|f| !f.starts_with('.'));
-        files
     }
 }
 
@@ -502,9 +520,9 @@ impl Server {
         }
     }
 
-    /// Waits until it is at the stop of the capture `file`.
-    fn is_stopping(&mut self, file: &str) {
-        let line = format!("agent: finishing {file}");
+    /// Waits until it is at the stop of the capture `capture`.
+    fn is_stopping(&mut self, capture: &str) {
+        let line = format!("agent: finishing {capture}");
         until("the stop", || self.log_now().contains(&line).then_some(()));
     }
 
@@ -613,7 +631,7 @@ impl Client {
         until("the frames", || {
             let frames = self.running().frames;
             want.iter()
-                .all(|(p, n)| frames.get(*p) == Some(n))
+                .all(|(p, n)| frames.get(*p) == Some(&Some(*n)))
                 .then_some(())
         });
     }
@@ -625,15 +643,15 @@ impl Client {
         })
     }
 
-    /// Stops the capture `file`.
-    fn stop(&mut self, file: &str) -> Stopped {
-        match self.cmd(&stop_line(file)) {
-            Event::Stopped(st) => st,
+    /// Stops the capture `capture`.
+    fn stop(&mut self, capture: &str) -> Finished {
+        match self.cmd(&stop_line(capture)) {
+            Event::Stopped(st) => *st,
             other => panic!("expected stopped, got {other:?}"),
         }
     }
 
-    /// Fetches `file`; its bytes match the sum that follows them.
+    /// Fetches `capture`; its bytes match the sum that follows them.
     fn fetch(&mut self, file: &str) -> Vec<u8> {
         let size = match self.cmd(&fetch_line(file)) {
             Event::Data { size } => size,
@@ -679,36 +697,32 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn b64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+/// The `tx_100` table.
+fn table() -> Vec<u8> {
+    fs::read(data("tx_100.table.bin")).unwrap()
 }
 
-fn table_b64() -> String {
-    b64(&fs::read(data("tx_100.table.bin")).unwrap())
-}
-
-/// A `start` of `ports` at 100 Mb/s with the `tx_100` table.
+/// A `start` of `ports` at 100 Mb/s.
 fn start_line(ports: &[&str]) -> String {
     start_at(ports, 100)
 }
 
-/// A `start` of `ports` at `mbps` with the `tx_100` table.
+/// A `start` of `ports` at `mbps`.
 fn start_at(ports: &[&str], mbps: u32) -> String {
     let ports: Vec<String> = ports.iter().map(|p| format!("\"{p}\"")).collect();
     format!(
-        r#"{{"cmd":"start","ports":[{}],"table_b64":"{}","speed_mbps":{mbps},"note":"t"}}"#,
-        ports.join(","),
-        table_b64()
+        r#"{{"cmd":"start","ports":[{}],"speed_mbps":{mbps}}}"#,
+        ports.join(",")
     )
 }
 
-/// A capture file name that no test has.
-const OTHER: &str = "x.scope.pcapng";
+/// The name of a capture that no test has.
+const OTHER: &str = "x";
 
 const STATUS: &str = r#"{"cmd":"status"}"#;
 
-fn stop_line(file: &str) -> String {
-    format!(r#"{{"cmd":"stop","file":"{file}"}}"#)
+fn stop_line(capture: &str) -> String {
+    format!(r#"{{"cmd":"stop","capture":"{capture}"}}"#)
 }
 
 fn fetch_line(file: &str) -> String {
@@ -719,11 +733,23 @@ fn delete_line(file: &str) -> String {
     format!(r#"{{"cmd":"delete","file":"{file}"}}"#)
 }
 
-fn started_file(ev: Event) -> String {
+/// The name of the capture that has started.
+fn started(ev: Event) -> String {
     match ev {
-        Event::Started { file } => file,
+        Event::Started { capture } => capture,
         other => panic!("expected started, got {other:?}"),
     }
+}
+
+/// The name of the recording of the network `net` of the capture `capture`, ending in `end`.
+fn name_of(capture: &str, net: &str, end: &str) -> String {
+    format!("{capture}-{net}.pcapng{end}")
+}
+
+/// The files of the capture `capture` whose recorders, on the networks `nets`, have all ended well, sorted.
+fn files_of(capture: &str, nets: &[&str]) -> Vec<String> {
+    let recordings = nets.iter().map(|net| name_of(capture, net, ""));
+    recordings.chain([proto::note_name(capture)]).collect()
 }
 
 /// The `msg` of an `error` answering `cmd`.
@@ -754,7 +780,7 @@ fn held_by_tester(end_system: &str) -> String {
     format!("{end_system} is reserved by {WHO}: {WHY}")
 }
 
-/// The recorder's file `name` ends with the block of its totals.
+/// The recording `name` ends with the block of its totals.
 fn has_totals(env: &Env, name: &str) -> bool {
     let bytes = fs::read(env.captures().join(name)).unwrap();
     let mut blocks = scope_file::pcapng::Growing::default();
@@ -798,9 +824,9 @@ fn start_in(ports: &[&str], id: &str) -> String {
     with_id(&start_line(ports), id)
 }
 
-/// A `stop` of `file` in the reservation `id`.
-fn stop_in(file: &str, id: &str) -> String {
-    with_id(&stop_line(file), id)
+/// A `stop` of `capture` in the reservation `id`.
+fn stop_in(capture: &str, id: &str) -> String {
+    with_id(&stop_line(capture), id)
 }
 
 fn reservations(c: &mut Client) -> Vec<proto::Reservation> {
@@ -810,12 +836,15 @@ fn reservations(c: &mut Client) -> Vec<proto::Reservation> {
     }
 }
 
-/// The capture file `file` is finished: it has its statistics.
-fn finished(env: &Env, file: &str) -> bool {
-    fs::read(env.captures().join(file))
-        .ok()
-        .and_then(|b| pcapng::read(&b).ok())
-        .is_some_and(|c| c.stats.is_some())
+/// The capture `capture` is finished: its note, the last of its files, is written, and its recordings are
+/// whole.
+fn finished(env: &Env, capture: &str) -> bool {
+    let files = env.files();
+    let mut recordings = ["A", "B"].map(|net| name_of(capture, net, "")).to_vec();
+    recordings.retain(|name| files.contains(name));
+    files.contains(&proto::note_name(capture))
+        && !recordings.is_empty()
+        && recordings.iter().all(|name| has_totals(env, name))
 }
 
 /// The ids of the reservations held, each with its mark `lost`.

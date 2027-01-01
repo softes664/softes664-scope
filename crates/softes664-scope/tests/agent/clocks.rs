@@ -4,22 +4,16 @@
 //! The offsets of the port clocks: read once every channel has had a frame, and again after the
 //! recordings have ended. The clocks are the readings of `SCOPE_FAKE_PHC`.
 
-use scope_core::model::{CopySkew, Run, WarningKind};
-use scope_file::blocks::{ClockOffsets, Stats};
+use scope_core::model::Run;
+use scope_file::capture::Clocks;
 use scope_file::synth;
 
 use super::*;
 
-/// Start of the log lines of the port clocks' offsets, and of the line why a file has none.
+/// Start of the log lines of the port clocks' offsets, and of the line why a note has none.
 const CLOCKS_FIRST: &str = "agent: port clocks after the first frames:";
 const CLOCKS_LAST: &str = "agent: port clocks after the stop:";
 const CLOCKS_NOT_RECORDED: &str = "agent: the offsets of the port clocks are not recorded:";
-
-/// The `stats` block of capture `file`.
-fn file_stats(env: &Env, file: &str) -> Stats {
-    let cap = pcapng::read(&fs::read(env.captures().join(file)).unwrap()).unwrap();
-    cap.stats.expect("stats block")
-}
 
 /// The places in `log` of the lines that contain `what`.
 fn places(log: &[String], what: &str) -> Vec<usize> {
@@ -28,49 +22,46 @@ fn places(log: &[String], what: &str) -> Vec<usize> {
 }
 
 /// Captures every frame of `pa` and `pb`, whose clock is 2 ms ahead at the first reading and 400 ns
-/// more at the stop; `pb` stamps its copies `shift_ns` after `pa`'s. Gives the run of the file.
+/// more at the stop; `pb` stamps its copies `shift_ns` after `pa`'s. Gives the run of the capture.
 fn shifted_run(shift_ns: i64) -> Run {
     let env = Env::with_clocks(
         &format!("pb=net:B,shift_ns:{shift_ns}"),
         "pa=0,0;pb=2000000,2000400",
     );
     let (_server, mut a) = env.client();
-    let start = start_line(&["pa", "pb"]).replace(&table_b64(), &b64(&synth::table_bytes()));
-    let file = started_file(a.cmd(&start));
+    let capture = started(a.cmd(&start_line(&["pa", "pb"])));
     a.frames_reach(&[("pa", 2240), ("pb", 2240)]);
-    a.stop(&file);
+    a.stop(&capture);
     assert_eq!(
-        file_stats(&env, &file).clocks,
-        Some(ClockOffsets {
-            start: vec![0, 2_000_000],
-            stop: vec![0, 2_000_400],
+        env.note(&capture).clocks,
+        Some(Clocks {
+            first: vec![0, 2_000_000],
+            last: vec![0, 2_000_400],
             error_ns: 0,
         })
     );
-    scope_file::open(&env.captures().join(&file)).unwrap()
+    env.run(&capture, "A", &synth::table_bytes())
 }
 
-/// The offset of `pb`'s clock is the mean of both readings, 2 000 200 ns, ± half their difference:
-/// what is left of the shift is the board's own skew.
+/// The offset of `pb`'s clock is the mean of both readings, 2 000 200 ns: what is left of the shift is
+/// how far the frames of B are behind their copies on A.
 #[test]
-fn port_clock_offsets_give_the_true_copy_skew() {
-    for (skew, over) in [(3_500, 0), (700_000, 2240)] {
-        let run = shifted_run(2_000_200 + skew);
-        assert_eq!(
-            run.copy_skew,
-            CopySkew::Measured {
-                channels: [0, 1],
-                error_ns: 200,
-                pairs: 2240,
-                max_ns: Some(skew),
-            }
-        );
-        assert_eq!(run.count(WarningKind::CopySkew), over);
+fn the_port_clock_offsets_put_a_and_b_on_one_axis() {
+    for behind in [3_500, 700_000] {
+        let run = shifted_run(2_000_200 + behind);
+        assert_eq!(run.facts, []);
+        let [a, b] = &run.channels[..] else {
+            panic!("{} channels", run.channels.len())
+        };
+        assert_eq!((a.frames.len(), b.frames.len()), (2240, 2240));
+        for (a, b) in a.frames.iter().zip(&b.frames) {
+            assert_eq!((a.vl, a.sn, a.t_ns + behind), (b.vl, b.sn, b.t_ns));
+        }
     }
 }
 
 /// A clock that cannot be read (no PTP device under the fake sysfs; one that cannot be opened; no
-/// second reading; readings that do not parse) costs the file its offsets, never the capture.
+/// second reading; readings that do not parse) costs the note its offsets, never the capture.
 #[test]
 fn unreadable_port_clocks_do_not_fail_the_capture() {
     // a device name no host has
@@ -97,10 +88,10 @@ fn unreadable_port_clocks_do_not_fail_the_capture() {
                 fs::create_dir_all(clocks.join(device)).unwrap();
             }
         }
-        let file = started_file(a.cmd(&start_line(&["pa", "pb"])));
+        let capture = started(a.cmd(&start_line(&["pa", "pb"])));
         a.frames_reach(&[("pa", 2240), ("pb", 2240)]);
-        a.stop(&file);
-        assert_eq!(file_stats(&env, &file).clocks, None, "{phc:?}");
+        a.stop(&capture);
+        assert_eq!(env.note(&capture).clocks, None, "{phc:?}");
         let log = server.end_log();
         let why = places(&log, CLOCKS_NOT_RECORDED);
         assert_eq!(why.len(), 1, "{phc:?}: {log:#?}");
@@ -117,9 +108,9 @@ fn unreadable_port_clocks_do_not_fail_the_capture() {
 fn one_port_has_no_clock_offsets() {
     let env = Env::with_clocks("pa=idle", "pa=0,0;pb=2000000,2000400");
     let (mut server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["pa"])));
-    a.stop(&file);
-    assert_eq!(file_stats(&env, &file).clocks, None);
+    let capture = started(a.cmd(&start_line(&["pa"])));
+    a.stop(&capture);
+    assert_eq!(env.note(&capture).clocks, None);
     let log = server.end_log();
     assert!(places(&log, "port clocks").is_empty(), "{log:#?}");
 }
@@ -128,14 +119,14 @@ fn one_port_has_no_clock_offsets() {
 fn a_capture_ended_by_a_signal_writes_the_clock_offsets() {
     let env = Env::with_clocks("pb=net:B", "pa=100,200;pb=-400,-250");
     let (mut server, mut a) = env.client();
-    let file = started_file(a.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(a.cmd(&start_line(&["pa", "pb"])));
     a.frames_reach(&[("pa", 2240), ("pb", 2240)]);
     assert_eq!(server.terminate().code(), Some(0));
     assert_eq!(
-        file_stats(&env, &file).clocks,
-        Some(ClockOffsets {
-            start: vec![0, -500],
-            stop: vec![0, -450],
+        env.note(&capture).clocks,
+        Some(Clocks {
+            first: vec![0, -500],
+            last: vec![0, -450],
             error_ns: 0,
         })
     );
@@ -146,9 +137,9 @@ fn a_refused_start_leaves_no_clock_reading_behind() {
     let env = Env::with_clocks("pb=refuse:busy", "pa=0,0;pb=2000000,2000400");
     let (mut server, mut a) = env.client();
     error_msg(a.cmd(&start_line(&["pa", "pb"])), "start");
-    let file = started_file(a.cmd(&start_line(&["pa"])));
-    a.stop(&file);
-    assert_eq!(file_stats(&env, &file).clocks, None);
+    let capture = started(a.cmd(&start_line(&["pa"])));
+    a.stop(&capture);
+    assert_eq!(env.note(&capture).clocks, None);
     let log = server.end_log();
     assert!(places(&log, "port clocks").is_empty(), "{log:#?}");
 }
@@ -172,7 +163,7 @@ fn open_gate(env: &Env) {
 fn until_frames(c: &mut Client, ports: &[&str], n: u64) {
     until("the frames", || {
         let frames = c.running().frames;
-        ports.iter().all(|p| frames[*p] >= n).then_some(())
+        ports.iter().all(|p| frames[*p] >= Some(n)).then_some(())
     });
 }
 
@@ -183,20 +174,24 @@ fn the_clocks_are_read_after_the_first_frames_and_after_the_recordings() {
     let env = streaming(",from:GATE", "");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until_frames(&mut c, &["pa"], 1000);
-    assert_eq!(c.running().frames["pb"], 0);
+    assert_eq!(c.running().frames["pb"], Some(0));
     let log = server.log_now();
     assert!(places(log, "port clocks").is_empty(), "{log:#?}");
     open_gate(&env);
     until("the first reading", || {
         (!places(server.log_now(), CLOCKS_FIRST).is_empty()).then_some(())
     });
-    assert_eq!(c.running().file, file, "it is made while the capture runs");
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
-    let offsets = file_stats(&env, &file).clocks.expect("both readings");
     assert_eq!(
-        (offsets.start, offsets.stop),
+        c.running().capture,
+        capture,
+        "it is made while the capture runs"
+    );
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
+    let offsets = env.note(&capture).clocks.expect("both readings");
+    assert_eq!(
+        (offsets.first, offsets.last),
         (vec![0, 2_000_000], vec![0, 2_000_400])
     );
     let log = server.end_log();
@@ -218,10 +213,10 @@ fn a_channel_without_a_frame_gives_no_offsets() {
     let env = streaming(",idle", "");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until_frames(&mut c, &["pa"], 100);
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
-    assert_eq!(file_stats(&env, &file).clocks, None);
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
+    assert_eq!(env.note(&capture).clocks, None);
     let log = server.end_log();
     assert_eq!(places(&log, "port clocks").len(), 1, "{log:#?}");
     let why = &log[places(&log, CLOCKS_NOT_RECORDED)[0]];
@@ -234,8 +229,7 @@ fn frames_go_on_while_the_clocks_are_read() {
     let env = streaming("", ";wait:GATE");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
-    // more than the queue to the file holds
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until_frames(&mut c, &["pa", "pb"], 3000);
     let log = server.log_now();
     assert!(places(log, CLOCKS_FIRST).is_empty(), "{log:#?}");
@@ -243,34 +237,34 @@ fn frames_go_on_while_the_clocks_are_read() {
     until("the first reading", || {
         (!places(server.log_now(), CLOCKS_FIRST).is_empty()).then_some(())
     });
-    let Event::Stopped(st) = c.cmd(&stop_line(&file)) else {
+    let Event::Stopped(st) = c.cmd(&stop_line(&capture)) else {
         panic!("not stopped")
     };
-    let cap = env.capture(&file);
-    let frames: u64 = st.totals.frames.values().sum();
-    let written: usize = cap.channels.iter().map(|c| c.stamps.len()).sum();
-    assert_eq!(written as u64, frames);
-    assert!(cap.stats.unwrap().clocks.is_some());
+    for (port, net) in [("pa", "A"), ("pb", "B")] {
+        let written = env.frames(&capture, net).0.len() as u64;
+        assert_eq!(Some(written), st.frames[port], "{port}");
+    }
+    assert!(env.note(&capture).clocks.is_some());
 }
 
-/// The capture ends all the same and keeps its file, which then has no offsets.
+/// The capture ends all the same, and its note has no offsets.
 #[test]
 fn a_capture_may_end_while_the_clocks_are_read() {
     let env = streaming("", ";wait:GATE");
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until_frames(&mut c, &["pa", "pb"], 1);
     let t0 = Instant::now();
-    assert!(matches!(c.cmd(&stop_line(&file)), Event::Stopped(_)));
+    assert!(matches!(c.cmd(&stop_line(&capture)), Event::Stopped(_)));
     assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
-    assert_eq!(file_stats(&env, &file).clocks, None);
+    assert_eq!(env.note(&capture).clocks, None);
     let log = server.log_now();
     assert_eq!(places(log, CLOCKS_NOT_RECORDED).len(), 1, "{log:#?}");
 
     // the next one, ended by a signal
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     until_frames(&mut c, &["pa", "pb"], 1);
     assert_eq!(server.terminate().code(), Some(0));
-    assert_eq!(file_stats(&env, &file).clocks, None);
+    assert_eq!(env.note(&capture).clocks, None);
 }

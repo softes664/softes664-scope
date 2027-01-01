@@ -13,14 +13,10 @@ use std::collections::BTreeMap;
 use scope_decode::frame::FRAG_UNIT;
 
 use super::super::pauses::LOST_OUT_OF_RANGE;
-use super::super::{Board, Inputs, Outcome};
-use super::{UID_036, UID_037, UID_038, each_frame, failure, vl_id};
-use crate::out::Failure;
-
-/// The record number of frame `i` of `b`; 0 for an index the board lacks.
-fn number_at(b: &Board<'_>, i: usize) -> u64 {
-    b.frames.get(i).map_or(0, |f| f.record.number)
-}
+use super::super::{Inputs, Outcome};
+use super::{Found, UID_036, UID_037, UID_038, at_frame, each_frame, head, number_at, vl_id};
+use crate::result::codes::Code;
+use crate::result::reasons::Value;
 
 /// 036: fails at each fragment of a datagram that starts below the end of the datagram's fragment
 /// before it, or that has more fragments set and data of no multiple of 8 bytes above 0.
@@ -28,29 +24,39 @@ fn number_at(b: &Board<'_>, i: usize) -> u64 {
 /// Implements: TOR-TXCAP-036
 pub(in crate::checks) fn check_036(inputs: &Inputs<'_>) -> Outcome {
     let b = &inputs.board;
-    each_frame(b, UID_036, |i, _| {
-        let Some(part) = inputs.datagrams.part(i) else {
-            return Ok(Vec::new());
+    each_frame(inputs, UID_036, |i, _, found| {
+        let Some(member) = inputs.datagrams.member(i) else {
+            return Ok(());
         };
-        let mut texts = Vec::new();
+        let part = member.part;
+        let head = || head(inputs, member.datagram, i);
         if let Some((before, end)) = inputs.datagrams.end_before(i)
             && part.start < end
         {
-            texts.push(format!(
+            let before = number_at(b, before);
+            let text = format!(
                 "the fragment starts at byte {} of its datagram, below byte {end}, the end of the \
-                 fragment before it, frame {}",
+                 fragment before it, frame {before}",
                 part.start,
-                number_at(b, before)
-            ));
+            );
+            let (start, end) = (Value::count(part.start), Value::count(end));
+            let [first, frames] = head();
+            found.fails(
+                Code::Msg001,
+                &[first, frames, before.into(), start, end],
+                text,
+            );
         }
         let len = part.len();
         if part.more && (len == 0 || !len.is_multiple_of(FRAG_UNIT)) {
-            texts.push(format!(
+            let text = format!(
                 "more fragments set and {len} bytes after the IPv4 header, not a multiple of \
                  {FRAG_UNIT} above 0"
-            ));
+            );
+            let [first, frames] = head();
+            found.fails(Code::Msg002, &[first, frames, Value::count(len)], text);
         }
-        Ok(texts)
+        Ok(())
     })
 }
 
@@ -60,26 +66,28 @@ pub(in crate::checks) fn check_036(inputs: &Inputs<'_>) -> Outcome {
 /// Implements: TOR-TXCAP-037
 pub(in crate::checks) fn check_037(inputs: &Inputs<'_>) -> Outcome {
     let b = &inputs.board;
-    let taken = inputs.datagrams.list.iter().filter_map(|d| {
-        let f = b.frames.get(*d.frames.first()?)?;
-        let earlier = inputs.datagrams.list.get(d.repeats?)?;
-        let last = *earlier.frames.last()?;
-        Some(Failure {
-            uid: UID_037,
-            place: f.place,
-            text: format!(
+    let mut out = Outcome::of(inputs);
+    let list = &inputs.datagrams.list;
+    let taken = list.iter().filter_map(|d| {
+        let frame = b.frames.get(*d.frames.first()?)?;
+        let last = *list.get(d.repeats?)?.frames.last()?;
+        Some((d, frame, d.repeats?, last))
+    });
+    for (d, frame, earlier, last) in taken {
+        at_frame(&mut out, UID_037, frame, |found| {
+            let text = format!(
                 "fragment offset 0 and identification {:#06x} of a datagram of VL {} in \
                  progress: frame {} of it has more fragments set",
                 d.id,
                 vl_id(&inputs.table, d.vl),
                 number_at(b, last)
-            ),
-        })
-    });
-    Outcome {
-        failures: taken.collect(),
-        blocked_by: None,
+            );
+            let [first, frames] = head(inputs, earlier, last);
+            found.fails(Code::Msg003, &[first, frames, d.id.into()], text);
+            Ok(())
+        });
     }
+    out
 }
 
 /// The last frame of a sub-VL.
@@ -102,38 +110,50 @@ pub(in crate::checks) fn check_038(inputs: &Inputs<'_>) -> Outcome {
     let datagrams = &inputs.datagrams;
     // Per VL record and sub-VL its last frame.
     let mut last: BTreeMap<(usize, u8), Last> = BTreeMap::new();
-    let mut out = Outcome::default();
+    let mut out = Outcome::of(inputs);
     let of_frames = datagrams.sub_vls.iter().zip(&datagrams.passed);
     for (i, (f, (&sub_vl, passed))) in inputs.board.frames.iter().zip(of_frames).enumerate() {
-        let mut texts: Vec<String> = hole(inputs, i).into_iter().collect();
-        if let (Some(vl), None) = (f.vl, passed.lost) {
-            texts.push(format!(
-                "VL {}: {LOST_OUT_OF_RANGE}",
-                vl_id(&inputs.table, vl)
-            ));
-        }
-        if let (Some(vl), Some(sub_vl), Some(lost)) = (f.vl, sub_vl, passed.lost) {
-            let before = last.insert((vl, sub_vl), Last { frame: i, lost });
-            if let Some(before) = before.filter(|b| b.lost == lost) {
-                texts.extend(part_missing(inputs, before.frame, i, (vl, sub_vl)));
+        at_frame(&mut out, UID_038, f, |found| {
+            hole(inputs, i, found);
+            if let (Some(vl), None) = (f.vl, passed.lost) {
+                let vl = vl_id(&inputs.table, vl);
+                found.texts.push(format!("VL {vl}: {LOST_OUT_OF_RANGE}"));
             }
-        }
-        out.failures.extend(failure(UID_038, f.place, &texts));
+            if let (Some(vl), Some(sub_vl), Some(lost)) = (f.vl, sub_vl, passed.lost) {
+                let before = last.insert((vl, sub_vl), Last { frame: i, lost });
+                if let Some(before) = before.filter(|b| b.lost == lost) {
+                    part_missing(inputs, before.frame, i, (vl, sub_vl), found);
+                }
+            }
+            Ok(())
+        });
     }
     out
 }
 
 /// The hole between ES frame `frame` and the fragment before it in its datagram.
-fn hole(inputs: &Inputs<'_>, frame: usize) -> Option<String> {
-    let (before, end) = inputs.datagrams.end_before(frame)?;
-    let start = inputs.datagrams.part(frame)?.start;
-    (start > end).then(|| {
-        format!(
+fn hole(inputs: &Inputs<'_>, frame: usize, found: &mut Found<'_>) {
+    let datagrams = &inputs.datagrams;
+    let (Some((before, end)), Some(member)) =
+        (datagrams.end_before(frame), datagrams.member(frame))
+    else {
+        return;
+    };
+    let start = member.part.start;
+    if start > end {
+        let before = number_at(&inputs.board, before);
+        let text = format!(
             "the fragment starts at byte {start} of its datagram, above byte {end}, the end of the \
-             fragment before it, frame {}",
-            number_at(&inputs.board, before)
-        )
-    })
+             fragment before it, frame {before}"
+        );
+        let [first, frames] = head(inputs, member.datagram, frame);
+        let (start, end) = (Value::count(start), Value::count(end));
+        found.fails(
+            Code::Msg004,
+            &[first, frames, before.into(), start, end],
+            text,
+        );
+    }
 }
 
 /// The parts missing between ES frame `before` and ES frame `frame`, the next one of its VL record
@@ -143,30 +163,36 @@ fn part_missing(
     before: usize,
     frame: usize,
     (vl, sub_vl): (usize, u8),
-) -> Vec<String> {
+    found: &mut Found<'_>,
+) {
     let datagrams = &inputs.datagrams;
     let member = datagrams.member(frame);
     let number = number_at(&inputs.board, before);
     let sub_vl = || format!("sub-VL {sub_vl} of VL {}", vl_id(&inputs.table, vl));
-    let mut texts = Vec::new();
     let cut = datagrams.member(before).filter(|b| b.part.more);
-    if cut.is_some_and(|b| member.is_none_or(|m| m.datagram != b.datagram)) {
-        texts.push(format!(
+    if let Some(cut) = cut.filter(|b| member.is_none_or(|m| m.datagram != b.datagram)) {
+        let text = format!(
             "frame {number}, the one of {} before it, has more fragments set and is of another \
              datagram",
             sub_vl()
-        ));
+        );
+        let [first, frames] = head(inputs, cut.datagram, before);
+        found.fails(Code::Msg005, &[first, frames, number.into()], text);
     }
     if let Some(m) = member
         && m.part.start > 0
         && m.before.is_none()
     {
-        texts.push(format!(
+        let text = format!(
             "the first fragment of its datagram starts at byte {}, not 0, after frame {number} of \
              {}",
             m.part.start,
             sub_vl()
-        ));
+        );
+        found.fails(
+            Code::Msg006,
+            &[number.into(), Value::count(m.part.start)],
+            text,
+        );
     }
-    texts
 }

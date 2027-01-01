@@ -63,6 +63,7 @@ fn the_end_goes_in_its_order() {
         .collect();
     let expected = [
         Call::StopRequested,
+        Call::RawNs,
         Call::Ready,
         Call::Link,
         Call::Drops,
@@ -194,8 +195,9 @@ fn another_file_at_the_path_stays_whole() {
 #[test]
 fn a_frame_written_in_part_ends_the_file_there() {
     let mut host = host();
-    // The first two blocks, five frames, then the sixth in part.
-    host.trouble(Call::Append(0), 6, Trouble::FailsAfter(30));
+    // Five frames, then the sixth in part.
+    let fails: Change = |host| host.trouble(Call::Append(0), 0, Trouble::FailsAfter(30));
+    host.at(READY + 4_500 * US, Event::Change(fails));
     let run = record(host);
     assert!(run.ended_before_the_stop());
     let capture = run.aborted(&["output file", "write"]);
@@ -245,7 +247,8 @@ fn the_line_names_the_first_cause() {
     host.at(READY + 100 * MS, Event::StampFilter(0));
     send(&mut host, READY + 200 * MS, MS, &k1s(10..20));
     host.at(READY + 5 * S, Event::Stop);
-    host.trouble(Call::Append(0), 1, Trouble::Fails);
+    let fails: Change = |host| host.trouble(Call::Append(0), 0, Trouble::Fails);
+    host.at(READY + 50 * MS, Event::Change(fails));
     host.trouble(Call::Close, 0, Trouble::Fails);
     let capture = record(host).aborted(&["frame 11 "]);
     assert_eq!(capture.packets, []);

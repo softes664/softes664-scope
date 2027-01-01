@@ -12,7 +12,7 @@ use std::process::Stdio;
 mod cases;
 mod common;
 
-use cases::{CFG_1, REPEATED, malformed};
+use cases::{CFG_1, REPEATED, SENDING, SENDING_REPEATED, malformed, malformed_sending};
 use common::{Run, Started, run};
 
 /// The arguments of a whole request that writes to `output`; its configuration file is not there.
@@ -150,6 +150,17 @@ fn a_repeated_card_and_mode_are_named() {
     let run = assert_config_refused(&[CFG_1, REPEATED].concat(), "line 4");
     assert!(run.stderr.contains("8086:1521"), "{run:?}");
     assert!(run.stderr.contains("adapter"), "{run:?}");
+}
+
+/// Verifies: TOR-CAPAG-037 (fails), TOR-CAPAG-006 (fails), TOR-CAPAG-003 (holds)
+#[test]
+fn a_malformed_or_repeated_line_for_sending_is_refused() {
+    for (text, word) in malformed_sending() {
+        let run = assert_config_refused(&text, "configuration file, line 4: ");
+        assert!(run.stderr.contains(word), "{word:?}: {run:?}");
+    }
+    let run = assert_config_refused(&[SENDING, SENDING_REPEATED].concat(), "line 3");
+    assert!(run.stderr.contains("8086:1521"), "{run:?}");
 }
 
 /// Verifies: TOR-CAPAG-006 (fails), TOR-CAPAG-003 (holds)

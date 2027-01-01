@@ -10,7 +10,7 @@
 //! file made and still empty, or the refusal, which takes that file away or says that it is still
 //! there.
 //!
-//! (TOR-CAPAG-003, 006 to 008, 010 to 015, 017, 019, 020, 024, 027, 032, 033.)
+//! (TOR-CAPAG-003, 006 to 008, 010 to 015, 017, 019, 020, 024, 027, 032, 033, 035.)
 
 use crate::clock::{CardClock, read_at_once};
 use crate::config::Config;
@@ -18,14 +18,14 @@ use crate::damage::LossWindows;
 use crate::driver::KnownDriver;
 use crate::drops::Drops;
 use crate::ends::{OsError, Refusal, VERSION};
-use crate::environment::{self, OsRelease};
+use crate::environment::{self, BootId, OsRelease};
 use crate::losses::Losses;
 use crate::output::{self, Output};
 use crate::pcapng::{self, Section};
 use crate::request::{Mode, Request};
 use crate::settings;
 use crate::setup_line;
-use crate::system::{LinkState, System};
+use crate::system::{LinkState, Refresh, System};
 
 /// How long the kernel may take to begin its own stamps, the only ones mode host records
 /// (TOR-CAPAG-023), after the socket asked for them: it switches them on in deferred work
@@ -61,6 +61,10 @@ pub struct Recording {
     pub windows: LossWindows,
     /// The clock of the card since the start read; none in mode host.
     pub clock: Option<CardClock>,
+    /// The boot of the host; there in mode adapter, whose file names it.
+    pub boot: Option<BootId>,
+    /// Whether the start read found the carrier absent, at either of its two looks.
+    pub carrier_absent: bool,
     /// The clock before the start reads of the card and its clock: the next are timed from it.
     pub start_read_ns: u64,
 }
@@ -74,6 +78,8 @@ struct Facts {
     driver: KnownDriver,
     /// The environment, as the capture names it.
     system: String,
+    /// The boot of the host; none when mode host is requested, whose file does not name it.
+    boot: Option<BootId>,
 }
 
 /// What the system answered to the requests of the socket.
@@ -111,7 +117,7 @@ pub fn make(
     wait_for_link(system)?;
     let refusal = |error| output::refusal(&request.output, &error);
     output.create().map_err(refusal)?;
-    open_window(obtained, facts.driver, system).map_err(|cause| match output.remove() {
+    open_window(obtained, facts, system).map_err(|cause| match output.remove() {
         Ok(()) => cause,
         Err(error) => Refusal::FileLeft {
             cause: Box::new(cause),
@@ -123,7 +129,7 @@ pub fn make(
 /// The checks that change nothing.
 ///
 /// Implements: TOR-CAPAG-006, TOR-CAPAG-007, TOR-CAPAG-011, TOR-CAPAG-014, TOR-CAPAG-017,
-/// TOR-CAPAG-033
+/// TOR-CAPAG-033, TOR-CAPAG-035
 fn check(
     request: &Request,
     system: &mut impl System,
@@ -133,6 +139,11 @@ fn check(
     let config = Config::read(&request.config)?;
     let os = system.os_release().map_err(Refusal::OsReleaseUnread)?;
     let kernel_release = system.kernel_release().map_err(Refusal::SetUp)?;
+    // The mode is not known yet: without one in the request it has to be there as well.
+    let boot = match request.mode {
+        Some(Mode::Host) => None,
+        Some(Mode::Adapter) | None => Some(system.boot_id().map_err(Refusal::BootIdUnread)?),
+    };
     let state = link_state(request, system)?;
     let ids = system.pci_ids().map_err(Refusal::SetUp)?;
     let ids = ids.ok_or_else(|| Refusal::NoPciDevice {
@@ -167,6 +178,7 @@ fn check(
         card: ids.to_string(),
         driver: known,
         system: environment::shb_os(&OsRelease::decode(&os), &kernel_release, &driver),
+        boot,
     })
 }
 
@@ -301,15 +313,16 @@ fn wait_for_link(system: &mut impl System) -> Result<(), Refusal> {
 /// TOR-CAPAG-032
 fn open_window(
     obtained: Obtained,
-    driver: KnownDriver,
+    facts: Facts,
     system: &mut impl System,
 ) -> Result<Recording, Refusal> {
+    let driver = facts.driver;
     let start_read_ns = system.now_ns();
     let card = system.card(driver).map_err(Refusal::StartRead)?;
     let windows = LossWindows::new(&card).ok_or(Refusal::CountersTooLarge)?;
     let clock = match obtained.mode {
         Mode::Adapter => {
-            let clock = start_clock(card.tx_timeouts, obtained.timebase_ppb, system);
+            let clock = start_clock(driver, card.tx_timeouts, obtained.timebase_ppb, system);
             Some(clock.map_err(Refusal::StartRead)?)
         }
         Mode::Host => None,
@@ -327,25 +340,34 @@ fn open_window(
         losses: Losses::new(&card.link),
         windows,
         clock,
+        boot: facts.boot,
+        carrier_absent: card.refresh == Refresh::NoCarrier,
         start_read_ns,
     })
 }
 
-/// The start read of the clock of the card, made again at once until a sample is good.
+/// The start read of the clock of the card of `driver`, made again at once until a sample is good.
 ///
 /// Implements: TOR-CAPAG-032
 fn start_clock(
+    driver: KnownDriver,
     tx_timeouts: u64,
     timebase_ppb: u32,
     system: &mut impl System,
 ) -> Result<CardClock, OsError> {
     // The clock of the program before the good read.
     let mut before_ns = system.now_ns();
-    let offset = read_at_once(|| {
+    let reading = read_at_once(driver, || {
         before_ns = system.now_ns();
         system.clock()
     })?;
-    Ok(CardClock::new(offset, tx_timeouts, timebase_ppb, before_ns))
+    Ok(CardClock::new(
+        driver,
+        reading,
+        tx_timeouts,
+        timebase_ppb,
+        before_ns,
+    ))
 }
 
 #[cfg(test)]

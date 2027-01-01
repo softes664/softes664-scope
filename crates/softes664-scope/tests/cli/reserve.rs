@@ -4,7 +4,6 @@
 //! `reserve` and `status` against a server with the stand-in recorder (`tools/test-agent.sh` builds it).
 //! COMMAND is a shell line that gets the binary in `SCOPE` and the agent's address in `HOST`.
 
-use base64::Engine as _;
 use serde_json::Value;
 
 use super::capture::Client;
@@ -52,7 +51,7 @@ fn until_reserved(env: &CaptureEnv, n: usize) -> Vec<Value> {
 
 /// Waits until the file `rel` of the env exists.
 #[track_caller]
-fn until_file(env: &CaptureEnv, rel: &str) {
+pub(super) fn until_file(env: &CaptureEnv, rel: &str) {
     let deadline = Instant::now() + WAIT;
     while !env.path(rel).exists() {
         assert!(Instant::now() < deadline, "no {rel}");
@@ -61,7 +60,7 @@ fn until_file(env: &CaptureEnv, rel: &str) {
 }
 
 /// `sig` to the process `pid` alone.
-fn kill(sig: &str, pid: u32) {
+pub(super) fn kill(sig: &str, pid: u32) {
     let ok = std::process::Command::new("kill")
         .args([&format!("-{sig}"), &pid.to_string()])
         .status()
@@ -336,10 +335,7 @@ fn two_reserves_back_to_back_both_run() {
     let env = CaptureEnv::with_two_end_systems();
     let _server = env.serve("cap0=idle;pa=idle,ignore_int;pb=idle");
     let mut other = Client::connect(&env);
-    let table = base64::engine::general_purpose::STANDARD.encode(table_of(100));
-    let started = other.cmd(&format!(
-        r#"{{"cmd":"start","ports":["pa","pb"],"table_b64":"{table}","speed_mbps":100}}"#
-    ));
+    let started = other.cmd(r#"{"cmd":"start","ports":["pa","pb"],"speed_mbps":100}"#);
     assert_eq!(started["ev"], "started", "{started}");
     let line = r#"r() { "$SCOPE" reserve --host "$HOST" --end-system es-1 "$@"; }
         r --why one -- sh -c 'while [ ! -e go ]; do sleep 0.05; done; echo one' &&
@@ -355,8 +351,8 @@ fn two_reserves_back_to_back_both_run() {
     let job = Job::spawn(cmd);
     until_reserved(&env, 1);
     // The guard of `pa` waits 5 s before it kills its recorder.
-    let file = started["file"].as_str().unwrap();
-    other.send(&format!(r#"{{"cmd":"stop","file":"{file}"}}"#));
+    let capture = started["capture"].as_str().unwrap();
+    other.send(&format!(r#"{{"cmd":"stop","capture":"{capture}"}}"#));
     thread::sleep(Duration::from_millis(500));
     fs::write(env.path("go"), "").unwrap();
     let t0 = Instant::now();
@@ -401,7 +397,7 @@ fn captures_in_a_row_inside_reserve_with_nobody_in_between() {
     let r = job.end();
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     for stem in ["one", "two"] {
-        let cap = scope_file::open(&env.path(&format!("{stem}.scope.pcapng"))).unwrap();
+        let cap = scope_file::open(&env.path(&format!("{stem}-A.pcapng"))).unwrap();
         assert_eq!(cap.channels[0].frames.len(), 2240, "{stem}");
         let pcap = scope_file::read(&env.path(&format!("{stem}-A.pcap"))).unwrap();
         assert_eq!(pcap.channels[0].stamps.len(), 2240, "{stem}");
@@ -434,17 +430,16 @@ fn status_says_free_or_what_is_captured_and_reserved() {
     );
     assert_eq!(r.stdout.lines().count(), 1, "{}", r.stdout);
 
-    let table = base64::engine::general_purpose::STANDARD.encode(table_of(100));
     let started = c.cmd(&format!(
-        r#"{{"cmd":"start","ports":["cap0"],"table_b64":"{table}","speed_mbps":100,"reservation":"{id}"}}"#
+        r#"{{"cmd":"start","ports":["cap0"],"speed_mbps":100,"reservation":"{id}"}}"#
     ));
-    let file = started["file"].as_str().unwrap();
+    let capture = started["capture"].as_str().unwrap();
     let r = status(&env, &env.unix());
     assert_eq!(r.code, Some(3), "{}", r.stderr);
     let lines: Vec<&str> = r.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{}", r.stdout);
     assert!(
-        lines[0].starts_with(&format!("es-1: capture {file}, ")),
+        lines[0].starts_with(&format!("es-1: capture {capture}, ")),
         "{}",
         r.stdout
     );
@@ -544,16 +539,13 @@ fn status_of_a_capture_without_a_reservation_is_3() {
     let env = CaptureEnv::new();
     let _server = env.serve("cap0=idle");
     let mut c = Client::connect(&env);
-    let table = base64::engine::general_purpose::STANDARD.encode(table_of(100));
-    let started = c.cmd(&format!(
-        r#"{{"cmd":"start","ports":["cap0"],"table_b64":"{table}","speed_mbps":100}}"#
-    ));
-    let file = started["file"].as_str().unwrap();
+    let started = c.cmd(r#"{"cmd":"start","ports":["cap0"],"speed_mbps":100}"#);
+    let capture = started["capture"].as_str().unwrap();
     let r = status(&env, &env.unix());
     assert_eq!(r.code, Some(3), "{}", r.stderr);
     assert_eq!(r.stdout.lines().count(), 1, "{}", r.stdout);
     assert!(
-        r.stdout.starts_with(&format!("es-1: capture {file}, ")),
+        r.stdout.starts_with(&format!("es-1: capture {capture}, ")),
         "{}",
         r.stdout
     );

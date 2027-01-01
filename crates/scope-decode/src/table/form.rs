@@ -5,10 +5,10 @@
 //! 029 to 031, 038 and 041 to 043 allow each field within its own record, the reserved bytes, and
 //! the VL indices against the number of VL records.
 //!
-//! A value that needs another record (a transmit port's partition and sub-VL, a sampling
-//! message against the Lmax of its VL) is a rule between the records, not judged here. A record
-//! whose direction, mode or kind of destination is unknown has that diagnostic; the fields whose
-//! values depend on it are then not judged.
+//! A value that needs another record (a transmit port's partition and sub-VL, the network of a
+//! receive port, a sampling message against the Lmax of its VL) is a rule between the records, not
+//! judged here. A record whose direction, mode or kind of destination is unknown has that
+//! diagnostic; the fields whose values depend on it are then not judged.
 
 use std::ops::RangeInclusive;
 
@@ -33,6 +33,10 @@ const MOST_ENTRIES: usize = 65_535;
 const LMAX_BYTES: RangeInclusive<u16> = 64..=1518;
 /// The sub-VLs of a transmit VL and the reassembly slots of a receive VL (HLR-CFG-031).
 const SUB_VLS: RangeInclusive<u8> = 1..=4;
+/// The values of `integrity` and `redundancy` of a receive VL, on and off (HLR-CFG-031).
+const ON_OR_OFF: RangeInclusive<u8> = 1..=2;
+/// The `redundancy` of a VL whose redundancy management is on.
+const REDUNDANCY_ON: u8 = 1;
 /// The highest partition (HLR-CFG-031, 042).
 const MOST_PARTITION: u8 = 31;
 /// The largest message of a queuing or SAP port, bytes (HLR-CFG-006).
@@ -45,9 +49,9 @@ const NAME_LENGTHS: RangeInclusive<usize> = 1..=31;
 /// The offsets of the reserved bytes of the header (HLR-CFG-029).
 const HEADER_RESERVED: &[usize] = &[27, 28, 29, 30, 31, 32, 33, 34, 35];
 /// The offsets of the reserved bytes of a VL record (HLR-CFG-005, 031).
-const VL_RESERVED: &[usize] = &[4, 5, 12, 13, 14, 15];
+const VL_RESERVED: &[usize] = &[14, 15];
 /// The offsets of the reserved bytes of a port record (HLR-CFG-041, 043).
-const PORT_RESERVED: &[usize] = &[14, 19, 20, 21, 22, 23];
+const PORT_RESERVED: &[usize] = &[19, 20, 21, 22, 23];
 /// The offset of the reserved byte of a schedule entry (HLR-CFG-008).
 const ENTRY_RESERVED: &[usize] = &[7];
 
@@ -176,16 +180,24 @@ fn vl_fields(record: &mut Record<'_>, vl: &VlDef) {
     let networks = (NETWORK_A..=NETWORK_A | NETWORK_B).contains(&vl.networks);
     record.field("networks", vl.networks, networks);
     let (sub_vls, partition, slots) = (vl.sub_vl_count, vl.src_partition, vl.rx_slots);
+    let (integrity, redundancy, skew_max) = (vl.integrity, vl.redundancy, vl.skew_max_ms);
     match vl.dir {
         DIR_TX => {
             record.field("sub_vl_count", sub_vls, SUB_VLS.contains(&sub_vls));
             record.field("src_partition", partition, partition <= MOST_PARTITION);
             record.field("rx_slots", slots, slots == 0);
+            record.field("integrity", integrity, integrity == 0);
+            record.field("redundancy", redundancy, redundancy == 0);
+            record.field("skew_max_ms", skew_max, skew_max == 0);
         }
         DIR_RX => {
             record.field("sub_vl_count", sub_vls, sub_vls == 0);
             record.field("src_partition", partition, partition == 0);
             record.field("rx_slots", slots, SUB_VLS.contains(&slots));
+            record.field("integrity", integrity, ON_OR_OFF.contains(&integrity));
+            record.field("redundancy", redundancy, ON_OR_OFF.contains(&redundancy));
+            let managed = redundancy == REDUNDANCY_ON;
+            record.field("skew_max_ms", skew_max, (skew_max != 0) == managed);
         }
         _ => {}
     }
@@ -206,10 +218,16 @@ fn port_fields(record: &mut Record<'_>, port: &PortDef) {
         _ => record.field("mode", port.mode, false),
     }
     match port.dir {
-        DIR_TX => record.field("src_udp", port.src_udp, port.src_udp >= 1),
+        DIR_TX => {
+            record.field("src_udp", port.src_udp, port.src_udp >= 1);
+            record.field("rx_network", port.rx_network, port.rx_network == 0);
+        }
         DIR_RX => {
             record.field("src_udp", port.src_udp, port.src_udp == 0);
             record.field("sub_vl", port.sub_vl, port.sub_vl == 0);
+            // Which of them it has to be is a rule against its VL.
+            let network = port.rx_network <= NETWORK_B;
+            record.field("rx_network", port.rx_network, network);
         }
         _ => record.field("dir", port.dir, false),
     }

@@ -77,7 +77,25 @@ run_state() {
         return 1
     fi
     outcome=PASSED
-    [ -n "${2:-}" ] || touch "$folder/passed"
+    [ -z "${2:-}" ] || return 0
+    remove_schedules "$1"
+    touch "$folder/passed"
+}
+
+# remove_schedules N: removes the schedules of state N, or of `agent`, which has passed, and that of
+# the long run once this has passed, but none that --keep has marked: the pack makes them again.
+# Their SHA-256 stay in its folder.
+remove_schedules() {
+    local id long='' sums=$folder/schedules.sha256
+    [ ! -f "$data/state-$(key single_cases)/CC-LONG/passed" ] || long=CC-LONG
+    for id in $(schedules_of "$1") $long; do
+        [ -d "$schedules/$id" ] && [ ! -e "$schedules/$id/kept" ] || continue
+        (cd "$schedules" && sha256sum "$id"/*.sch "$id/$id.table.bin") >>"$sums"
+        rm -rf "${schedules:?}/$id"
+    done
+    # A later command of the state makes some of them again, the same.
+    [ ! -f "$sums" ] || sort -u -o "$sums" "$sums"
+    rmdir "$schedules" 2>/dev/null
 }
 
 # take_ports: looks at the ports of the state once more, keeps their settings and makes them ready.
@@ -231,6 +249,8 @@ do_step() {
         (cd "$dir" && find . -type f ! -name SHA256SUMS -exec sha256sum {} +) >"$dir.sums"
         mv "$dir.sums" "$dir/SHA256SUMS"
         if [ -z "$reason" ]; then
+            # Before `passed`: no later command may take it for one to clear.
+            [ -z "$keep_all" ] || touch "$dir/kept"
             touch "$dir/passed"
             return 0
         fi
@@ -404,7 +424,8 @@ summary_steps() {
         cat "$folder/$name/result.txt" 2>/dev/null || echo "  not made"
     done < <(steps "$1")
     echo
-    echo "files: $folder, their SHA-256 in SHA256SUMS of each run; commands: $data/logs"
+    echo "files: $folder, their SHA-256 in SHA256SUMS of each run, also those of the recordings" \
+        "removed after a run that passed; commands: $data/logs"
 }
 
 # measure_rate HOURS: run_rate, and what the rate was measured with. Until all that is there, the

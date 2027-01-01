@@ -21,30 +21,31 @@ fn running(c: &mut Client) -> proto::Running {
 }
 
 fn start(c: &mut Client, ports: &[&str]) -> String {
-    started_file(c.cmd(&start_line(ports)))
+    started(c.cmd(&start_line(ports)))
 }
 
-fn stopped(c: &mut Client, file: &str) -> proto::Stopped {
-    match c.cmd(&stop_line(file)) {
-        Event::Stopped(st) => st,
+fn stopped(c: &mut Client, capture: &str) -> Finished {
+    match c.cmd(&stop_line(capture)) {
+        Event::Stopped(st) => *st,
         ev => panic!("expected stopped, got {ev:?}"),
     }
 }
 
-/// The UTC second in a capture's file name.
-fn stamp(file: &str) -> &str {
-    &file[.."20261211T101500Z".len()]
+/// The UTC second in a capture's name.
+fn stamp(capture: &str) -> &str {
+    &capture[.."20261211T101500Z".len()]
 }
 
 /// The running capture once `port` has at least `n` frames.
 fn frames_reach(c: &mut Client, port: &str, n: u64) -> proto::Running {
     until("the frames", || {
-        Some(running(c)).filter(|run| run.frames[port] >= n)
+        Some(running(c)).filter(|run| run.frames[port] >= Some(n))
     })
 }
 
-fn read_capture(env: &Env, file: &str) -> pcapng::Capture {
-    pcapng::read(&fs::read(env.captures().join(file)).unwrap()).unwrap()
+/// Frames in the recording of the capture `capture` of network A.
+fn recorded(env: &Env, capture: &str) -> u64 {
+    env.frames(capture, "A").0.len() as u64
 }
 
 #[test]
@@ -52,28 +53,27 @@ fn a_capture_outlives_its_client_and_another_one_stops_it() {
     let env = Env::new("cap0=speed:1");
     let server = env.serve();
     let mut first = server.connect();
-    let file = start(&mut first, &["cap0"]);
+    let capture = start(&mut first, &["cap0"]);
     let mut second = leave(&server, first);
 
     let before = running(&mut second);
     assert_eq!(
-        (&before.file, &before.ports[..]),
-        (&file, &["cap0".into()][..])
+        (&before.capture, &before.ports[..]),
+        (&capture, &["cap0".into()][..])
     );
     let after = until("a growing capture", || {
         let run = running(&mut second);
         let grown = run.frames["cap0"] > before.frames["cap0"]
             && run.elapsed_ms > before.elapsed_ms
-            && run.bytes > before.bytes;
+            && run.size > before.size;
         grown.then_some(run)
     });
-    assert_eq!(after.file, file);
+    assert_eq!(after.capture, capture);
 
-    let st = stopped(&mut second, &file);
-    assert_eq!(st.file, file);
-    assert!(st.totals.frames["cap0"] >= after.frames["cap0"], "{st:?}");
-    let cap = read_capture(&env, &file);
-    assert_eq!(cap.stats.unwrap().frames, [st.totals.frames["cap0"]]);
+    let st = stopped(&mut second, &capture);
+    assert_eq!(st.capture, capture);
+    assert!(st.frames["cap0"] >= after.frames["cap0"], "{st:?}");
+    assert_eq!(Some(recorded(&env, &capture)), st.frames["cap0"]);
 }
 
 /// A client may still ask by the name of a capture that another one has deleted.
@@ -85,20 +85,27 @@ fn the_name_of_a_deleted_capture_is_not_given_again() {
     until("two captures in one second", || {
         let old = start(&mut mine, &["cap0"]);
         stopped(&mut other, &old);
-        let gone = other.cmd(&delete_line(&old));
-        assert_eq!(gone, Event::Deleted { file: old.clone() });
+        for file in files_of(&old, &["A"]) {
+            let gone = other.cmd(&delete_line(&file));
+            assert_eq!(gone, Event::Deleted { file });
+        }
+        assert_eq!(env.files(), [""; 0]);
         let new = start(&mut other, &["cap0"]);
         let same_second = stamp(&old) == stamp(&new);
         assert_ne!(old, new);
 
         let refused = error_msg(mine.cmd(&stop_line(&old)), "stop");
         assert_eq!(refused, format!("{old} is not a running capture"));
-        for (cmd, line) in [("fetch", fetch_line(&old)), ("delete", delete_line(&old))] {
+        let file = name_of(&old, "A", "");
+        for (cmd, line) in [("fetch", fetch_line(&file)), ("delete", delete_line(&file))] {
             let refused = error_msg(mine.cmd(&line), cmd);
-            assert_eq!(refused, proto::no_such_file(&old));
+            assert_eq!(refused, proto::no_such_file(&file));
         }
-        assert_eq!(running(&mut mine).file, new);
+        assert_eq!(running(&mut mine).capture, new);
         stopped(&mut other, &new);
+        for file in files_of(&new, &["A"]) {
+            other.cmd(&delete_line(&file));
+        }
         same_second.then_some(())
     });
 }
@@ -113,7 +120,7 @@ fn a_start_whose_client_has_gone_still_starts() {
     drop(first);
     let mut second = server.connect();
     let run = until("the capture", || status(&mut second).0);
-    stopped(&mut second, &run.file);
+    stopped(&mut second, &run.capture);
 }
 
 #[test]
@@ -122,21 +129,16 @@ fn status_keeps_the_result_of_the_last_capture() {
     let server = env.serve();
     let mut c = server.connect();
     assert_eq!(status(&mut c), (None, None));
-    let file = start(&mut c, &["cap0"]);
+    let capture = start(&mut c, &["cap0"]);
     assert_eq!(status(&mut c).1, None);
-    let st = stopped(&mut c, &file);
-    assert_eq!(st.totals.drops["cap0"], Some(3));
-    let last = proto::Finished {
-        file,
-        end_system: "es-1".into(),
-        outcome: proto::Outcome::Done(st.totals),
-    };
+    let st = stopped(&mut c, &capture);
+    assert_eq!(st.drops["cap0"], Some(3));
     let mut other = leave(&server, c);
-    assert_eq!(status(&mut other), (None, Some(last.clone())));
+    assert_eq!(status(&mut other), (None, Some(st.clone())));
     // The next capture does not hide it.
     let next = start(&mut other, &["cap0"]);
     let (capture, kept) = status(&mut other);
-    assert_eq!((capture.unwrap().file, kept), (next, Some(last)));
+    assert_eq!((capture.unwrap().capture, kept), (next, Some(st)));
 }
 
 #[test]
@@ -144,49 +146,40 @@ fn a_failed_port_is_in_the_status_and_the_other_goes_on() {
     let env = Env::new("pa=speed:1;pb=net:B,exit_after:100");
     let server = env.serve();
     let mut c = server.connect();
-    let file = start(&mut c, &["pa", "pb"]);
+    let capture = start(&mut c, &["pa", "pb"]);
     let failed = until("the failed port", || {
         Some(running(&mut c)).filter(|run| !run.errors.is_empty())
     });
-    let run = frames_reach(&mut c, "pa", failed.frames["pa"] + 1);
+    let run = frames_reach(&mut c, "pa", failed.frames["pa"].unwrap() + 1);
     assert_eq!(run.errors, failed.errors);
     let [msg] = run.errors.as_slice() else {
         panic!("not one error: {run:?}");
     };
     assert!(msg.contains("port pb: the recorder stopped: "), "{msg}");
-    let st = stopped(&mut c, &file);
+    let st = stopped(&mut c, &capture);
     assert_eq!(
-        (
-            st.totals.frames["pa"] >= run.frames["pa"],
-            st.totals.frames["pb"]
-        ),
-        (true, 100)
+        (st.frames["pa"] >= run.frames["pa"], st.frames["pb"]),
+        (true, Some(100))
     );
-    assert_eq!(
-        (st.totals.drops["pa"], st.totals.drops["pb"]),
-        (Some(0), None)
-    );
+    assert_eq!((st.drops["pa"], st.drops["pb"]), (Some(0), None));
 }
 
 /// SIGHUP comes when the terminal of an agent started by hand closes.
 #[test]
 fn a_signal_finishes_the_running_capture() {
     for sig in ENDING {
-        let env = Env::new("cap0=speed:1,drops:4");
+        let env = Env::new("cap0=speed:1");
         let mut server = env.serve();
         let mut c = server.connect();
-        let file = start(&mut c, &["cap0"]);
+        let capture = start(&mut c, &["cap0"]);
         let run = frames_reach(&mut c, "cap0", 1);
         server.signal(sig);
         assert_eq!(server.wait_exit(WAIT).code(), Some(0), "signal {sig}");
         assert!(!env.socket().exists());
 
-        assert_eq!(env.files(), [file.as_str()]);
-        let cap = read_capture(&env, &file);
-        let stats = cap.stats.expect("a stats block");
-        assert!(stats.frames[0] >= run.frames["cap0"], "{stats:?}");
-        assert_eq!(stats.frames, [cap.channels[0].ranges.len() as u64]);
-        assert_eq!(stats.drops, [4], "the recorder ended in order");
+        assert_eq!(env.files(), files_of(&capture, &["A"]));
+        assert!(finished(&env, &capture), "the recorder ended in order");
+        assert!(Some(recorded(&env, &capture)) >= run.frames["cap0"]);
     }
 }
 
@@ -228,20 +221,17 @@ fn a_signal_during_a_start_gives_it_up() {
 /// recorders too.
 #[test]
 fn a_sighup_to_the_whole_group_finishes_the_running_capture() {
-    let env = Env::new("cap0=speed:1,drops:4");
+    let env = Env::new("cap0=speed:1");
     env.set_sys("cap0", "card", AUTO);
     let mut server = env.serve();
     let mut c = server.connect();
-    let file = start(&mut c, &["cap0"]);
+    let capture = start(&mut c, &["cap0"]);
     let run = frames_reach(&mut c, "cap0", 1);
     server.group.signal(libc::SIGHUP);
     assert_eq!(server.wait_exit(WAIT).code(), Some(0));
     assert!(!env.socket().exists());
-    let cap = env.capture(&file);
-    let stats = cap.stats.expect("a stats block");
-    assert!(stats.frames[0] >= run.frames["cap0"], "{stats:?}");
-    assert_eq!(stats.frames, [cap.channels[0].ranges.len() as u64]);
-    assert_eq!(stats.drops, [4], "the recorder ended in order");
+    assert!(finished(&env, &capture), "the recorder ended in order");
+    assert!(Some(recorded(&env, &capture)) >= run.frames["cap0"]);
     assert_eq!(env.card("cap0"), AUTO);
 }
 
@@ -255,21 +245,18 @@ fn an_inherited_ignore_of_sighup_is_kept() {
     let mut server = Server::spawn(cmd, &socket);
     server.serves().unwrap();
     let mut c = server.connect();
-    let file = start(&mut c, &["pa", "pb"]);
+    let capture = start(&mut c, &["pa", "pb"]);
     frames_reach(&mut c, "pa", 1);
     frames_reach(&mut c, "pb", 1);
     server.group.signal(libc::SIGHUP);
     // the whole recording, which lasts 5 s from the start
     c.frames_reach(&[("pa", 2240), ("pb", 2240)]);
     assert_eq!(running(&mut c).errors, [""; 0]);
-    let st = stopped(&mut c, &file);
-    assert_eq!(
-        (st.totals.drops["pa"], st.totals.drops["pb"]),
-        (Some(0), Some(0))
-    );
-    let cap = env.capture(&file);
-    assert_eq!(cap.stats.expect("a stats block").frames, [2240, 2240]);
-    assert!(cap.channels.iter().all(|ch| ch.ranges.len() == 2240));
+    let st = stopped(&mut c, &capture);
+    assert_eq!((st.drops["pa"], st.drops["pb"]), (Some(0), Some(0)));
+    for net in ["A", "B"] {
+        assert_eq!(env.frames(&capture, net).0.len(), 2240, "{net}");
+    }
     assert_eq!(server.terminate().code(), Some(0));
 }
 
@@ -278,39 +265,35 @@ fn a_second_start_of_the_end_system_is_refused_from_any_client() {
     let env = Env::new("cap0=idle");
     let server = env.serve();
     let (mut a, mut b) = (server.connect(), server.connect());
-    let file = start(&mut a, &["cap0"]);
+    let capture = start(&mut a, &["cap0"]);
     for c in [&mut a, &mut b] {
         let msg = error_msg(c.cmd(&start_line(&["cap0"])), "start");
         assert!(
-            msg.contains("es-1 is being captured") && msg.contains(&file),
+            msg.contains("es-1 is being captured") && msg.contains(&capture),
             "{msg}"
         );
     }
-    assert_eq!(running(&mut b).file, file);
-    assert_eq!(env.shown_files(), [file]);
+    assert_eq!(running(&mut b).capture, capture);
+    assert_eq!(env.files(), [format!(".{capture}-A.rec")]);
 }
 
 #[test]
-fn only_the_running_file_cannot_be_fetched() {
+fn only_the_running_capture_cannot_be_fetched() {
     let env = Env::new("cap0=idle;pa=idle");
     let server = env.serve();
     let (mut a, mut b) = (server.connect(), server.connect());
-    let finished = start(&mut a, &["cap0"]);
-    stopped(&mut a, &finished);
+    let ended = start(&mut a, &["cap0"]);
+    stopped(&mut a, &ended);
+    let ended = name_of(&ended, "A", "");
     let current = start(&mut a, &["pa"]);
+    let running_one = name_of(&current, "A", "");
     for c in [&mut a, &mut b] {
-        let msg = error_msg(c.cmd(&fetch_line(&current)), "fetch");
-        assert_eq!(msg, format!("{current} is the running capture's file"));
-
-        let Event::Data { size } = c.cmd(&fetch_line(&finished)) else {
-            panic!("no data")
-        };
-        let bytes = c.payload(size).unwrap();
-        assert_eq!(bytes, fs::read(env.captures().join(&finished)).unwrap());
-        let sha256 = sha256_hex(&bytes);
-        assert_eq!(c.ev(), Event::Done { sha256 });
+        let msg = error_msg(c.cmd(&fetch_line(&running_one)), "fetch");
+        assert_eq!(msg, proto::no_such_file(&running_one));
+        let bytes = fs::read(env.captures().join(&ended)).unwrap();
+        assert_eq!(c.fetch(&ended), bytes);
     }
-    assert_eq!(running(&mut b).file, current);
+    assert_eq!(running(&mut b).capture, current);
 }
 
 #[test]
@@ -326,7 +309,7 @@ fn a_late_stop_does_not_end_the_capture_of_another_client() {
     let msg = error_msg(a.cmd(&stop_line(&first)), "stop");
     assert_eq!(msg, format!("{first} is not a running capture"));
     let before = running(&mut b);
-    assert_eq!(before.file, second);
-    frames_reach(&mut b, "cap0", before.frames["cap0"] + 1);
+    assert_eq!(before.capture, second);
+    frames_reach(&mut b, "cap0", before.frames["cap0"].unwrap() + 1);
     stopped(&mut b, &second);
 }

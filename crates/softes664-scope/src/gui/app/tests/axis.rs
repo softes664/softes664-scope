@@ -68,9 +68,9 @@ fn window(width: f32, view: Option<(i64, i64)>) -> Window {
 }
 
 #[test]
-fn the_last_label_of_the_start_view_is_whole() {
+fn the_last_label_at_the_right_edge_is_whole() {
     for width in [1440.0, 1280.0, 640.0] {
-        let w = window(width, None);
+        let w = window(width, Some((0, 20 * MS)));
         let last = label(&w, "20 ms").expect("the last label");
         assert!(last.is_whole(), "{width}: {last:?}");
         // just as far as needed
@@ -99,7 +99,7 @@ fn a_label_moves_only_when_it_would_be_cut() {
 
 #[test]
 fn a_label_at_the_edge_without_room_beside_the_next_one_is_left_out() {
-    let w = window(250.0, None);
+    let w = window(250.0, Some((0, 20 * MS)));
     assert!(label(&w, "20 ms").is_none());
     assert!(has_tick(&w, w.x_of(20 * MS)), "its tick stays");
     for (text, t) in [("0 ms", 0), ("10 ms", 10 * MS)] {
@@ -123,7 +123,7 @@ fn check_left_edge(w: &Window, column: &str, text: &str) {
 fn a_long_label_at_the_left_edge_is_whole() {
     let t = 10_000_000 * MS;
     let w = window(SCREEN.x, Some((t, 2 * MS)));
-    check_left_edge(&w, "from first slot", "10000000.0 ms");
+    check_left_edge(&w, "from first frame", "10000000.0 ms");
     assert!(has_tick(&w, w.x_of(t)));
 }
 

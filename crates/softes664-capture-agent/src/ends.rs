@@ -102,6 +102,13 @@ pub enum Refusal {
         /// The mode of both.
         mode: Mode,
     },
+    /// TOR-CAPAG-006, TOR-CAPAG-037: two lines of the configuration file for sending are of one card.
+    ConfigSendingRepeated {
+        /// The second of the two lines, counted from 1.
+        line: usize,
+        /// The card of both.
+        card: String,
+    },
     /// TOR-CAPAG-007: the interface has no PCI device.
     NoPciDevice {
         /// The interface of the request.
@@ -150,6 +157,8 @@ pub enum Refusal {
     },
     /// TOR-CAPAG-014: the file that names the operating system cannot be read.
     OsReleaseUnread(OsError),
+    /// TOR-CAPAG-035: the id of this boot of the host cannot be read.
+    BootIdUnread(OsError),
     /// TOR-CAPAG-015: the card does not stamp all frames though it accepted the request.
     StampFilter {
         /// The interface of the request.
@@ -216,6 +225,10 @@ impl fmt::Display for Refusal {
                 f,
                 "configuration file, line {line}: a second line of card {card} and mode {mode}"
             ),
+            Refusal::ConfigSendingRepeated { line, card } => write!(
+                f,
+                "configuration file, line {line}: a second line of card {card} for sending"
+            ),
             Refusal::NoPciDevice { interface } => {
                 write!(f, "interface {interface} has no PCI device")
             }
@@ -259,6 +272,9 @@ impl fmt::Display for Refusal {
                     f,
                     "reading the name of the operating system failed: {error}"
                 )
+            }
+            Refusal::BootIdUnread(error) => {
+                write!(f, "reading the boot id of the system failed: {error}")
             }
             Refusal::StampFilter { interface } => write!(
                 f,
@@ -348,11 +364,21 @@ pub enum Abort {
         /// Its length.
         frame_bytes: u32,
     },
-    /// TOR-CAPAG-027: a loss of the link was found too late to place its mark.
+    /// TOR-CAPAG-046: a loss of the link was found too late to place its mark.
     LossLate {
-        /// The time since the read of the loss count before.
+        /// The time from the last read of the loss count of the pass before to the second one of the
+        /// pass that found the loss.
         elapsed_ns: u64,
     },
+    /// TOR-CAPAG-046: a pass found more than one loss of the link.
+    LossesAtOnce {
+        /// Their number.
+        losses: u64,
+    },
+    /// TOR-CAPAG-046: the loss count rose again between the two looks of a pass that found a loss.
+    LostAgain,
+    /// TOR-CAPAG-046: the carrier was present at one of these two looks, or at both.
+    LinkBack,
     /// TOR-CAPAG-031: the losses before a frame are more than its mark may say.
     MarkTooLarge {
         /// The number of the frame.
@@ -430,6 +456,17 @@ impl fmt::Display for Abort {
                 f,
                 "a loss of the link was found {elapsed_ns} ns after the read before, too late to \
                  mark it"
+            ),
+            Abort::LossesAtOnce { losses } => write!(
+                f,
+                "{losses} losses of the link were found at once, so their place is not certain"
+            ),
+            Abort::LostAgain => f.write_str(
+                "the link was lost again while a loss was looked at, so the place of the loss is \
+                 not certain",
+            ),
+            Abort::LinkBack => f.write_str(
+                "the link was back when its loss was found, so the place of the loss is not certain",
             ),
             Abort::MarkTooLarge { frame, value } => write!(
                 f,

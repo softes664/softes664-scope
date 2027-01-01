@@ -13,24 +13,23 @@ fn a_capture_from_start_to_the_file() {
     assert_eq!(m.end_system.as_deref(), Some("es-1"));
     assert!(m.channels()[0].link);
     start(&w, &mut m);
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     // until the fake has sent all of tx_100
-    until(&w, &mut m, |m| m.frames.get("cap0") == Some(&2240));
+    until(&w, &mut m, |m| m.frames.get("cap0") == Some(&Some(2240)));
     let Phase::Running { elapsed, .. } = m.phase else {
         panic!("{:?}", m.phase)
     };
     assert!(!elapsed.is_zero());
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(&file);
-    assert_copied(&mut m, &dest);
-    assert_eq!(m.frames["cap0"], 2240);
-    let run = scope_file::open(&dest).unwrap();
+    assert_copied(tmp.path(), &mut m, &capture);
+    assert_eq!(here(tmp.path()), WHOLE);
+    assert_eq!(m.frames["cap0"], Some(2240));
+    let run = scope_file::open(&recording_of(tmp.path(), &capture)).unwrap();
     assert_eq!(run.channels[0].frames.len(), 2240);
-    assert!(
-        !tmp.path().join("home/captures").join(&file).exists(),
-        "the agent's copy is deleted after the verified fetch"
-    );
+    assert_eq!(run.meta.speed_mbps, Some(100));
+    let left = fs::read_dir(tmp.path().join("home/captures")).unwrap();
+    assert_eq!(left.count(), 0, "the agent's copies are deleted");
 }
 
 #[test]
@@ -48,14 +47,14 @@ fn a_port_that_ends_shows_and_the_capture_goes_on() {
     assert!(is_running(&m), "{:?}", m.phase);
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    assert_eq!(m.frames["cap0"], 10);
+    assert_eq!(m.frames["cap0"], Some(10));
     assert!(m.take_opened().is_some(), "{:?}", m.address_lines);
 }
 
-/// A stop the agent fails (a full disk): the file is set aside, and the message says so rather than
-/// offering it for a fetch.
+/// The disk of the capture machine is full: the recording comes as far as it was written, and the message
+/// says why it ends there.
 #[test]
-fn a_failed_stop_shows_the_agents_message() {
+fn a_recording_cut_by_a_full_disk_comes_with_the_reason() {
     let tmp = tempfile::tempdir().unwrap();
     sysfs(tmp.path());
     let _server = test_bins::serve_on_a_full_disk(tmp.path(), PORT, "cap0=nopace");
@@ -64,11 +63,13 @@ fn a_failed_stop_shows_the_agents_message() {
     until(&w, &mut m, |m| !m.channel_lines.is_empty());
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    let text = told(&m).join(" ");
-    assert!(
-        text.contains(".failed") && !text.contains("stays on the capture machine"),
-        "{text}"
-    );
+    let opened = m.take_opened().expect("the recording");
+    let run = scope_file::open(&opened).unwrap();
+    assert!((1..2240).contains(&run.channels[0].frames.len()));
+    let lines = told(&m);
+    assert!(lines[0].starts_with("Channel A stopped recording early"));
+    assert!(lines[1].contains("File too large"), "{lines:?}");
+    assert_eq!(lines[2..], [words::SAVED]);
 }
 
 /// The file is whole, only a card was not put back: the capture is copied as after a good stop,
@@ -81,8 +82,8 @@ fn a_card_that_was_not_put_back_does_not_lose_the_capture() {
         negotiating(tmp.path());
         let (w, mut m) = connect(tmp.path());
         start(&w, &mut m);
-        let file = file_on(tmp.path());
-        until(&w, &mut m, |m| m.frames.get("cap0") == Some(&2240));
+        let capture = capture_on(tmp.path());
+        until(&w, &mut m, |m| m.frames.get("cap0") == Some(&Some(2240)));
         break_the_card(tmp.path());
         if by_other {
             let id = reservation_on(tmp.path()).id;
@@ -91,10 +92,13 @@ fn a_card_that_was_not_put_back_does_not_lose_the_capture() {
             w.send(m.stop().unwrap());
         }
         until_ended(&w, &mut m);
-        let dest = tmp.path().join("mac").join(&file);
+        let dest = recording_of(tmp.path(), &capture);
         assert_eq!(m.take_opened(), Some(dest.clone()), "{}", said(&m));
         let lines = [card_left(), vec![Line::good(words::SAVED)]].concat();
-        assert_eq!((&m.phase, &m.address_lines[..]), (&Phase::Idle, &lines[..]));
+        assert_eq!(
+            (&m.phase, &m.lines(Steady::now())[..]),
+            (&Phase::Idle, &lines[..])
+        );
         let run = scope_file::open(&dest).unwrap();
         assert_eq!(run.channels[0].frames.len(), 2240);
         let left = fs::read_dir(tmp.path().join("home/captures")).unwrap();
@@ -119,55 +123,10 @@ fn a_link_that_changes_shows() {
     start(&w, &mut m);
     see(&mut m, "down\n", false);
     // the readings do not hold up the status
-    until(&w, &mut m, |m| m.frames["cap0"] > 0);
+    until(&w, &mut m, |m| m.frames["cap0"] > Some(0));
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
     assert!(m.take_opened().is_some(), "{:?}", m.address_lines);
-}
-
-/// A table of the machine is read when it is chosen: its speed and its errors show before Start.
-#[test]
-fn a_table_of_the_machine_is_read_when_chosen() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _server = serve(tmp.path(), "cap0=idle");
-    let tables = tmp.path().join("home/tables");
-    fs::create_dir_all(&tables).unwrap();
-    fs::write(tables.join("t100.bin"), table_of(100)).unwrap();
-    fs::write(tables.join("t1000.bin"), table_of(1000)).unwrap();
-    // listed, as it begins like a table
-    fs::write(tables.join("large.bin"), table_of(100)).unwrap();
-    let large = fs::File::options()
-        .write(true)
-        .open(tables.join("large.bin"));
-    large.unwrap().set_len(33 << 20).unwrap();
-    let path = |name: &str| tables.join(name).display().to_string();
-
-    let (w, mut m) = connect(tmp.path());
-    let state = |m: &Machine| m.table.as_ref().unwrap().state.clone();
-    for (name, why) in [
-        (
-            "t1000.bin",
-            "This table is for 1000 Mb/s. Capture supports 10 and 100 Mb/s.",
-        ),
-        ("none.bin", "This file cannot be read."),
-        ("large.bin", "This file cannot be read."),
-    ] {
-        w.send(m.choose_table(&path(name)));
-        until(&w, &mut m, |m| state(m) != TableState::Reading);
-        match state(&m) {
-            TableState::Bad(lines) => assert_eq!(lines[0], Line::error(why)),
-            state => panic!("{state:?}"),
-        }
-        assert!(m.connected() && !m.can_start());
-    }
-    w.send(m.choose_table(&path("t100.bin")));
-    until(&w, &mut m, |m| m.speed_mbps() == Some(100));
-    w.send(m.start().unwrap());
-    until(&w, &mut m, is_running);
-    w.send(m.stop().unwrap());
-    until_ended(&w, &mut m);
-    let run = scope_file::open(&m.take_opened().unwrap()).unwrap();
-    assert_eq!(run.meta.speed_mbps, Some(100));
 }
 
 /// Cancel after `hello` but before the lists are in: the session ends.
@@ -185,6 +144,7 @@ fn cancel_counts_until_the_lists_are_in() {
         Back::default(),
         Arc::new(AtomicBool::new(false)),
         Box::new(|| {}),
+        Arc::new(Commands::new()),
     );
     let mut m = connecting();
     until_ended(&w, &mut m);

@@ -25,7 +25,7 @@ fn layout_of_every_tx100_frame_covers_its_record() {
     let recs = records(&pcap);
     let mut frames: Vec<_> = recs
         .iter()
-        .map(|&(stamp, b)| frame::parse(b, stamp, None, Some([0x03, 0, 0, 0])))
+        .map(|&(stamp, b)| frame::parse(b, stamp, None))
         .collect();
     frame::number_fragments(&mut frames);
     assert!(!frames.is_empty(), "no frames parsed from tx_100.pcap");

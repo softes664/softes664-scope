@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The environment a capture was made in (TOR-CAPAG-014): the text of `shb_os`.
+//! The environment a capture was made in: the text of `shb_os` (TOR-CAPAG-014) and the boot of the
+//! host (TOR-CAPAG-035).
 //!
 //! Input: the bytes of the os-release file, the kernel release and what the driver says of itself.
 //! Output: the text `NAME VERSION; Linux RELEASE; driver NAME VERSION firmware FIRMWARE`, without
@@ -10,6 +11,8 @@
 //! The os-release file is read by os-release(5): one assignment a line, the values quoted and
 //! escaped as in a shell, the last one of a field counting. A line that is no such assignment is
 //! passed over.
+
+use std::fmt;
 
 /// What the driver of the interface says of itself (`ethtool -i`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,34 @@ impl OsRelease {
             }
         }
         os
+    }
+}
+
+/// The groups of digits of a boot id, joined by hyphens.
+const BOOT_ID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+
+/// The id the kernel gave itself at its start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootId(String);
+
+impl BootId {
+    /// The id that `text` is, the whole file of the kernel: groups of lower case hex digits and at
+    /// most the end of a line. `None` for any other text, which no reader of a capture would take.
+    ///
+    /// Implements: TOR-CAPAG-035
+    #[must_use]
+    pub fn decode(text: &str) -> Option<BootId> {
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let is_digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        let is_id = text.split('-').map(str::len).eq(BOOT_ID_GROUPS)
+            && text.bytes().all(|byte| byte == b'-' || is_digit(byte));
+        is_id.then(|| BootId(text.to_owned()))
+    }
+}
+
+impl fmt::Display for BootId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

@@ -11,7 +11,7 @@
 
 use scope_decode::table::{
     ACT_RX, ACT_TX, DIR_RX, DIR_TX, DST_MULTICAST, DST_UNICAST, Entry, MODE_QUEUING, MODE_SAMPLING,
-    MODE_SAP, NETWORK_A, NETWORK_B, NO_VL, PortDef, TablePlace, VlDef, decode,
+    MODE_SAP, NETWORK_A, NETWORK_B, NO_VL, PortDef, Table, TablePlace, VlDef, decode,
 };
 
 use super::{RuleKind as Kind, *};
@@ -56,6 +56,9 @@ fn valid() -> Table {
         sub_vl_count: 2,
         src_partition: 1,
         rx_slots: 0,
+        skew_max_ms: 0,
+        integrity: 0,
+        redundancy: 0,
     };
     let port = PortDef {
         max_msg: 153,
@@ -86,6 +89,9 @@ fn valid() -> Table {
             sub_vl_count: 0,
             src_partition: 0,
             rx_slots: 1,
+            skew_max_ms: 1,
+            integrity: 1,
+            redundancy: 1,
             ..vl
         },
     ];

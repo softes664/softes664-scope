@@ -5,8 +5,8 @@
 //! (TOR-CAPAG-011, 017, 020, 032).
 //!
 //! Input: the name of a driver. Output: the known driver with that name or none; for a known one
-//! the names of its counters, the places in its register dump and the channels it takes for one
-//! queue.
+//! the names of its counters, the places in its register dump, the step of its cards' clock and the
+//! channels it takes for one queue.
 //!
 //! # Before another driver is added
 //!
@@ -40,6 +40,8 @@
 //!   a setting of the port is changed. [`crate::clock`] sees that count rise or the clock make a
 //!   step; a small step after a changed setting stays unseen. Does the new driver count its
 //!   restarts, and can its clock be read within 10 us?
+//! - **In what steps the clock of the card goes.** A value read can be one step old. igb: 8 ns, for
+//!   the 82580, the I350 and the I210 at every link speed (`igb_ptp.c`, the datasheets).
 //! - **One receive queue.** igb takes one combined channel, none that only receives or sends, and
 //!   the number of other channels it reported, which has to be 1.
 //! - **The settings** of [`crate::settings`]. A change of the queues or of `rx-all` restarts the
@@ -116,6 +118,16 @@ impl KnownDriver {
                 rfc_word: 90,
                 rjc_word: 92,
             },
+        }
+    }
+
+    /// The step in which the clock of its cards goes, in ns.
+    ///
+    /// Implements: TOR-CAPAG-032, TOR-CAPAG-035
+    #[must_use]
+    pub fn clock_step_ns(self) -> u64 {
+        match self {
+            KnownDriver::Igb => 8,
         }
     }
 

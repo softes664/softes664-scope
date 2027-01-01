@@ -17,7 +17,7 @@ mod jitter;
 mod numbers;
 
 pub(crate) use bag::unnamed_early_frames;
-pub(super) use bag::{check_091, early_frames};
+pub(super) use bag::{check_091, early_frames, leads_ns_e9};
 pub(crate) use hidden::{HidingStep, hiding_step};
 pub(super) use jitter::{check_094, check_095};
 pub(super) use numbers::{LastFrame, advanced, check_077};

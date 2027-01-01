@@ -32,6 +32,8 @@ const FIELDS_PANEL_W: f32 = 400.0;
 const TREE_MIN_W: f32 = 200.0;
 /// Side of a panel's × button, px.
 pub(super) const CLOSE_PX: f32 = 28.0;
+/// Longest time that the columns of a frame scroll to its red field, s.
+const SCROLL_S: f64 = 1.0;
 /// Gap between the three columns of the details panel, px.
 const DETAILS_GAP: f32 = 24.0;
 
@@ -95,19 +97,16 @@ impl App {
         let ui = &mut panel.new_child(egui::UiBuilder::new().max_rect(rest));
         ui.separator();
         let Some((c, f)) = sel else {
-            ui.label(
-                RichText::new("Click a frame box to see its fields, its slot and its lateness.")
-                    .color(pal::TEXT_DIM),
-            );
+            ui.label(RichText::new("Click a frame box to see its fields.").color(pal::TEXT_DIM));
             // a frame selected again is newly shown: its columns scroll to its red field
             self.fields_shown = None;
             return Some((close, title));
         };
-        let fields = details::fields(&doc.run, c, f);
+        let fields = details::fields(&doc.run, &doc.results, c, f);
+        let wrong = details::wrong_bytes(&doc.run, &doc.results, c, f);
         let newly_shown = self.fields_shown != Some((c, f));
         let groups = details::frame_layout(&doc.run, c, f);
         let bytes = details::frame_bytes(&doc.run, c, f);
-        let wrong = details::wrong_bytes(&doc.run, c, f);
         let marks = Marks {
             groups: &groups,
             wrong: &wrong,
@@ -165,9 +164,7 @@ impl App {
         // in a narrow window the columns reach past its right edge, and the panel with them
         panel.expand_to_include_x(ui.min_rect().right());
         panel.expand_to_include_y(panel.max_rect().bottom());
-        if settled {
-            self.fields_shown = Some((c, f));
-        }
+        self.columns_drawn((c, f), settled);
         self.field_sel = field_sel;
         if reveal.is_some() {
             // the tree is drawn before the dump: a dump click scrolls the tree next frame
@@ -175,6 +172,21 @@ impl App {
         }
         self.field_reveal = reveal;
         Some((close, title))
+    }
+
+    /// Notes that the columns of `frame` were drawn, `settled` when its red field is in view. One that
+    /// does not come into view is given up after [`SCROLL_S`]: each try draws the window again.
+    fn columns_drawn(&mut self, frame: (usize, u32), settled: bool) {
+        let since = match self.fields_scroll {
+            Some((of, since)) if of == frame => since,
+            _ => self.now,
+        };
+        if settled || self.now - since > SCROLL_S {
+            self.fields_shown = Some(frame);
+            self.fields_scroll = None;
+        } else {
+            self.fields_scroll = Some((frame, since));
+        }
     }
 }
 
@@ -227,6 +239,8 @@ fn fields_column(ui: &mut egui::Ui, fields: &[details::Field], mut to_red: bool)
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.0)
                 .show(ui, |ui| {
+                    // a filled first value is drawn a little over its row
+                    ui.add_space(4.0);
                     egui::Grid::new("details-fields")
                         .num_columns(2)
                         .spacing(Vec2::new(12.0, 5.0))
@@ -260,6 +274,8 @@ fn fields_column(ui: &mut egui::Ui, fields: &[details::Field], mut to_red: bool)
 /// out before it knows its widths and is discarded: the field is judged on the next.
 fn into_view(ui: &egui::Ui, shown: &egui::Response) -> bool {
     let (clip, r) = (ui.clip_rect(), shown.rect);
+    // the last line of a column that is scrolled to its end stands out by a part of a pixel
+    let clip = clip.expand(1.0);
     let in_view = clip.top() <= r.top() && r.bottom() <= clip.bottom();
     if ui.ctx().will_discard() {
         return false;
@@ -272,7 +288,7 @@ fn into_view(ui: &egui::Ui, shown: &egui::Response) -> bool {
     true
 }
 
-/// The selected frame's field groups, the bytes its warnings mark as wrong
+/// The selected frame's field groups, the bytes its faults name
 /// ([`details::wrong_bytes`]), and whether it was just selected (`to_red`: the tree and the dump
 /// scroll to their first wrong field, [`into_view`]).
 struct Marks<'a> {

@@ -38,6 +38,26 @@ fn check_prints_the_ports_or_the_reason() {
         .stderr(predicate::str::contains("speeds_mbps"));
 }
 
+/// A file of an older agent, with the folders of its configuration tables: the check and the start both
+/// name the key.
+#[test]
+fn table_roots_is_refused_by_the_check_and_by_the_start() {
+    let path = tempdir("agent-table-roots").join("agent.toml");
+    let port = "[[port]]\nname = \"eth1\"\nend_system = \"es-1\"\nnetwork = \"A\"\n";
+    fs::write(&path, format!("table_roots = [\"/srv/tables\"]\n{port}")).unwrap();
+    for check in [&["--check"][..], &[]] {
+        scope()
+            .args(["agent", "--config"])
+            .arg(&path)
+            .args(check)
+            .timeout(DEADLINE)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("unknown field `table_roots`"));
+    }
+}
+
 /// The example that a user copies.
 #[test]
 fn the_example_of_the_package_passes() {

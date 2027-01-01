@@ -14,12 +14,12 @@ fn a_frame_or_vl_that_does_not_exist_is_an_error() {
     }]);
     assert_eq!(
         e,
-        ScenarioError::NoFrame {
-            fault: 0,
+        Cause::NoFrame {
             net: Net::B,
             vl: VL17,
             nth: 64
         }
+        .of(0)
     );
     assert!(e.to_string().contains("faults[0]"), "{e}");
     let e = err(vec![
@@ -34,7 +34,7 @@ fn a_frame_or_vl_that_does_not_exist_is_an_error() {
             nth: 0,
         },
     ]);
-    assert_eq!(e, ScenarioError::NoVl { fault: 1, vl: 99 });
+    assert_eq!(e, Cause::NoVl { vl: 99 }.of(1));
     // a range past the last `nth` there can be
     let e = err(vec![Fault::Drop {
         net: Nets::A,
@@ -43,7 +43,13 @@ fn a_frame_or_vl_that_does_not_exist_is_an_error() {
         count: 1,
     }]);
     assert!(
-        matches!(e, ScenarioError::NoFrame { nth: u32::MAX, .. }),
+        matches!(
+            e,
+            ScenarioError::Fault {
+                cause: Cause::NoFrame { nth: u32::MAX, .. },
+                ..
+            }
+        ),
         "{e:?}"
     );
     // a dropped frame is gone for the faults after it
@@ -62,7 +68,13 @@ fn a_frame_or_vl_that_does_not_exist_is_an_error() {
         },
     ]);
     assert!(
-        matches!(e, ScenarioError::NoFrame { fault: 1, .. }),
+        matches!(
+            e,
+            ScenarioError::Fault {
+                fault: 1,
+                cause: Cause::NoFrame { .. }
+            }
+        ),
         "{e:?}"
     );
     let e = err(vec![Fault::SrcMac {
@@ -72,13 +84,7 @@ fn a_frame_or_vl_that_does_not_exist_is_an_error() {
         byte: 6,
         value: 0,
     }]);
-    assert_eq!(
-        e,
-        ScenarioError::Field {
-            fault: 0,
-            field: "byte"
-        }
-    );
+    assert_eq!(e, Cause::Field("byte").of(0));
 }
 
 #[test]
@@ -96,12 +102,12 @@ fn udp_dst_on_a_second_fragment_is_an_error() {
     .unwrap_err();
     assert_eq!(
         e,
-        ScenarioError::NoUdpHeader {
-            fault: 0,
+        Cause::NoUdpHeader {
             net: Net::A,
             vl: VL19,
             nth: 41
         }
+        .of(0)
     );
 }
 
@@ -123,10 +129,16 @@ fn frames_overlapping_on_the_wire_are_an_error() {
         e,
         ScenarioError::Overlap {
             net: Net::A,
-            vl: VL19,
-            t_ns: 128_000_000,
-            next_vl: VL17,
-            next_ns: 128_001_000
+            first: Named {
+                vl: VL19,
+                nth: Some(32),
+                t_ns: 128_000_000
+            },
+            next: Named {
+                vl: VL17,
+                nth: Some(16),
+                t_ns: 128_001_000
+            }
         }
     );
     // the extra frame of VL 17 1 ms after frame 20 would meet VL 18's at the same time
@@ -200,9 +212,8 @@ fn a_frame_on_the_wire_past_the_latest_time_meets_the_next() {
             e,
             ScenarioError::Overlap {
                 net: Net::A,
-                vl: VL17,
-                next_vl: VL17,
-                ..
+                first: Named { vl: VL17, .. },
+                next: Named { vl: VL17, .. }
             }
         ),
         "{e:?}"
@@ -215,7 +226,7 @@ fn err(faults: Vec<Fault>) -> ScenarioError {
 }
 
 fn field(field: &'static str) -> ScenarioError {
-    ScenarioError::Field { fault: 0, field }
+    Cause::Field(field).of(0)
 }
 
 #[test]
@@ -258,7 +269,7 @@ fn fields_out_of_range_are_errors() {
         vl: 99,
         networks: NETWORK_A,
     };
-    assert_eq!(err(vec![f]), ScenarioError::NoVl { fault: 0, vl: 99 });
+    assert_eq!(err(vec![f]), Cause::NoVl { vl: 99 }.of(0));
 }
 
 #[test]
@@ -285,12 +296,26 @@ fn shift_from_past_an_earlier_frame_or_the_latest_time_is_an_error() {
     let e = err(vec![from(0, -2_000_001)]);
     assert!(matches!(e, ScenarioError::BeforeStart { .. }), "{e:?}");
     let e = err(vec![from(64, 1)]);
-    assert!(matches!(e, ScenarioError::NoFrame { nth: 64, .. }), "{e:?}");
+    assert!(
+        matches!(
+            e,
+            ScenarioError::Fault {
+                cause: Cause::NoFrame { nth: 64, .. },
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }
 
 #[test]
 fn restart_outside_the_run_or_with_a_gap_below_0_is_an_error() {
-    let restart = |at_ns, gap_ns| Fault::Restart { at_ns, gap_ns };
+    let restart = |at_ns, gap_ns| Fault::Restart {
+        at_ns,
+        gap_ns,
+        lost_net: None,
+        lost: None,
+    };
     // 4 periods of 128 ms
     let end = 4 * PERIOD_NS;
     for at_ns in [-1, end, i64::MIN, i64::MAX] {
@@ -306,13 +331,7 @@ fn restart_outside_the_run_or_with_a_gap_below_0_is_an_error() {
     let again = |at_ns| vec![restart(100_000_000, 50_000_000), restart(at_ns, 0)];
     let end = 150_000_000 + end;
     assert!(scenario(4, again(end - 1)).frames().is_ok());
-    assert_eq!(
-        err(again(end)),
-        ScenarioError::Field {
-            fault: 1,
-            field: "at_ns"
-        }
-    );
+    assert_eq!(err(again(end)), Cause::Field("at_ns").of(1));
 }
 
 #[test]
@@ -322,12 +341,14 @@ fn a_table_without_speed_or_unread_is_an_error() {
     let s = Scenario {
         table: b,
         periods: 1,
+        data: Data::Offsets,
         faults: vec![],
     };
     assert_eq!(s.frames(), Err(ScenarioError::NoSpeed));
     let s = Scenario {
         table: vec![0; 8],
         periods: 1,
+        data: Data::Offsets,
         faults: vec![],
     };
     let e = s.frames().unwrap_err();

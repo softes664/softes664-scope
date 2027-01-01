@@ -67,7 +67,8 @@ fn tor_txcap_094_a_frame_counts_to_the_vl_of_its_entry() {
         assert_ne!(frames[8].vl, carried);
         frames[8].vl = carried;
         frames[8].stamp_ns += 900;
-        let Placement::Placed(placed) = place(schedule.clone(), &frames, &bench()).unwrap() else {
+        let Placement::Placed(placed) = place(schedule.clone(), &frames, &bench(), None).unwrap()
+        else {
             panic!("no placement");
         };
         let delays = placed.delays;

@@ -65,7 +65,8 @@ pub(super) fn ask_driver(socket: &OwnedFd, name: &str, request: &mut Request) ->
     again(|| {
         // SAFETY: `whole` has the size and the form of `struct ifreq` and lives through the call,
         // as do the bytes of `request` that it points to. Every `Request` has the room for the
-        // largest answer of the kernel to it (see `ethtool`), and nothing else borrows it.
+        // answer of the kernel, for names and statistics up to a number above that of every known
+        // driver (see `ethtool`, also for what is left), and nothing else borrows it.
         let answer = unsafe { libc::ioctl(socket.as_raw_fd(), number, &raw mut whole) };
         // A change of features gives a number above 0 for one that the driver did not take over;
         // the read after it shows that.

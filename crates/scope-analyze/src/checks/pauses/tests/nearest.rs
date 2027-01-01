@@ -190,6 +190,7 @@ fn text<'a>(
         segments,
         tolerances,
         drops: false,
+        left_out: &[],
     }
 }
 
@@ -596,7 +597,7 @@ fn tor_txcap_111_random_captures_have_the_placement_of_the_text() {
         }
         let ready: Vec<Segment> = Segment::all(&cut, schedule).unwrap();
         let mut remembered = Remembered::new(REMEMBERED_BYTES);
-        let fits = fitting(schedule, &ready, tolerances, &mut remembered);
+        let fits = fitting(schedule, &ready, tolerances, &mut remembered, None);
         if fits == Ok(None) {
             unfit += 1;
             let (frames_off, spread) = text.judged(&want);

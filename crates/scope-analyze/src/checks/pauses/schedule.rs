@@ -10,9 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use scope_decode::table::{NETWORK_A, PERIOD_US, Table};
+use scope_decode::table::{PERIOD_US, Table};
 
-/// A TX entry of network A: an entry with the TX bit whose VL record is transmit and on network A.
+use crate::cli::Net;
+
+/// A TX entry of the network: an entry with the TX bit whose VL record is transmit and on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TxEntry {
     /// Its index in the table's entries.
@@ -23,9 +25,11 @@ pub(crate) struct TxEntry {
     pub vl: usize,
 }
 
-/// The TX entries of network A of `table`, a table that keeps the rules of the schedule: its times
+/// The TX entries of `table` on network `net`; the table keeps the rules of the schedule: its times
 /// rise and lie in the period, so the order of the table is the schedule order.
-pub(super) fn tx_entries(table: &Table) -> Vec<TxEntry> {
+///
+/// Implements: TOR-TXCAP-050
+pub(in crate::checks) fn tx_entries(table: &Table, net: Net) -> Vec<TxEntry> {
     table
         .tx_entries()
         .map(|(index, entry)| TxEntry {
@@ -35,7 +39,7 @@ pub(super) fn tx_entries(table: &Table) -> Vec<TxEntry> {
         })
         .filter(|entry| {
             let vl = table.vls.get(entry.vl);
-            vl.is_some_and(|v| v.transmits_on(NETWORK_A))
+            vl.is_some_and(|v| v.transmits_on(net.bit()))
         })
         .collect()
 }
@@ -59,7 +63,7 @@ impl Schedule {
     /// It repeats after the largest BAG and no sooner: every BAG is 1 ms times a power of two, so
     /// it divides the largest, and a VL of the largest has one entry in that time. The VLs of the
     /// largest BAG are those of the fewest entries, one in each repeated part.
-    pub(super) fn new(entries: Vec<TxEntry>) -> Schedule {
+    pub(in crate::checks) fn new(entries: Vec<TxEntry>) -> Schedule {
         let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
         for entry in &entries {
             let count = counts.entry(entry.vl).or_default();
@@ -87,30 +91,53 @@ impl Schedule {
         }
     }
 
+    /// The entries of a period, in schedule order.
+    pub(in crate::checks) fn entries(&self) -> &[TxEntry] {
+        &self.entries
+    }
+
     /// The number of entries of a period.
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::checks) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How often the schedule repeats its shortest part in a period: the number of the entries a
+    /// fitting placement may open with.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(in crate::checks) fn repeats(&self) -> usize {
+        self.entries
+            .len()
+            .checked_div(self.repeat_len)
+            .unwrap_or_default()
+    }
+
+    /// The period that holds `position`, from 0; `None` for a schedule without entries.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(in crate::checks) fn period(&self, position: u64) -> Option<u64> {
+        Some(divided(position, self.entries.len())?.0)
     }
 
     /// The number of entries of the shortest part the schedule repeats: the entry this many
     /// positions later is of the same VL, [`repeat_us`](Schedule::repeat_us) later.
-    pub(super) fn repeat_len(&self) -> usize {
+    pub(in crate::checks) fn repeat_len(&self) -> usize {
         self.repeat_len
     }
 
     /// The time of the shortest part the schedule repeats, us.
-    pub(super) fn repeat_us(&self) -> i64 {
+    pub(in crate::checks) fn repeat_us(&self) -> i64 {
         self.repeat_us
     }
 
     /// The positions of the entries of VL record `vl` in the first of the repeated parts, rising;
     /// none for a VL without an entry.
-    pub(super) fn residues(&self, vl: usize) -> &[usize] {
+    pub(in crate::checks) fn residues(&self, vl: usize) -> &[usize] {
         self.residues.get(&vl).map_or(&[], Vec::as_slice)
     }
 
     /// The position `part` repeated parts after `residue`.
-    pub(super) fn position(&self, residue: usize, part: u64) -> Option<u64> {
+    pub(in crate::checks) fn position(&self, residue: usize, part: u64) -> Option<u64> {
         let len = u64::try_from(self.repeat_len).ok()?;
         u64::try_from(residue)
             .ok()?
@@ -118,19 +145,19 @@ impl Schedule {
     }
 
     /// The time of `part` repeated parts, us.
-    pub(super) fn parts_us(&self, part: u64) -> Option<i64> {
+    pub(in crate::checks) fn parts_us(&self, part: u64) -> Option<i64> {
         i64::try_from(part).ok()?.checked_mul(self.repeat_us)
     }
 
     /// The entry at `position`; `None` for a schedule without entries.
-    pub(super) fn entry(&self, position: u64) -> Option<TxEntry> {
+    pub(in crate::checks) fn entry(&self, position: u64) -> Option<TxEntry> {
         let (_, index) = divided(position, self.entries.len())?;
         self.entries.get(index).copied()
     }
 
     /// The time of `position` from the start of the period of position 0, us; `None` when it is
     /// out of range or the schedule has no entries.
-    pub(super) fn e_us(&self, position: u64) -> Option<i64> {
+    pub(in crate::checks) fn e_us(&self, position: u64) -> Option<i64> {
         let (periods, index) = divided(position, self.entries.len())?;
         let time_us = i64::from(self.entries.get(index)?.time_us);
         let start_us = i64::try_from(periods)
@@ -141,7 +168,7 @@ impl Schedule {
 
     /// The number of positions whose time ([`e_us`](Schedule::e_us)) is at most `e_us`; `None` when
     /// it is out of range.
-    pub(super) fn position_count_until(&self, e_us: i64) -> Option<u64> {
+    pub(in crate::checks) fn position_count_until(&self, e_us: i64) -> Option<u64> {
         let Ok(e_us) = u64::try_from(e_us) else {
             return Some(0);
         };
@@ -156,7 +183,7 @@ impl Schedule {
 
     /// The number of entries of VL record `vl` among the `count` positions from `from` on; `None`
     /// when they reach out of range or the schedule has no entries.
-    pub(super) fn entry_count(&self, vl: usize, from: u64, count: u64) -> Option<u64> {
+    pub(in crate::checks) fn entry_count(&self, vl: usize, from: u64, count: u64) -> Option<u64> {
         let residues = self.residues(vl);
         let per_part = u64::try_from(residues.len()).ok()?;
         let before = |position: u64| {

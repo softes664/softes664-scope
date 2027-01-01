@@ -21,6 +21,7 @@ fn fails(_: &Inputs<'_>) -> Outcome {
             text: "made up".to_owned(),
         }],
         blocked_by: None,
+        ..Outcome::default()
     }
 }
 
@@ -33,6 +34,7 @@ fn fails_50(_: &Inputs<'_>) -> Outcome {
             text: "made up".to_owned(),
         }],
         blocked_by: None,
+        ..Outcome::default()
     }
 }
 
@@ -46,6 +48,7 @@ fn fails_twice(_: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: vec![at_run("b"), at_run("a")],
         blocked_by: None,
+        ..Outcome::default()
     }
 }
 
@@ -53,6 +56,7 @@ fn blocked(_: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: Vec::new(),
         blocked_by: Some(50),
+        ..Outcome::default()
     }
 }
 
@@ -60,6 +64,7 @@ fn blocked_by_31(_: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: Vec::new(),
         blocked_by: Some(31),
+        ..Outcome::default()
     }
 }
 
@@ -73,6 +78,7 @@ fn fails_at_a_frame_then_blocked(inputs: &Inputs<'_>) -> Outcome {
             text: "made up".to_owned(),
         }],
         blocked_by: Some(50),
+        ..Outcome::default()
     }
 }
 
@@ -149,6 +155,7 @@ fn tor_txcap_007_a_check_blocked_by_one_that_did_not_fail_fails_itself() {
     let by_074 = replaced(every_check(passes), 77, |_| Outcome {
         failures: Vec::new(),
         blocked_by: Some(74),
+        ..Outcome::default()
     });
     // 077 itself, which fails.
     let by_077 = replaced(every_check(passes), 77, |_| Outcome {
@@ -214,6 +221,7 @@ fn blocked_by_30(_: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: Vec::new(),
         blocked_by: Some(30),
+        ..Outcome::default()
     }
 }
 
@@ -221,6 +229,7 @@ fn blocked_by_77(_: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: Vec::new(),
         blocked_by: Some(77),
+        ..Outcome::default()
     }
 }
 
@@ -236,6 +245,7 @@ fn tor_txcap_007_a_check_blocked_by_a_blocked_check_names_it() {
             text: "made up".to_owned(),
         }],
         blocked_by: None,
+        ..Outcome::default()
     });
     let results = with_tx100(|i| run_with(JUDGED, &registry, i));
     assert_eq!(
@@ -301,6 +311,7 @@ fn fails_at_two_frames(inputs: &Inputs<'_>) -> Outcome {
     Outcome {
         failures: vec![at(0, "b"), at(1, "c"), at(0, "a")],
         blocked_by: None,
+        ..Outcome::default()
     }
 }
 
@@ -479,5 +490,6 @@ fn made_up(uid: u16) -> Outcome {
             text: "made up".to_owned(),
         }],
         blocked_by: None,
+        ..Outcome::default()
     }
 }

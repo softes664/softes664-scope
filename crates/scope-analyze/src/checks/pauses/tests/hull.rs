@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use super::super::hull::{ClockMap, Hull, Point, Slope, Spread};
 use super::captures::one_of;
 use super::{LAST_NS, LAST_US, Random, hull, oracle, points};
+use crate::checks::tolerances::{RateBounds, Tolerances};
 
 /// The clock map of `frames`, each (e, s) in us and ns.
 fn map(frames: &[(i64, i64)]) -> ClockMap {
@@ -113,6 +114,198 @@ fn tor_txcap_107_the_rate_is_rounded_to_hundredths_half_away_from_zero() {
     assert_eq!(rate(200_000_000, 1), 1, "0.005");
     assert_eq!(rate(200_000_000, -1), -1, "-0.005");
     assert_eq!(rate(200_000_001, 1), 0, "just below 0.005");
+}
+
+/// The bounds of the rates with a clock of the stamps off by at most `t_ppb`.
+fn bounds(t_ppb: i64) -> RateBounds {
+    let tolerances = Tolerances {
+        j_ns: 0,
+        ls_ns: 0,
+        acc_ns: 0,
+        t_ppb,
+    };
+    tolerances.rate_bounds()
+}
+
+/// The spread of `frames` rounded up, ns, and their rate in hundredths of ppb, of the rates a clock
+/// of the stamps off by at most `t_ppb` allows.
+fn printed_within(frames: &[(i64, i64)], t_ppb: i64) -> (i128, i128) {
+    let map = ClockMap::within(points(frames), &bounds(t_ppb)).expect("a map of the frames");
+    (map.spread.ceil_ns(), map.rate_hundredths())
+}
+
+/// Verifies TOR-TXCAP-148: one frame, and frames that all lie on one entry, have the rate 0 and the
+/// spread of their stamps.
+#[test]
+fn tor_txcap_148_frames_on_one_entry_have_the_rate_0() {
+    assert_eq!(printed_within(&[(5000, -7)], 0), (0, 0));
+    assert_eq!(
+        printed_within(&[(5000, 5), (5000, -7), (5000, 3)], 0),
+        (12, 0)
+    );
+}
+
+/// Verifies TOR-TXCAP-148: 1 + r from (10^9 - t) / (10^9 + 10^5) to (10^9 + t) / (10^9 - 10^5). The
+/// frames lie 1 s apart, where 1 ns is 1 ppb.
+#[test]
+fn tor_txcap_148_the_rate_stays_within_its_bounds() {
+    let apart = |off_ns: i64| [(0, 0), (1_000_000, 1_000_000_000 + off_ns)];
+    // Up to 10^14 / 999 900 000 = 100 010.001 ppb, down to -10^14 / 1 000 100 000 = -99 990.000999.
+    assert_eq!(printed_within(&apart(100_010), 0), (0, 10_001_000));
+    assert_eq!(printed_within(&apart(100_011), 0), (1, 10_001_000));
+    assert_eq!(printed_within(&apart(300_000), 0), (199_990, 10_001_000));
+    assert_eq!(printed_within(&apart(-99_990), 0), (0, -9_999_000));
+    assert_eq!(printed_within(&apart(-99_991), 0), (1, -9_999_000));
+    assert_eq!(printed_within(&apart(-300_000), 0), (200_010, -9_999_000));
+    // With t 100 000: 2 x 10^14 / 999 900 000 = 200 020.002, -2 x 10^14 / 1 000 100 000 =
+    // -199 980.002.
+    assert_eq!(
+        printed_within(&apart(300_000), 100_000),
+        (99_980, 20_002_000)
+    );
+    assert_eq!(
+        printed_within(&apart(-300_000), 100_000),
+        (100_020, -19_998_000)
+    );
+}
+
+/// Verifies TOR-TXCAP-148: with two frames 1000 ns apart on the first entry and one 1 s later,
+/// 500 + d ns late, all rates from d - 500 to d + 500 ppb give the spread 1000: the one nearest to
+/// 0 is taken.
+#[test]
+fn tor_txcap_148_of_the_rates_of_the_smallest_spread_the_nearest_to_0_is_taken() {
+    let frames = |d: i64| [(0, 0), (0, 1000), (1_000_000, 1_000_000_500 + d)];
+    assert_eq!(printed_within(&frames(0), 0), (1000, 0));
+    assert_eq!(printed_within(&frames(500), 0), (1000, 0));
+    assert_eq!(printed_within(&frames(501), 0), (1000, 100));
+    assert_eq!(printed_within(&frames(2000), 0), (1000, 150_000));
+    assert_eq!(printed_within(&frames(-2000), 0), (1000, -150_000));
+    // The range begins below the largest rate, then above it.
+    assert_eq!(printed_within(&frames(100_300), 0), (1000, 9_980_000));
+    assert_eq!(printed_within(&frames(100_600), 0), (1090, 10_001_000));
+    assert_eq!(printed_within(&frames(-100_300), 0), (1000, -9_980_000));
+    assert_eq!(printed_within(&frames(-100_600), 0), (1110, -9_999_000));
+    // The two on the later entry, their stamps in either order.
+    let late = [
+        (0, 500),
+        (1_000_000, 1_000_003_000),
+        (1_000_000, 1_000_002_000),
+    ];
+    assert_eq!(printed_within(&late, 0), (1000, 150_000));
+}
+
+/// Under a clock 1 ppm fast a stamp 1 s later lies 999 999 us later in the schedule, rounded down,
+/// also before the other frame.
+#[test]
+fn the_entry_time_of_a_stamp_is_rounded_down() {
+    let map = ClockMap::within(points(&[(0, 0), (1_000_000, 1_000_001_000)]), &bounds(0)).unwrap();
+    let other = Point {
+        e_us: 5000,
+        s_ns: 300,
+    };
+    let after = |step_ns: i64| map.entry_us(other, 300 + step_ns).unwrap() - 5000;
+    assert_eq!(after(0), 0);
+    assert_eq!((after(1000), after(1001)), (0, 1));
+    assert_eq!(
+        (after(1_000_000_000), after(1_000_001_000)),
+        (999_999, 1_000_000)
+    );
+    assert_eq!((after(-1), after(-1_000_001_000)), (-1, -1_000_000));
+    assert_eq!(after(-1_000_001_001), -1_000_001);
+}
+
+#[test]
+fn no_frame_and_an_entry_that_goes_back_have_no_map_within_bounds() {
+    assert!(ClockMap::within([], &bounds(0)).is_none());
+    let back = points(&[(0, 0), (2000, 2_000_000), (1000, 1_000_000)]);
+    assert!(ClockMap::within(back, &bounds(0)).is_none());
+}
+
+/// Random frames, 1 to 10, up to four of them on one entry, on a clock of a rate within the bounds,
+/// near them or beyond; and the limit of the clock of the stamps, ppb.
+fn random_shared_frames(random: &mut Random) -> (Vec<(i64, i64)>, i64) {
+    let t_ppb = one_of(random, &[0, 10, 100_000]);
+    let apart_ms = one_of(random, &[1, 100, 10_000]);
+    let jitter = one_of(random, &[1, 100, 50_000]);
+    let off_ppm = one_of(random, &[0, 1, 99, 100, 101, 200, 201, 1000]);
+    let off_ppm = off_ppm * one_of(random, &[-1, 1]);
+    let mut e_ms = 0;
+    let frames = (0..=random.below(10)).map(|i| {
+        if i > 0 && random.below(3) > 0 {
+            e_ms += (1 + i64::from(random.below(4))) * apart_ms;
+        }
+        // 1 ppm of 1 ms is 1 ns.
+        let s_ns = e_ms * (1_000_000 + off_ppm) + i64::from(random.below(jitter));
+        (1000 * e_ms, s_ns)
+    });
+    (frames.collect(), t_ppb)
+}
+
+/// Verifies TOR-TXCAP-148 against its text: the smallest spread of the two bounds, the rate 0 and
+/// the chords within the bounds, and of those that give it the one nearest to 0. The spread is made
+/// of straight pieces between the chords, so its smallest value and the ends of the rates that give
+/// it are among these.
+#[test]
+fn tor_txcap_148_random_frames_have_the_best_of_all_chords_and_bounds() {
+    let (mut at_bound, mut nominal, mut chord, mut level) = (0, 0, 0, 0);
+    for seed in 0..5000 {
+        let (frames, t_ppb) = random_shared_frames(&mut Random(seed));
+        let least = (1000 * i128::from(1_000_000_000 - t_ppb), 1_000_100_000);
+        let most = (1000 * i128::from(1_000_000_000 + t_ppb), 999_900_000);
+        let mut slopes = vec![(1000, 1), least, most];
+        for (i, a) in frames.iter().enumerate() {
+            let later = frames[i + 1..].iter().filter(|b| b.0 > a.0);
+            slopes.extend(later.map(|b| (i128::from(b.1 - a.1), b.0 - a.0)));
+        }
+        slopes.retain(|&a| oracle::order(a, least).is_ge() && oracle::order(a, most).is_le());
+        let spread = |&a: &(i128, i64)| oracle::spread_under(&frames, a);
+        let smallest = slopes
+            .iter()
+            .map(spread)
+            .min_by(|&a, &b| oracle::order(a, b));
+        let smallest = smallest.unwrap();
+        slopes.retain(|a| oracle::order(spread(a), smallest).is_eq());
+        // How far 1000 (1 + r) lies from 1000.
+        let off = |&(p, q): &(i128, i64)| ((p - 1000 * i128::from(q)).abs(), q);
+        let best = slopes.iter().min_by(|a, b| oracle::order(off(a), off(b)));
+        let (p, q) = *best.unwrap();
+
+        let map = ClockMap::within(points(&frames), &bounds(t_ppb)).unwrap();
+        assert!(
+            has_slope(map, p, q),
+            "{seed}: {p} / {q}, {map:?} of {frames:?}"
+        );
+        let width = (map.spread.width, map.spread.q);
+        assert!(oracle::order(width, smallest).is_eq(), "{seed}: {frames:?}");
+
+        let is = |a| oracle::order((p, q), a).is_eq();
+        level += u32::from(slopes.iter().any(|&a| !is(a)));
+        if is(least) || is(most) {
+            at_bound += 1;
+        } else if is((1000, 1)) {
+            nominal += 1;
+        } else {
+            chord += 1;
+        }
+    }
+    let seen = [at_bound, nominal, chord, level];
+    assert!(seen.iter().all(|&times| times > 400), "{seen:?}");
+}
+
+/// The largest stamps and times of a run are in range within the bounds too.
+#[test]
+fn tor_txcap_148_the_largest_stamps_and_times_are_in_range() {
+    let step_back = -2 * i64::from(u32::MAX);
+    let frames = [
+        (0, 0),
+        (0, step_back),
+        (1, LAST_NS),
+        (LAST_US, LAST_NS),
+        (LAST_US, 0),
+    ];
+    for t_ppb in [0, 100_000] {
+        assert!(ClockMap::within(points(&frames), &bounds(t_ppb)).is_some());
+    }
 }
 
 /// The order of spreads is that of the fractions of any size, wherever their products lie.

@@ -14,7 +14,7 @@ use crate::ViewFlags;
 /// bar, and the markers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Start {
-    /// The frame or slot revealed at once; a frame is also selected.
+    /// The frame revealed at once and selected.
     pub target: Option<Target>,
     /// The query the search bar opens with; `None` keeps the bar closed.
     pub query: Option<Query>,

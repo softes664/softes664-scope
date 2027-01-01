@@ -3,26 +3,30 @@
 // softes664-scope: capture and visualization tool of softes664
 //! The session thread: [`Worker`] is the dialog's end of it, [`work`] runs the agent session,
 //! [`greet()`] takes up the own capture, [`start`] makes one in a reservation of its own, [`serve`]
-//! follows it and [`bring_home`] copies its file to this computer.
+//! follows it and [`bring_home`] copies its files to this computer.
 
 use std::fs;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::machine::{Asked, Line};
+use scope_core::model::Net;
+use scope_file::capture::{FAILED_SUFFIX, Note};
+
+use super::commands::{Commands, InSession};
+use super::machine::{Asked, Line, Refused};
 use super::own::{Back, Own, WHY, in_use};
 use super::steady::Steady;
 use super::{Job, Report, words};
 use crate::remote::address::Address;
 use crate::remote::client::{
-    self, CaptureTable, Closer, Error, Fetched, Followed, STATUS_EVERY, Session, Timeouts,
+    self, Closer, Error, Fetched, Followed, Place, STATUS_EVERY, Session, Timeouts,
 };
-use crate::remote::proto::{Outcome, Start, Totals};
+use crate::remote::proto::{Finished, Network, Start};
 
 mod greet;
 
@@ -49,6 +53,9 @@ pub(super) fn connector(address: Address) -> Connector {
 /// waits for the last words of ssh.
 const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
+/// How often the session's thread looks whether the first command has ended.
+const COMMAND_EVERY: Duration = Duration::from_millis(50);
+
 /// The dialog's end of the session thread.
 pub struct Worker {
     jobs: Sender<Job>,
@@ -59,20 +66,26 @@ pub struct Worker {
 
 impl Worker {
     /// Starts the thread: it connects, takes up the own capture in `back`, lists, then runs jobs
-    /// until the session ends. `cancel` ends the connecting, the reading of a table or the copying
-    /// of the file, never a start or a stop; `repaint` is called after each report.
+    /// until the session ends. `cancel` ends the connecting or the copying of the files, never a
+    /// start or a stop; `repaint` is called after each report, which `commands` gets first.
     pub fn spawn(
         connect: Connector,
         back: Back,
         cancel: Arc<AtomicBool>,
         repaint: Box<dyn Fn() + Send>,
+        commands: Arc<Commands>,
     ) -> Self {
         let (jobs, job_rx) = mpsc::channel();
         let (tx, reports) = mpsc::channel();
         let closer = Arc::new(OnceLock::new());
         let slot = Arc::clone(&closer);
+        let out = Out {
+            tx,
+            repaint,
+            _session: commands.session(),
+            commands,
+        };
         thread::spawn(move || {
-            let out = Out { tx, repaint };
             work(connect, &back, &slot, &job_rx, &out, &cancel);
         });
         Self {
@@ -117,7 +130,7 @@ impl Worker {
 
     /// Closes the connection, if there is one: whatever the thread waits for fails at once. (Before
     /// that only the cancel flag counts.)
-    pub fn close(&self) {
+    fn close(&self) {
         if let Some(closer) = self.closer.get() {
             closer.close();
         }
@@ -145,10 +158,14 @@ impl Worker {
 struct Out {
     tx: Sender<Report>,
     repaint: Box<dyn Fn() + Send>,
+    /// The commands of the capture.
+    commands: Arc<Commands>,
+    _session: InSession,
 }
 
 impl Out {
     fn send(&self, r: Report) {
+        self.commands.on(&r);
         let _ = self.tx.send(r);
         (self.repaint)();
     }
@@ -156,23 +173,22 @@ impl Out {
 
 /// The own capture that runs.
 struct Followee {
-    file: String,
+    capture: String,
     /// The reservation it runs in.
     id: String,
-    /// Where its file goes.
-    dir: PathBuf,
+    /// Where its files go.
+    place: Place,
 }
 
-/// A file of the capture machine and its place here.
-struct Copying {
-    file: String,
-    dest: PathBuf,
-    /// The card that was not put back after its capture, if any.
-    card: Vec<Line>,
+/// The own capture that has ended.
+struct Ended {
+    capture: String,
+    /// How; `None` when the agent no longer knows.
+    finished: Option<Finished>,
+    /// Where its files go.
+    place: Place,
     /// An earlier copy failed although the connection held.
     failed_before: bool,
-    /// What the fetch gave that [`look_up`] has made already.
-    fetched: Option<Result<Fetched, Error>>,
 }
 
 /// The session thread; the session, whose closer goes into `closer`, is closed when it returns. The
@@ -206,7 +222,7 @@ fn work(
                 out.send(Report::Failed(why));
             }
         }
-        Next::Copy(copying) => copy_home(&mut s, copying, out, cancel),
+        Next::Bring(ended) => bring_home(&mut s, *ended, out, cancel),
     }
 }
 
@@ -237,29 +253,16 @@ fn serve(
                 out.send(look);
                 continue;
             }
-            Ok(Job::Table { path }) => {
-                let read = match s.table_bytes(&path, cancel) {
-                    Ok(bytes) => CaptureTable::decode(bytes).map_err(words::bad_table),
-                    Err(Error::Agent { msg, .. }) => Err(words::unreadable(&msg)),
-                    Err(e) => return Err(words::lost(&e)),
-                };
-                out.send(Report::Table {
-                    path,
-                    read: read.map(Box::new),
-                });
-                continue;
-            }
             Ok(Job::Start(asked)) => {
-                followed = start(s, *asked, out)?;
+                followed = start(s, *asked, jobs, out)?;
                 status_at = Instant::now() + STATUS_EVERY;
                 continue;
             }
         };
         status_at = Instant::now() + STATUS_EVERY;
-        if let Some(f) = &followed
-            && let Followed::Ended(outcome) = follow(s, f, stop, out)?
-        {
-            return bring_home(s, f, outcome.as_ref(), out, cancel);
+        let Some(f) = &followed else { continue };
+        if let Followed::Ended(finished) = follow(s, f, stop, out)? {
+            return end(s, f, finished, out, cancel);
         }
     }
 }
@@ -275,14 +278,21 @@ fn look(s: &mut Session, capturing: bool) -> Result<Report, Error> {
     Ok(Report::Links { ports, taken })
 }
 
-/// Reserves the End System and starts the capture in the reservation. `None` when the agent refused
-/// one or the other: then nothing stays reserved.
-fn start(s: &mut Session, asked: Asked, out: &Out) -> Result<Option<Followee>, Vec<Line>> {
+/// Reserves the End System, runs the first command and starts the capture in the reservation. `None` when
+/// there is none: the agent refused one or the other, or the command failed or was cancelled. Then nothing
+/// stays reserved.
+fn start(
+    s: &mut Session,
+    asked: Asked,
+    jobs: &Receiver<Job>,
+    out: &Out,
+) -> Result<Option<Followee>, Vec<Line>> {
     let Asked {
         end_system,
-        request,
-        table,
-        dir,
+        start,
+        mut place,
+        before,
+        after,
     } = asked;
     let lost = |e: Error| words::lost(&e);
     let names = [end_system.clone()];
@@ -302,31 +312,87 @@ fn start(s: &mut Session, asked: Asked, out: &Out) -> Result<Option<Followee>, V
     let own = Own {
         id: id.clone(),
         end_system,
-        file: None,
+        capture: None,
     };
-    out.send(Report::Reserved { own, heard });
+    out.send(Report::Reserved {
+        own,
+        heard,
+        place: place.clone(),
+    });
+    out.commands.begin(before, after, place.commands_log());
+    let ready = prepared(s, jobs, out);
+    if !matches!(ready, Ok(true)) {
+        out.commands.no_capture();
+        // nothing to come back to
+        out.send(Report::Over);
+        ready?;
+        s.end_reservation(&id, None).map_err(lost)?;
+        out.send(Report::Refused(Vec::new()));
+        return Ok(None);
+    }
     let start = Start {
         reservation: Some(id.clone()),
-        ..request.with(&table)
+        ..start
     };
     let sent = Steady::now();
     match s.start(start, None) {
-        Ok(file) => {
+        Ok(capture) => {
             out.send(Report::Heard(sent));
-            out.send(Report::Started { file: file.clone() });
-            Ok(Some(Followee { file, id, dir }))
+            // a fault here is met again, and told, on the way home
+            let _ = place.ready(&capture);
+            // before the user can let go of the capture
+            out.send(Report::Kept(place.clone()));
+            out.send(Report::Started {
+                capture: capture.clone(),
+            });
+            Ok(Some(Followee { capture, id, place }))
         }
-        Err(Error::Agent { msg, refused, .. }) => {
+        Err(Error::Agent {
+            msg,
+            refused,
+            cards,
+            ..
+        }) => {
+            out.commands.no_capture();
             // known before the release, which the connection may not outlive
             out.send(Report::Over);
             s.end_reservation(&id, None).map_err(lost)?;
-            out.send(match refused {
-                Some(refused) => Report::PortRefused { refused, why: msg },
-                None => Report::Refused(words::start_failed(&msg)),
+            let cards = cards.map_or_else(Vec::new, |cards| words::card_left(&cards));
+            out.send(if let Some(port) = refused {
+                Report::PortRefused(Refused {
+                    port,
+                    why: msg,
+                    cards,
+                })
+            } else {
+                let why = Line::error(words::sentence(&msg));
+                Report::Refused([vec![why], cards].concat())
             });
             Ok(None)
         }
         Err(e) => Err(lost(e)),
+    }
+}
+
+/// Waits for the end of the first command, if there is one, and keeps the reservation meanwhile; `false` when
+/// no capture is to be made.
+fn prepared(s: &mut Session, jobs: &Receiver<Job>, out: &Out) -> Result<bool, Vec<Line>> {
+    let mut status_at = Instant::now() + STATUS_EVERY;
+    loop {
+        if let Some(ready) = out.commands.may_start() {
+            return Ok(ready);
+        }
+        // the dialog gives no other job before the answer to the start
+        match jobs.recv_timeout(COMMAND_EVERY) {
+            Err(RecvTimeoutError::Disconnected) | Ok(Job::Disconnect) => return Ok(false),
+            Err(RecvTimeoutError::Timeout) | Ok(_) => {}
+        }
+        if Instant::now() >= status_at {
+            let sent = Steady::now();
+            s.status(None).map_err(|e| words::lost(&e))?;
+            out.send(Report::Heard(sent));
+            status_at = Instant::now() + STATUS_EVERY;
+        }
     }
 }
 
@@ -335,13 +401,13 @@ fn start(s: &mut Session, asked: Asked, out: &Out) -> Result<Option<Followee>, V
 fn follow(s: &mut Session, f: &Followee, stop: bool, out: &Out) -> Result<Followed, Vec<Line>> {
     let lost = |e: Error| words::lost(&e);
     let sent = Steady::now();
-    let stands = s.follow(&f.file).map_err(lost)?;
+    let stands = s.follow(&f.capture).map_err(lost)?;
     if let Followed::Running(r) = &stands {
         out.send(Report::Heard(sent));
         out.send(Report::Status(r.clone()));
         if stop {
-            match s.finish(&f.file, &f.id) {
-                Ok(outcome) => return Ok(Followed::Ended(outcome)),
+            match s.finish(&f.capture, &f.id) {
+                Ok(finished) => return Ok(Followed::Ended(finished)),
                 // `finish` also asks the status, whose failure is no refusal
                 Err(Error::Agent { cmd, msg, .. }) if cmd == "stop" => {
                     out.send(Report::StopRefused(words::not_stopped(&msg)));
@@ -353,143 +419,151 @@ fn follow(s: &mut Session, f: &Followee, stop: bool, out: &Out) -> Result<Follow
     Ok(stands)
 }
 
-/// Deletes the agent's `file`, whose copy here is verified. One that Cancel met too late, or that
-/// the agent cannot delete, stays there as well.
-pub(super) fn discard_copied(s: &mut Session, file: &str, cancel: &AtomicBool) {
-    if !cancel.load(Ordering::SeqCst) {
-        let _ = s.discard(file);
-    }
-}
-
-/// How a capture ended whose file can be fetched.
-struct Ending {
-    /// What the file holds; `None` when the agent no longer knows.
-    totals: Option<Totals>,
-    /// The card that was not put back, if any.
-    card: Vec<Line>,
-}
-
-/// What `outcome` says of the capture `file` that ended with it (`None`: another capture has ended
-/// since). An error says why there is no file to fetch.
-fn ending(file: &str, outcome: Option<&Outcome>) -> Result<Ending, Vec<Line>> {
-    let totals = outcome.and_then(Outcome::totals).cloned();
-    let card = match outcome {
-        Some(Outcome::Failed { error, .. }) if totals.is_some() => words::card_left(file, error),
-        // The agent's message says what became of the file (set aside, not fetchable).
-        Some(Outcome::Failed { error, .. }) => return Err(words::capture_failed(error)),
-        Some(Outcome::Done(_)) | None => Vec::new(),
-    };
-    Ok(Ending { totals, card })
-}
-
-/// Lets go of the End System of the capture `f`, which ended with `outcome`, then brings its file
-/// here under a free name; an error says why there is none to bring. A card that was not put back
-/// does not lose it, and is named either way.
-fn bring_home(
+/// Lets go of the End System of the capture `f`, which has ended as `finished` says, and brings it here.
+fn end(
     s: &mut Session,
     f: &Followee,
-    outcome: Option<&Outcome>,
+    finished: Option<Finished>,
     out: &Out,
     cancel: &AtomicBool,
 ) -> Result<(), Vec<Line>> {
     out.send(Report::Ended);
     s.end_reservation(&f.id, None)
         .map_err(|e| words::lost(&e))?;
-    let Ending { totals, card } = ending(&f.file, outcome).inspect_err(|_| {
-        out.send(Report::Over);
-    })?;
-    let dest = client::free_set(&f.dir, &f.file, &[]);
-    let sought = match totals {
-        Some(totals) => {
-            let size = totals.size;
-            out.send(Report::Stopped(totals));
-            Sought::Listed(size)
-        }
-        None => look_up(s, &f.file, &dest, cancel),
-    };
-    let fetched = match sought {
-        Sought::Listed(size) => {
-            let dest = dest.clone();
-            out.send(Report::Fetching { size, dest });
-            None
-        }
-        Sought::Fetched(fetched) => Some(fetched),
-    };
-    let copying = Copying {
-        file: f.file.clone(),
-        dest,
-        card,
+    let ended = Ended {
+        capture: f.capture.clone(),
+        finished,
+        place: f.place.clone(),
         failed_before: false,
-        fetched,
     };
-    copy_home(s, copying, out, cancel);
+    bring_home(s, ended, out, cancel);
     Ok(())
 }
 
-/// Copies the file `c` of the own capture, which has ended, verified, and deletes the agent's copy;
-/// reports that it is here or why not.
-fn copy_home(s: &mut Session, mut c: Copying, out: &Out, cancel: &AtomicBool) {
-    let fetched = c.fetched.take();
-    match fetched.unwrap_or_else(|| s.fetch(&c.file, &c.dest, cancel)) {
-        Ok(Fetched { path, .. }) => {
-            discard_copied(s, &c.file, cancel);
-            out.send(Report::Fetched { path, card: c.card });
-        }
-        Err(e) => not_copied(&e, c, out),
-    }
+/// What went wrong in a capture beside its ports, for beside its files: a recorder may still run, or a card
+/// was not put back.
+fn faults(finished: Option<&Finished>) -> Vec<Line> {
+    let waits = finished.and_then(|f| f.waits.as_ref());
+    let cards = finished.and_then(|f| f.cards.as_ref());
+    let waits = waits.map(|why| words::capture_failed(why));
+    let cards = cards.map(|cards| words::card_left(cards));
+    waits.into_iter().chain(cards).flatten().collect()
 }
 
-/// Reports that the file `c` was not copied because of `e`. The capture stays remembered, and the
-/// next Connect tries again, unless Cancel ended the copy or the file is gone. After a failure with
-/// the connection in order it does so once more only: a fault that stays must not keep the form out
-/// of reach.
-fn not_copied(e: &Error, c: Copying, out: &Out) {
-    let (again, held) = match e {
-        Error::Aborted | Error::Gone(_) => (false, false),
-        e if is_loss(e) => (true, false),
-        _ => (!c.failed_before, true),
-    };
-    if !again {
-        out.send(Report::Over);
+/// What there is to tell of a capture without a result, as far as its `note` does: that it reached its
+/// maximum size, the ports that failed, not when, and that a card was not put back.
+fn noted(note: &Note) -> Vec<Line> {
+    let failed = note.ports.iter().filter_map(|p| {
+        let is_of = |net: &Network| Net::from(*net) == p.network;
+        let channel = Network::ALL.into_iter().find(is_of);
+        Some(words::losses_unknown(channel, &p.port, p.failed.as_ref()?))
+    });
+    let full = note.reached_max_mb.map(words::at_maximum);
+    let told = full.into_iter().chain(failed);
+    let mut lines: Vec<Line> = told.flatten().collect();
+    if note.cards_back.is_none() {
+        lines.push(Line::error(words::CARD_LEFT));
     }
-    let why = words::not_copied(e, c.card, again);
-    out.send(if held {
+    lines
+}
+
+/// No port has a recording, and none is still to come.
+fn is_empty(finished: &Finished) -> bool {
+    finished.recordings.is_empty() && finished.waits.is_none()
+}
+
+/// Brings the own capture `ended` here, whatever there is of it, and reports that it is here or why
+/// not, with what there is to tell of it.
+fn bring_home(s: &mut Session, ended: Ended, out: &Out, cancel: &AtomicBool) {
+    let Ended {
+        capture,
+        finished,
+        mut place,
+        failed_before,
+    } = ended;
+    let at_the_stop = finished.clone();
+    let finished = match s.settled(finished, cancel) {
+        Ok(finished) => finished,
+        Err(e) => {
+            let beside = faults(at_the_stop.as_ref());
+            // for the ports that failed
+            out.send(Report::Stopped(Box::new(at_the_stop.unwrap_or_default())));
+            return not_copied(&e, beside, place, failed_before, out);
+        }
+    };
+    let finished = finished.as_ref();
+    let mut beside = faults(finished);
+    out.send(Report::Stopped(Box::new(
+        finished.cloned().unwrap_or_default(),
+    )));
+    if finished.is_some_and(is_empty) {
+        out.send(Report::Over);
+        return out.send(Report::Failed(beside));
+    }
+    let mut copying = |files, size| out.send(Report::Fetching { size, files });
+    let brought = s.bring(&capture, finished, &mut place, &mut copying, cancel);
+    let brought = match brought {
+        Ok(brought) => brought,
+        Err(e) => return not_copied(&e, beside, place, failed_before, out),
+    };
+    let Some((_, first)) = brought.recordings.first() else {
+        // the agent leaves out of its list what it cannot open now
+        beside.extend(words::not_listed());
+        return not_here(beside, !failed_before, true, place, out);
+    };
+    let path = first.path.clone();
+    if finished.is_none() {
+        // an agent that ends a capture itself writes the note
+        let is_failed = |f: &Fetched| f.path.to_string_lossy().ends_with(FAILED_SUFFIX);
+        let mut recordings = brought.recordings.iter();
+        if brought.note.is_none() && recordings.any(|(_, f)| is_failed(f)) {
+            beside.push(Line::error(words::CUT_SHORT));
+        }
+        beside.extend(brought.read_note().iter().flat_map(noted));
+    }
+    beside.extend(
+        brought
+            .missing
+            .iter()
+            .map(|&net| words::channel_missing(net)),
+    );
+    beside.extend(words::not_deleted(&brought.left));
+    out.send(Report::Fetched { path, beside });
+}
+
+/// Reports that the own capture was not copied because of `e`, after what there is to tell of it (`beside`).
+/// The capture stays remembered with its `place`, and the next Connect tries again, unless Cancel ended
+/// the copy or somebody else took the files. After a failure with the connection in order it does so
+/// once more only (`failed_before`): a fault that stays must not keep the form out of reach. A recorder
+/// that still runs is no failed copy.
+fn not_copied(e: &Error, beside: Vec<Line>, place: Place, failed_before: bool, out: &Out) {
+    let (again, counts) = match e {
+        Error::Aborted | Error::Gone(_) => (false, false),
+        Error::Closed { .. } | Error::Timeout(_) | Error::StillRuns => (true, false),
+        _ => (!failed_before, true),
+    };
+    let why = words::not_copied(e, beside, again);
+    not_here(why, again, counts, place, out);
+}
+
+/// Reports `why` the own capture is not here. `again`: the next Connect tries to bring it to `place`;
+/// `counts`: as a failed copy.
+fn not_here(why: Vec<Line>, again: bool, counts: bool, place: Place, out: &Out) {
+    out.send(if again {
+        Report::Kept(place)
+    } else {
+        Report::Over
+    });
+    out.send(if counts {
         Report::NotCopied(why)
     } else {
         Report::Failed(why)
     });
 }
 
-/// `e` says that the connection is lost.
-fn is_loss(e: &Error) -> bool {
-    matches!(e, Error::Closed { .. } | Error::Timeout(_))
-}
-
-/// What the agent says of a file to copy ([`look_up`]).
-enum Sought {
-    /// It is there and has this size.
-    Listed(u64),
-    /// The list does not tell; a fetch of the file has ended so.
-    Fetched(Result<Fetched, Error>),
-}
-
-/// Asks for the agent's `file`, which will go to `dest`. The agent leaves a file out of `files` that
-/// it cannot open now, and may fail to make the list: only the refusal of a fetch says that the file
-/// is gone, so the file is then fetched here.
-fn look_up(s: &mut Session, file: &str, dest: &Path, cancel: &AtomicBool) -> Sought {
-    match s.files() {
-        Ok(files) => {
-            if let Some(f) = files.iter().find(|f| f.name == file) {
-                return Sought::Listed(f.size);
-            }
-        }
-        Err(Error::Agent { .. }) => {}
-        Err(e) => return Sought::Fetched(Err(e)),
-    }
-    Sought::Fetched(s.fetch(file, dest, cancel))
-}
-
-/// Bytes of a fetch written so far (the size of `<dest>.part`).
-pub(super) fn part_len(dest: &Path) -> u64 {
-    fs::metadata(client::part_path(dest)).map_or(0, |m| m.len())
+/// How much of the file `dest` is here, copied or while it is.
+pub(super) fn copied_len(dest: &Path) -> u64 {
+    // in this order: it may get its name in between
+    let len = fs::metadata(client::part_path(dest)).or_else(|_| fs::metadata(dest));
+    len.map_or(0, |m| m.len())
 }

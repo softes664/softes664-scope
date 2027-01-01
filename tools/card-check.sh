@@ -22,28 +22,40 @@
 #   ./card-check.sh [OPTIONS] conf FILE    the configuration file from all states; no password
 # Besides:
 #   ./card-check.sh [OPTIONS] rate HOURS   the rate alone; state 1 is then the command `1`
-#   ./card-check.sh [--data DIR] agent     the capture agent of the pack, with its recorder and
-#       configuration file, before they are installed: about 15 min, on the cables of state 1. It
-#       captures at 100 and at 10 Mb/s and once more until the link is cut; recordings, viewer file
-#       and pcap are compared. The installed agent only holds the reservation. No result of a state
-#       or of the rate is needed or changed. Everything is made anew each time.
+#   ./card-check.sh [--data DIR] [--keep] agent   the capture agent of the pack, with its
+#       recorder and configuration file, before they are installed: about 15 min, on the cables of
+#       state 1. It captures at 100 and at 10 Mb/s and once more until the link is cut; recordings
+#       and pcaps are compared, and what the viewer counts in them. The installed agent only holds
+#       the reservation. No result of a state or of the rate is needed or changed. Everything is
+#       made anew each time.
 #   ./card-check.sh [OPTIONS] restore      puts back what a killed run left
 # Options:
 #   --data DIR   the folder of results and schedules (default ~/card-check; 6 GB for the state
-#                of the single cases, 2 GB for another): a new or an empty one, or one of this
-#                check, and one in which nobody else may write, as the folder of this script
+#                of the single cases, 2 GB for another, as long as it runs): a new or an empty
+#                one, or one of this check, and one in which nobody else may write, as the folder
+#                of this script
 #   --again      a state from its first run, also where runs are kept; `first`: the rate too. The
 #                results of before stay beside the new ones (state-1.1), and are back in their place
 #                when the command ends before a new run has passed
+#   --keep       removes nothing (see below), neither now nor at a later command what this one made
 #
-# The first line says how long it takes, the last one whether it passed and what comes next. A state
-# that failed is started again with the same command: the runs that passed are kept while programs
-# and ports file are the same, all but the probe of the cables, and no other state has to be
-# repeated. The rate counts longer: until the program that reads the clocks, the one that judges the
-# readings, the way they are taken, the kernel, or a port of rate_ports or its card changes. A new
-# one takes the place of the one before only when it has passed. After another measurement of the
-# rate the line of a state alone is made again, by the command of that state, and `conf` leaves the
-# state out until then.
+# At the end of every command the large files of each run that has passed are removed, also in the
+# results put aside: recordings, pcaps and the sender's logs of the long run. The verdict, the
+# figures, the logs and SHA256SUMS, made before that, stay: the line, `conf` and a later command
+# need no more. The schedules of a state that has passed are removed too, their SHA-256 are in its
+# schedules.sha256; the pack makes them again. A run that failed keeps all its files until you
+# remove its folder.
+#
+# The first line says how long it takes, the last ones whether it passed, what comes next and how
+# much the results take on the disk.
+#
+# A state that failed is started again with the same command: the runs that passed are kept while
+# programs and ports file are the same, all but the probe of the cables, and no other state has to
+# be repeated. The rate counts longer: until the program that reads the clocks, the one that judges
+# the readings, the way they are taken, the kernel, or a port of rate_ports or its card changes. A
+# new one takes the place of the one before only when it has passed. After another measurement of
+# the rate the line of a state alone is made again, by the command of that state, and `conf` leaves
+# the state out until then.
 #
 # The line of a card has the largest error of all runs of its state that passed, those of the
 # results beside it (state-1.1) too. It is a measured value and no bound: in the repeats with it an
@@ -90,16 +102,16 @@ umask 022
 here=$(cd "$(dirname "$0")" && pwd)
 config=$here/ports.toml
 data=${HOME:-}/card-check
-again='' sudo_keeper=''
+again='' keep_all='' sudo_keeper=''
 PATH=$PATH:/usr/sbin:/sbin
 # shellcheck source=tools/card-check/common.sh
 . "$here/card-check/common.sh"
 
 usage() {
     echo "usage: card-check.sh pack DIR [PORTS]" >&2
-    echo "       card-check.sh [--data DIR] [--again]" \
+    echo "       card-check.sh [--data DIR] [--again] [--keep]" \
         "(first [HOURS] | rate HOURS | 1 | 2 | 3 | conf FILE | restore)" >&2
-    echo "       card-check.sh [--data DIR] agent" >&2
+    echo "       card-check.sh [--data DIR] [--keep] agent" >&2
     exit 2
 }
 
@@ -393,7 +405,7 @@ check_state() {
     if [ "$free" -lt "$(is_single "$1" && echo 6000000 || echo 2000000)" ]; then
         refuse "too little space in $data ($((free / 1000)) MB)"
     fi
-    if is_single "$1" && ! is_made CC-LONG; then
+    if is_single "$1" && needs_schedule CC-LONG "$1"; then
         free=$(awk '$1 == "MemAvailable:" { print $2 }' "$proc/meminfo")
         [ "$free" -ge 4500000 ] ||
             refuse "too little free memory for the long schedule: $((free / 1000)) of 4500 MB"
@@ -455,21 +467,34 @@ is_made() {
 }
 schedule_mark() { sha256sum <"$here/sender/card-check.toml"; }
 
-# make_schedules N: the schedule files of state N, or of `agent`, kept for the next one.
+# needs_schedule ID N: schedule ID has to be made for state N, or for `agent`: it is not there, and
+# it is not that of the long run when this has passed, which nothing else sends.
+needs_schedule() {
+    ! is_made "$1" || return 1
+    [ "$1" != CC-LONG ] || [ -n "$again" ] || ! step_passed "$(state_folder "$2")" CC-LONG
+}
+
+# make_schedules N: the schedule files of state N, or of `agent`; the root part removes them when it
+# has passed.
 make_schedules() {
     local id dir
     for id in $(schedules_of "$1"); do
-        if is_made "$id"; then continue; fi
         dir=$data/schedules/$id
+        if ! needs_schedule "$id" "$1"; then
+            # The root part leaves one with this mark, also at a later command.
+            [ -z "$keep_all" ] || [ ! -d "$dir" ] || : >"$dir/kept"
+            continue
+        fi
         rm -rf "${dir:?}"
         mkdir -p "$dir"
         echo "making the schedule $id"
         "$here/bin/gen_scenario" "$here/sender/card-check.toml" "$id" "$dir" >"$dir/log.txt" 2>&1 ||
             refuse "the schedule $id cannot be made: $(tail -n 1 "$dir/log.txt")"
-        # The synthetic capture is not needed.
-        rm -f "${dir:?}/$id.scope.pcapng"
+        # The capture that these frames would make is not needed.
+        rm -f "${dir:?}/$id-A.pcapng" "${dir:?}/$id-B.pcapng" "${dir:?}/$id.capture.json"
         [ -s "$dir/$id.A.sch" ] && [ -s "$dir/$id.B.sch" ] || refuse "no schedule $id was made"
         schedule_mark >"$dir/made"
+        [ -z "$keep_all" ] || : >"$dir/kept"
     done
 }
 
@@ -540,6 +565,13 @@ forget_sudo() {
     sudo_keeper=''
 }
 
+# tell_size: the last line of a command: what the results take on the disk.
+tell_size() {
+    local kb
+    kb=$(du -sk "$data" 2>/dev/null | cut -f1) || true
+    [ -z "$kb" ] || echo "The results in $data take $(((kb * 1024 + 999999) / 1000000)) MB."
+}
+
 # as_root WHAT ARG: the root part inside a reservation of all ports; ends the script.
 as_root() {
     local who watch child code=0 list
@@ -560,7 +592,8 @@ as_root() {
     perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or exit 125' \
         softes664-scope reserve --all --who "$who" --why "card check, $1 $2" -- \
         sudo bash -c "$root_boot" card-check "$here" "$list" \
-        "$(id -u)" "$(id -g)" "$(id -G | tr ' ' ',')" "$watch" "$data" "$again" "$1" "$2" &
+        "$(id -u)" "$(id -g)" "$(id -G | tr ' ' ',')" "$watch" "$data" "$again" \
+        "$keep_all" "$1" "$2" &
     child=$!
     while :; do
         code=0
@@ -576,6 +609,7 @@ as_root() {
     else
         echo "FAILED: the root part did not say how it ended; now run: $restore_hint"
     fi
+    tell_size || true
     [ "$code" -eq 0 ] || exit 1
     exit 0
 }
@@ -588,6 +622,7 @@ while [ $# -gt 0 ]; do
         shift 2
         ;;
     --again) again=1 && shift ;;
+    --keep) keep_all=1 && shift ;;
     *) break ;;
     esac
 done
@@ -629,6 +664,7 @@ if [ -n "$state" ] && [ -z "$(key "state_$state")" ]; then refuse "no state_$sta
 if [ "$what" == first ] && [ -z "$again" ] && rate_passed "$arg" && state_passed 1; then
     echo "The rate of the clocks and state 1 have passed already; nothing was done."
     key after_1
+    tell_size
     exit 0
 fi
 first_line "$what" "$arg"

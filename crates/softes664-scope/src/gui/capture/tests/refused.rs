@@ -75,10 +75,10 @@ fn the_lines_and_the_grey_button_follow_the_ticks() {
 fn another_end_system_does_not_have_the_refused_port() {
     let mut m = refused_a();
     m.choose_end_system("es-2");
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     assert_under(&m, &[]);
     m.choose_end_system("es-1");
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     assert_under(&m, &[REFUSED_A[0], REFUSED_A[1], UNTICK_A]);
 }
 
@@ -86,7 +86,7 @@ fn another_end_system_does_not_have_the_refused_port() {
 fn another_table_and_news_of_the_links_change_nothing() {
     let mut m = refused_a();
     let lines = [REFUSED_A[0], REFUSED_A[1], UNTICK_A];
-    choose_table(&mut m, "/w/old.bin", Ok(good_table(10)));
+    choose_table(&mut m, "old.bin", Ok(good_table(10)));
     assert_under(&m, &lines);
     m.set_table(ChosenTable::here(&data("tx_100.table.bin")));
     assert_under(&m, &lines);
@@ -104,7 +104,7 @@ fn a_new_connect_forgets_the_refusal() {
     assert_eq!(m.under_button(), []);
     m.connect().unwrap();
     answer(&mut m, nothing());
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     assert!(m.channels().iter().all(|c| c.ticked));
     assert_under(&m, &[]);
 }
@@ -145,8 +145,11 @@ fn a_port_that_is_gone_is_said_to_be_missing() {
 #[test]
 fn a_card_left_by_a_refused_start_has_its_own_lines() {
     let card = "port eth2: its former setting is not back: Input/output error (os error 5)";
-    let cause = format!("{CLOCK_DENIED}; {card}");
-    let m = after(ready(), recorder_refused("eth1", &cause));
+    let mut refusal = recorder_refused("eth1", CLOCK_DENIED);
+    if let Report::PortRefused(refused) = &mut refusal {
+        refused.cards = crate::gui::capture::words::card_left(card);
+    }
+    let m = after(ready(), refusal);
     let left = [
         "The capture machine could not restore network card eth2.",
         "Input/output error.",

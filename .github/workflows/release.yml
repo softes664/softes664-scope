@@ -11,13 +11,14 @@
 #   * a dispatch does the same as a `release-candidate` push, on the ref it is given.
 #
 # Jobs: `archive`, one matrix leg per archive (macOS arm64 and x86_64 with the viewer, Linux
-# x86_64 with the viewer, Linux x86_64 musl without it, for the capture machine: the capture agent,
-# the recorder and their files), each building with tools/archive.sh and checking its archive with
-# tools/check-archive.sh, which also runs the programs where the runner can; then `publish`, which
-# runs only on a tag push, needs `archive` (every leg) and takes each archive by the tag's version,
-# so a tag that does not name the crate version releases nothing. Its release body is
-# docs/release-notes/<version>.md. One release run per ref at a time. The tags of the capture
-# recorder, `capture-agent-v*`, do not match the tag filter `v*`: they release nothing here.
+# x86_64 with the viewer, Linux x86_64 musl without it, for the capture machine: the capture
+# agent, the recorder and the traffic sender with their files, and the traffic generator), each
+# building with tools/archive.sh and checking its archive with tools/check-archive.sh, which also
+# runs the programs where the runner can; then `publish`, which runs only on a tag push, needs
+# `archive` (every leg) and takes each archive by the tag's version, so a tag that does not name
+# the crate version releases nothing. Its release body is docs/release-notes/<version>.md. One
+# release run per ref at a time. The tags of the capture recorder, `capture-agent-v*`, do not
+# match the tag filter `v*`: they release nothing here.
 #
 # Hygiene: every action is pinned by full commit SHA with its tag in a comment; top-level
 # `permissions: contents: read`, and `contents: write` for `publish` alone; no secrets are read
@@ -69,7 +70,8 @@ jobs:
             os: ubuntu-24.04
             run: true
             zig: false
-          # For the capture machine: static, with the recorder and the files of the service.
+          # For the capture machine: static, with the recorder, the traffic sender and generator, and
+          # the files of the services.
           - platform: linux-x86_64-musl
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04

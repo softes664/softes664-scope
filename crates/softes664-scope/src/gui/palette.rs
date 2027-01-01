@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Colours of the viewer, all in one place: a dark ground, blue frames, orange for what needs a
-//! look, pink for copies too far apart, red for an SN out of sequence or a wrong frame field,
-//! green for the allowed jitter. A warning chip and a fault in the details look like their frame:
-//! its main colour for the ground, its text colour for the text.
+//! Colours of the viewer, all in one place: a dark ground, blue frames, red for a fault that the
+//! analyzer found, grey for a check not made and for other traffic. A chip and a fault in the
+//! details look like their frame: its main colour for the ground, its text colour for the text.
 
 use egui::Color32;
 use scope_core::layout::Tint;
@@ -46,52 +45,31 @@ pub const FRAME_LIGHT: Color32 = Color32::from_rgb(0x9d, 0xbc, 0xf2);
 /// Captured bytes of a frame.
 pub const FRAME_DARK: Color32 = Color32::from_rgb(0x2f, 0x6f, 0xdb);
 pub const FRAME_TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// Light parts of a frame at an end of the capture, whose copy or rest of the message is not there.
-pub const AT_END_LIGHT: Color32 = Color32::from_rgb(0x3a, 0x4c, 0x6e);
-/// Captured bytes of such a frame.
-pub const AT_END_DARK: Color32 = Color32::from_rgb(0x1a, 0x2b, 0x46);
-pub const AT_END_TEXT: Color32 = FRAME_LIGHT;
-/// Dashed border of such a frame.
-pub const AT_END_BORDER: Color32 = Color32::from_rgb(0x6f, 0x9b, 0xe6);
-/// A bar for such frames, too narrow for dashes: the mean of the dashes and the ground between.
-pub const AT_END_BAR: Color32 = Color32::from_rgb(0x4d, 0x6e, 0xa6);
-/// Light parts of a late frame or one whose copy is missing on the other network.
-pub const ALERT_LIGHT: Color32 = Color32::from_rgb(0xf6, 0xc7, 0x9a);
-/// Captured bytes of such a frame; also a slot without a frame.
+/// Ground and text of the chip of a file that cannot be used.
 pub const ALERT_DARK: Color32 = Color32::from_rgb(0xf0, 0x8c, 0x2e);
 pub const ALERT_TEXT: Color32 = Color32::from_rgb(0x14, 0x16, 0x1a);
-/// Light parts of both copies of a frame when they are too far apart.
-pub const APART_LIGHT: Color32 = Color32::from_rgb(0xf5, 0xa9, 0xcc);
-/// Captured bytes of such a copy.
-pub const APART_DARK: Color32 = Color32::from_rgb(0xe0, 0x55, 0x9a);
-/// Text on them: dark, at a contrast of 5.1 against 3.5 of white.
-pub const APART_TEXT: Color32 = Color32::from_rgb(0x14, 0x16, 0x1a);
-/// Light parts of a frame with an SN out of sequence or a wrong field, or of the other network
-/// on its port.
+/// Light parts of a frame with a fault.
 pub const RED_LIGHT: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x88);
 /// Captured bytes of such a frame: the red that passes the palette checks against the other
-/// frame, marker and allowed-jitter colours on [`BG`].
+/// frame and marker colours on [`BG`].
 pub const RED_DARK: Color32 = Color32::from_rgb(0xe0, 0x42, 0x10);
 /// Text on them: white, at an APCA contrast of 73 against 35 of the dark text.
 pub const RED_TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// Light parts of a frame that could not be parsed.
+/// Light parts of a grey frame: a check of it not made, other traffic, or not parsed.
 pub const UNPARSED_LIGHT: Color32 = Color32::from_rgb(0xa3, 0xab, 0xb5);
-/// Captured bytes of a frame that could not be parsed.
+/// Captured bytes of such a frame.
 pub const UNPARSED_DARK: Color32 = Color32::from_rgb(0x5b, 0x64, 0x70);
 pub const UNPARSED_TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xeb);
-/// 1 px outline of a frame sent by the capturing host (its stamps may use another clock).
+/// 1 px outline of a frame sent by the capturing host.
 pub const HOST_MARK: Color32 = Color32::from_rgb(0x7f, 0xc8, 0xd6);
 
 // schedule
-/// Slot marker (triangle and dashed line) of a slot with its frame.
+/// Slot marker: triangle and dashed line.
 pub const SLOT: Color32 = Color32::from_rgb(0x8b, 0x95, 0xa1);
-/// Slot marker of a slot without a frame (missing, or copy missing).
-pub const SLOT_MISSING: Color32 = ALERT_DARK;
-/// Window of the allowed jitter after a slot: rgba(110, 200, 140, 0.16), premultiplied.
-pub const JITTER_BAND: Color32 = Color32::from_rgba_premultiplied(18, 32, 22, 41);
-/// Its mark in the legend, stronger to be seen at that size: rgba(110, 200, 140, 0.35) on [`BG`],
-/// opaque so that it is the same on the ground of the list.
-pub const JITTER_SWATCH: Color32 = Color32::from_rgb(0x34, 0x54, 0x42);
+/// Outline of a frame that is missing, the red of a fault.
+pub const MISSED: Color32 = RED_DARK;
+/// Outline of a frame that could not be recorded.
+pub const NOT_RECORDED: Color32 = SLOT;
 
 // legend
 /// The word in its line, and the texts of its list.
@@ -101,7 +79,7 @@ pub const LEGEND_TEXT: Color32 = Color32::from_rgb(0xe1, 0xe5, 0xec);
 pub const LEGEND_LIST: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x27);
 pub const LEGEND_LIST_BORDER: Color32 = Color32::from_rgb(0x3e, 0x44, 0x52);
 
-// the part of a network's rows without frames, before its first or after its last one
+// the part of a network's rows without frames, as its link was lost
 /// Its ground and the stripes on it.
 pub const NO_FRAMES: Color32 = Color32::from_rgb(0x23, 0x27, 0x2e);
 pub const NO_FRAMES_STRIPE: Color32 = BORDER_STRONG;
@@ -117,10 +95,10 @@ pub const MARKER_M2: Color32 = Color32::from_rgb(0x7f, 0xd1, 0xff);
 /// The M2 − M1 value in the marker bar.
 pub const MARKER_DIFF: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 
-// summary, warnings, details, minimap
+// selection, search, faults, details, minimap
 /// Ring around the selected frame.
 pub const SELECTED: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// Thin outline of a search match on the timeline: a muted amber of the alert family.
+/// Thin outline of a search match on the timeline: a muted amber.
 pub const SEARCH_OUTLINE: Color32 = Color32::from_rgb(0xc8, 0x9a, 0x52);
 /// Ground and text of a fault shown as a filled label (the wrong field's value and tree row,
 /// its bytes, the hint of a search term that does not parse): those of a red frame.
@@ -130,12 +108,8 @@ pub const PANEL: Color32 = BAR;
 pub const HEX_TEXT: Color32 = Color32::from_rgb(0xc9, 0xd0, 0xd8);
 /// Close (×) button glyph of the details panel.
 pub const CLOSE: Color32 = TICK_LABEL;
-/// A value that is fine (lateness within the allowed jitter).
+/// The verdict that all checks passed.
 pub const VALUE_OK: Color32 = Color32::from_rgb(0x8f, 0xe0, 0xa8);
-/// A value that needs a look (lateness above the allowed jitter, no copy on the other network).
-pub const VALUE_ALERT: Color32 = Color32::from_rgb(0xff, 0xb0, 0x70);
-/// The A/B skew of copies too far apart, and the other copy's SN of copies with different SNs.
-pub const VALUE_APART: Color32 = APART_LIGHT;
 /// Minimap of the whole run: ground and border.
 pub const MINIMAP_BG: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x25);
 pub const MINIMAP_BORDER: Color32 = Color32::from_rgb(0x2b, 0x31, 0x3a);
@@ -183,6 +157,11 @@ pub const DIALOG_OK: Color32 = Color32::from_rgb(0x6c, 0xc7, 0x88);
 /// Start button (green) and Stop button (orange).
 pub const CAPTURE_START: Color32 = Color32::from_rgb(0x2f, 0x9e, 0x5b);
 pub const CAPTURE_STOP: Color32 = Color32::from_rgb(0xc2, 0x41, 0x0c);
+/// Button that ends a script: red, where the Stop button is too near to the orange below.
+pub const SCRIPT_CANCEL: Color32 = Color32::from_rgb(0xc5, 0x41, 0x3a);
+/// Top row of the popup of a script once one has failed: an orange as light as white text on it allows
+/// (contrast 4.7).
+pub const SCRIPT_FAILED: Color32 = Color32::from_rgb(0xbb, 0x57, 0x08);
 
 /// Colour of a field group, for its tree swatch and its bytes in the dump (see
 /// [`tint_fill`]). Taken from the timeline palette, so no new hue; the
@@ -224,7 +203,7 @@ pub fn tint_text(t: Tint, selected: bool) -> Color32 {
 }
 
 /// Fill and text of a dump byte of a field of group tint `tint` (`None` outside every field),
-/// `selected` when its field is: a `wrong` byte (one a warning marks) looks as a red frame on the
+/// `selected` when its field is: a `wrong` byte (one a fault names) looks as a red frame on the
 /// timeline, the others take [`tint_fill`] and [`tint_text`].
 #[must_use]
 pub fn byte_colours(tint: Option<Tint>, selected: bool, wrong: bool) -> (Option<Color32>, Color32) {
@@ -323,14 +302,7 @@ mod tests {
         // a chip and a filled fault label are drawn as their frame, so they have its contrast;
         // the figures are pinned so that a change of a frame colour shows here
         use crate::gui::timeline::Look;
-        for (look, least) in [
-            (Look::Normal, 4.75),
-            (Look::AtEnd, 7.3),
-            (Look::Alert, 7.32),
-            (Look::Apart, 5.11),
-            (Look::Red, 4.23),
-            (Look::Grey, 4.88),
-        ] {
+        for (look, least) in [(Look::Normal, 4.75), (Look::Red, 4.23), (Look::Grey, 4.88)] {
             let (_, ground, text) = look.colours();
             let ratio = contrast(text, ground);
             assert!(ratio >= least, "{look:?}: {ratio}");

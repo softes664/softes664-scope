@@ -14,7 +14,7 @@ use std::fmt;
 
 use crate::driver::KnownDriver;
 use crate::ends::OsError;
-pub use crate::environment::Driver;
+pub use crate::environment::{BootId, Driver};
 pub use crate::pcapng::Tag;
 use crate::request::Mode;
 
@@ -146,7 +146,7 @@ pub struct ClockSample {
     /// The clock of the host just before.
     pub host_before_ns: u64,
     /// The clock of the card.
-    pub card_ns: i64,
+    pub card_ns: u64,
     /// The clock of the host just after.
     pub host_after_ns: u64,
 }
@@ -206,6 +206,8 @@ pub enum Setting {
 pub trait System {
     /// The clock that times the reads.
     fn now_ns(&self) -> u64;
+    /// The clock of the host in which [`System::clock`] gives its times.
+    fn raw_ns(&mut self) -> Result<u64, OsError>;
     /// Waits for `ns`.
     fn sleep_ns(&mut self, ns: u64);
 
@@ -222,6 +224,8 @@ pub trait System {
     fn os_release(&mut self) -> Result<Vec<u8>, OsError>;
     /// The release of the kernel (`uname -r`).
     fn kernel_release(&mut self) -> Result<String, OsError>;
+    /// The id of this boot of the host.
+    fn boot_id(&mut self) -> Result<BootId, OsError>;
     /// Whether `setting` is as a recording needs it.
     fn is_right(&mut self, setting: Setting) -> Result<bool, OsError>;
     /// Makes `setting` of a card of `driver` as a recording needs it. Only a new read shows whether
@@ -249,7 +253,8 @@ pub trait System {
 
     /// Whether the stop request has come.
     fn stop_requested(&mut self) -> Result<bool, OsError>;
-    /// The number of frames waiting in the ring, at most one lap of it.
+    /// The number of frames waiting in the ring, at most one lap of it, with those counted before
+    /// and not released.
     fn ready(&mut self) -> usize;
     /// The frame at `place` among those that [`System::ready`] counted, from 0, without those
     /// released since.

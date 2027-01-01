@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Inputs of the checks' unit tests, built here: a table of format version 5, the frames the End
+//! Inputs of the checks' unit tests, built here: a table of format version 6, the frames the End
 //! System sends by its schedule (LLR-TX-041 to 047, 063) and a capture of the capture agent of
 //! them; and what the tests of several modules share: the CRC of an edited table, the text of a
 //! report, random numbers.
@@ -24,12 +24,13 @@ use scope_decode::table::{
 };
 
 use crate::agent_capture::{AgentCapture, Opt, Order, Packet, SETUP, set_comment};
-use crate::checks::{Board, Inputs, Placement, PlacementError, board, pauses};
-use crate::cli::{Net, Options};
+use crate::checks::{Board, Inputs, Placement, PlacementError, Refusal, board, pauses};
+use crate::cli::{Net, Options, Role};
 use crate::inputs;
 use crate::limits::Limits;
 use crate::out::{Identification, Place, Report, Results, Stamp};
 use crate::pcapng::{Capture, Resolution};
+use crate::result::reasons::Reasons;
 use crate::rules::rules;
 
 /// The stamp of the first period's start, ns.
@@ -56,6 +57,9 @@ pub(crate) const NETWORK_B_ONLY: usize = 4;
 /// The interface byte of network A in the source MAC (`Interface_ID` 001, HLR-TX-015).
 pub(super) const NET_A_BYTE: u8 = 0x20;
 
+/// That of network B (`Interface_ID` 010).
+const NET_B_BYTE: u8 = 0x40;
+
 /// splitmix64, arithmetic modulo 2^64.
 pub(crate) struct Random(pub(crate) u64);
 
@@ -81,7 +85,7 @@ impl Random {
     clippy::disallowed_methods,
     reason = "a test that measures the time"
 )]
-pub(super) fn timed<T>(what: &str, body: impl FnOnce() -> T) -> (T, std::time::Duration) {
+pub(crate) fn timed<T>(what: &str, body: impl FnOnce() -> T) -> (T, std::time::Duration) {
     let start = std::time::Instant::now();
     let made = body();
     let took = start.elapsed();
@@ -101,6 +105,9 @@ pub(crate) fn sample() -> Table {
         sub_vl_count: u8::from(dir == DIR_TX),
         src_partition,
         rx_slots: u8::from(dir == DIR_RX),
+        skew_max_ms: u16::from(dir == DIR_RX),
+        integrity: u8::from(dir == DIR_RX),
+        redundancy: u8::from(dir == DIR_RX),
     };
     let port = |vl, max_msg, udp: (u16, u16), dir, partition, dst_kind| PortDef {
         max_msg,
@@ -115,6 +122,7 @@ pub(crate) fn sample() -> Table {
         sub_vl: 0,
         dst_kind,
         dst_partition: if dst_kind == DST_UNICAST { 5 } else { 0 },
+        rx_network: 0,
         name: name(b"PORT"),
     };
     let entry = |time_us, vl| Entry {
@@ -197,7 +205,7 @@ pub(crate) fn sample_most_jitter() -> Table {
 /// Table `t` with the transmit port of VL record `vl`, of the same index, made one for each of
 /// `sub_vls`, of that `sub_vl`: the port itself, then ports after all others. They differ in their
 /// UDP source port, 3000 and the index of the port.
-pub(super) fn with_sub_vls(mut t: Table, vl: usize, sub_vls: &[u8]) -> Table {
+pub(crate) fn with_sub_vls(mut t: Table, vl: usize, sub_vls: &[u8]) -> Table {
     let port = t.ports[vl];
     for (k, &sub_vl) in sub_vls.iter().enumerate() {
         let at = if k == 0 { vl } else { t.ports.len() };
@@ -271,8 +279,10 @@ pub(crate) fn encode(t: &Table) -> Vec<u8> {
         let at = vl_off + VL_LEN * i;
         put(at, &v.vl_id.to_be_bytes());
         put(at + 2, &v.lmax.to_be_bytes());
+        put(at + 4, &v.skew_max_ms.to_be_bytes());
         put(at + 6, &[v.dir, v.bag_ms, v.networks, v.sub_vl_count]);
         put(at + 10, &[v.src_partition, v.rx_slots]);
+        put(at + 12, &[v.integrity, v.redundancy]);
     }
     for (i, p) in t.ports.iter().enumerate() {
         let at = port_off + PORT_LEN * i;
@@ -289,7 +299,7 @@ pub(crate) fn encode(t: &Table) -> Vec<u8> {
         {
             put(at + 2 * off, &v.to_be_bytes());
         }
-        put(at + 12, &[p.mode, p.dir]);
+        put(at + 12, &[p.mode, p.dir, p.rx_network]);
         put(
             at + 15,
             &[p.partition, p.sub_vl, p.dst_kind, p.dst_partition],
@@ -363,7 +373,7 @@ pub(super) fn dst_ip(t: &Table, p: &PortDef) -> [u8; 4] {
 
 /// The IPv4 header checksum over the 20 bytes `h` (RFC 791, 3.1): the ones' complement of the
 /// ones' complement sum of its words, its own field read as it stands.
-pub(super) fn checksum(h: &[u8]) -> u16 {
+pub(crate) fn checksum(h: &[u8]) -> u16 {
     let mut sum: u32 = h
         .chunks(2)
         .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
@@ -377,7 +387,7 @@ pub(super) fn checksum(h: &[u8]) -> u16 {
 /// The frame of port `port` of `t` carrying `ip_data` (the IPv4 payload of this frame), with
 /// identification `id`, flags and fragment offset `flags_off` and SN `sn`: MAC header, IPv4
 /// header and its checksum, the data, zero padding to a MAC payload of 46 bytes, the SN last.
-pub(super) fn frame(
+pub(crate) fn frame(
     t: &Table,
     port: usize,
     ip_data: &[u8],
@@ -430,7 +440,7 @@ pub(super) fn counter_byte(c: u32, k: usize) -> u8 {
 
 /// The UDP datagram of a message of port `port` of `t` with counter `c`: the port's UDP ports,
 /// length 8 + `max_msg`, checksum 0, the payload of `max_msg` bytes.
-pub(super) fn datagram(t: &Table, port: usize, c: u32) -> Vec<u8> {
+pub(crate) fn datagram(t: &Table, port: usize, c: u32) -> Vec<u8> {
     let p = &t.ports[port];
     let mut d = Vec::new();
     for v in [p.src_udp, p.dst_udp, 8 + p.max_msg, 0] {
@@ -458,7 +468,7 @@ pub(super) fn with_udp_checksum(t: &Table, port: usize, mut d: Vec<u8>) -> Vec<u
 
 /// The flags and offset field of a fragment whose data begin at byte `from` of the datagram, a
 /// multiple of 8, `more` fragments to follow or not.
-pub(super) fn flags(from: usize, more: bool) -> u16 {
+pub(crate) fn flags(from: usize, more: bool) -> u16 {
     u16::try_from(from / 8).unwrap() | if more { MF } else { 0 }
 }
 
@@ -514,12 +524,21 @@ struct VlState {
     sn: u8,
 }
 
+/// The frames [`run_on`] gives on network A.
+pub(crate) fn run(t: &Table, periods: u32) -> Vec<Sent> {
+    run_on(t, Net::A, periods)
+}
+
 /// The frames of `periods` periods of `t`'s schedule from [`T0_NS`]: at each transmit entry of a
-/// VL of network A the next frame of that VL, a message taken whole before the next. The messages
-/// of a VL go to its transmit ports in turn; each port counts its messages from 0; the
+/// VL of network `net` the next frame of that VL, a message taken whole before the next. The
+/// messages of a VL go to its transmit ports in turn; each port counts its messages from 0; the
 /// identification counts every message from 0 (LLR-TX-045), both wrapping; the SN of a VL runs 0,
 /// 1, ..., 255, 1, ...
-pub(crate) fn run(t: &Table, periods: u32) -> Vec<Sent> {
+pub(crate) fn run_on(t: &Table, net: Net, periods: u32) -> Vec<Sent> {
+    let (network, net_byte) = match net {
+        Net::A => (NETWORK_A, NET_A_BYTE),
+        Net::B => (NETWORK_B, NET_B_BYTE),
+    };
     let mut vls: Vec<VlState> = t.vls.iter().map(|_| VlState::default()).collect();
     let mut counters = vec![0_u32; t.ports.len()];
     let mut id = 0_u16;
@@ -527,7 +546,7 @@ pub(crate) fn run(t: &Table, periods: u32) -> Vec<Sent> {
     for period in 0..i64::from(periods) {
         for e in &t.entries {
             let vl = usize::from(e.vl);
-            if !e.is_tx() || t.vls[vl].networks & NETWORK_A == 0 {
+            if !e.is_tx() || t.vls[vl].networks & network == 0 {
                 continue;
             }
             let s = &mut vls[vl];
@@ -546,8 +565,10 @@ pub(crate) fn run(t: &Table, periods: u32) -> Vec<Sent> {
             }
             let (data, flags_off) = s.queue.pop().unwrap();
             let (port, counter, id, frags) = s.message;
+            let mut data = frame(t, port, &data, id, flags_off, s.sn);
+            data[11] = net_byte;
             out.push(Sent {
-                data: frame(t, port, &data, id, flags_off, s.sn),
+                data,
                 stamp_ns: T0_NS + period * PERIOD_NS + i64::from(e.time_us) * 1000,
                 vl,
                 port,
@@ -602,7 +623,7 @@ pub(crate) fn marked_file(recs: &[Rec], marks: &[(usize, u32)]) -> Vec<u8> {
 }
 
 /// The capture [`marked_file`] writes.
-pub(super) fn marked_capture(recs: &[Rec], marks: &[(usize, u32)]) -> AgentCapture {
+pub(crate) fn marked_capture(recs: &[Rec], marks: &[(usize, u32)]) -> AgentCapture {
     let mut capture = agent_capture(recs, true);
     for &(record, losses) in marks {
         capture.packets[record].mark(losses);
@@ -623,7 +644,7 @@ pub(crate) fn set_clock(capture: &mut AgentCapture, acc_ns: i64, t_ppb: i64) {
 /// The least step of two stamps that J, `acc_ns` and `t_ppb` allow for `apart_ns` of the table, by
 /// the text of TOR-TXCAP-091 and 109: the least s with (s + J + 2 x acc) x (10^9 + 10^5) not below
 /// `apart_ns` x (10^9 - t).
-pub(super) fn least_step_ns(apart_ns: i64, j_ns: i64, (acc_ns, t_ppb): (i64, i64)) -> i64 {
+pub(crate) fn least_step_ns(apart_ns: i64, j_ns: i64, (acc_ns, t_ppb): (i64, i64)) -> i64 {
     let shortest = i128::from(apart_ns) * i128::from(1_000_000_000 - t_ppb);
     let rounded_up = (shortest + 1_000_099_999) / 1_000_100_000;
     i64::try_from(rounded_up).unwrap() - j_ns - 2 * acc_ns
@@ -672,7 +693,7 @@ pub(super) fn options() -> Options {
 fn read<'a>(table: &[u8], capture: &'a [u8]) -> (Options, Table, Capture<'a>, Limits) {
     let options = options();
     let table = inputs::table(table).unwrap();
-    let capture = inputs::capture(capture, &table).unwrap();
+    let capture = inputs::capture(capture, Role::Capture, &table).unwrap();
     let limits = inputs::limits(&table, options.net, &capture.setup).unwrap();
     (options, table, capture, limits)
 }
@@ -713,8 +734,9 @@ pub(super) fn with_given<T>(
     (opening, sizes): (usize, &[u64]),
     body: impl FnOnce(&Inputs<'_>) -> T,
 ) -> T {
-    let given =
-        |t: &Table, c: &Capture<'_>, b: &Board<'_>| pauses::as_given(t, c, b, opening, sizes);
+    let given = |t: &Table, c: &Capture<'_>, b: &Board<'_>| {
+        pauses::as_given(t, options().net, c, b, opening, sizes)
+    };
     with_placement(t, file, given, body)
 }
 
@@ -730,22 +752,34 @@ fn with_placement<T>(
     let (options, table, capture, limits) = read(&table, file);
     let board = board::select(&table, &capture, options.net);
     let placement = given(&table, &capture, &board);
-    body(&Inputs::placed(
+    body(&Inputs::new(
+        options, table, capture, limits, board, placement,
+    ))
+}
+
+/// The inputs of a run on the files `table` and `capture`, or the input error of its placement.
+fn placed_files<'a>(table: &[u8], capture: &'a [u8]) -> Result<Inputs<'a>, PlacementError> {
+    let (options, table, capture, limits) = read(table, capture);
+    let board = board::select(&table, &capture, options.net);
+    let mut refusal = Refusal {
+        reasons: Reasons::default(),
+        certain: None,
+    };
+    let placement = pauses::of_run(&table, options.net, &capture, &limits, &board, &mut refusal)?;
+    Ok(Inputs::new(
         options, table, capture, limits, board, placement,
     ))
 }
 
 /// The inputs of a run on table `t` and the capture `file`, or the input error of its placement.
 pub(super) fn inputs_of<'a>(t: &Table, file: &'a [u8]) -> Result<Inputs<'a>, PlacementError> {
-    let (options, table, capture, limits) = read(&encode(t), file);
-    Inputs::new(options, table, capture, limits)
+    placed_files(&encode(t), file)
 }
 
 /// What `body` makes of the inputs of a run on the files `table` and `capture`, which the run must
 /// take.
 fn with_files<T>(table: &[u8], capture: &[u8], body: impl FnOnce(&Inputs<'_>) -> T) -> T {
-    let (options, table, capture, limits) = read(table, capture);
-    body(&Inputs::new(options, table, capture, limits).unwrap())
+    body(&placed_files(table, capture).unwrap())
 }
 
 /// What `body` makes of the inputs of a run on table `t` and the capture `file`, which the run must

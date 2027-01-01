@@ -28,6 +28,7 @@ use crate::checks::testkit::{
     Random, Rec, T0_NS, datagram, frame, marked_file, rec, sample, timed, with_given,
 };
 use crate::checks::{CheckFn, Inputs};
+use crate::result::reasons::Reasons;
 
 /// The ES frames of each capture.
 const FRAMES: usize = 1_000_000;
@@ -116,7 +117,7 @@ fn judge(what: &str, inputs: &Inputs<'_>) {
         assert_eq!(outcome.failures.first(), None, "{uid}");
         sum += took;
     }
-    let (step, took) = timed("109", || hiding_step(inputs));
+    let (step, took) = timed("109", || hiding_step(inputs, &mut Reasons::default()));
     assert_eq!(step, None);
     sum += took;
     eprintln!("  sum: {:.3} s", sum.as_secs_f64());

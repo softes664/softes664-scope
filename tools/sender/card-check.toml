@@ -26,8 +26,6 @@ faults = [
     { kind = "burst", net = "both", vl = 17, after_nth = 26209, count = 100 },
     { kind = "burst", net = "both", vl = 17, after_nth = 33697, count = 100 },
 ]
-# No frame of a burst has a slot.
-scope = { unmatched = 1000 }
 
 [[scenario]]
 id = "CC-10"
@@ -44,8 +42,6 @@ faults = [
     { kind = "burst", net = "both", vl = 17, after_nth = 26209, count = 10 },
     { kind = "burst", net = "both", vl = 17, after_nth = 33697, count = 10 },
 ]
-# No frame of a burst has a slot.
-scope = { unmatched = 100 }
 
 [[scenario]]
 id = "CC-S"
@@ -54,7 +50,6 @@ title = "12.8 s at 100 Mb/s, for the single cases"
 clause = "-"
 es_counter = "none"
 periods = 100
-scope = {}
 
 [[scenario]]
 id = "CC-LONG"
@@ -95,5 +90,3 @@ faults = [
     { kind = "burst", net = "both", vl = 17, after_nth = 213409, count = 100 },
     { kind = "burst", net = "both", vl = 17, after_nth = 220897, count = 100 },
 ]
-# No frame of a burst has a slot.
-scope = { unmatched = 6000 }

@@ -47,19 +47,21 @@ impl Held {
         s.end_reservation(&self.id, Some(abort))
     }
 
-    /// What becomes of the capture `file` when the connection is lost, for a message.
-    pub fn after_loss(&self, file: &str) -> String {
+    /// What becomes of the capture `capture` when the connection is lost, for a message.
+    pub fn after_loss(&self, capture: &str) -> String {
         if self.own {
-            format!("the agent ends the capture {file} within about a minute and keeps the file")
+            format!(
+                "the agent ends the capture {capture} within about a minute and keeps its files"
+            )
         } else {
-            format!("the capture {file} {}", self.lasts())
+            format!("the capture {capture} {}", self.lasts())
         }
     }
 
     /// The same when the `start` got no answer: the agent carries out one that it has read.
     pub fn after_lost_start(&self) -> String {
         if self.own {
-            "if a capture has started, the agent ends it within about a minute and keeps the file"
+            "if a capture has started, the agent ends it within about a minute and keeps its files"
                 .into()
         } else {
             format!("if a capture has started, it {}", self.lasts())
@@ -68,7 +70,7 @@ impl Held {
 
     fn lasts(&self) -> String {
         format!(
-            "lasts as long as the reservation {}, and the agent keeps the file \
+            "lasts as long as the reservation {}, and the agent keeps its files \
              (`softes664-scope status` shows both while they last)",
             self.id
         )

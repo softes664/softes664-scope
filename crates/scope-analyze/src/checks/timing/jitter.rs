@@ -28,7 +28,7 @@ pub(in crate::checks) fn check_094(inputs: &Inputs<'_>) -> Outcome {
     };
     Outcome {
         failures: wide.map(failure).collect(),
-        blocked_by: None,
+        ..Outcome::of(inputs)
     }
 }
 
@@ -41,7 +41,7 @@ pub(in crate::checks) fn check_095(inputs: &Inputs<'_>) -> Outcome {
     let failure = |extent| spread_failure(inputs, UID_095, extent, "the latest of all ES frames");
     Outcome {
         failures: wide.map(failure).into_iter().collect(),
-        blocked_by: None,
+        ..Outcome::of(inputs)
     }
 }
 

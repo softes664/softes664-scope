@@ -8,8 +8,16 @@
 //! Input: the answers, as the kernel wrote them over the requests. Output: the requests and what the
 //! answers say; an answer that is short or of another form is an error.
 //!
-//! The kernel writes an answer of a size of its own choice into memory whose size it is not told.
-//! Every [`Request`] therefore has the room for the largest answer to it; only this module makes one.
+//! The kernel writes an answer into memory whose size it is not told; only this module makes a
+//! [`Request`], with the room for the answer. The size is fixed for most. The registers and the
+//! features come at most in the number asked for. The names and the statistics do so since Linux 7.0,
+//! which gives none when there is another number of them by then (`ethtool_get_strings`,
+//! `ethtool_get_stats`); 6.17 gives all there are, whatever was asked for. These requests therefore
+//! have the room for 4096, more than any known driver has, and an answer with another number than
+//! was asked for is an error.
+//!
+//! What is left: a driver whose number rises above 4096 after it was asked for, on such an older
+//! kernel. That would write behind the request before anything here can see it.
 
 use crate::ends::OsError;
 use crate::environment::Driver;
@@ -55,7 +63,9 @@ const NAME_COUNT_BYTES: usize = 20;
 const NAME_COUNT_MASK_AT: usize = 8;
 /// The place of the count in it.
 const NAME_COUNT_AT: usize = 16;
-/// More names than any driver has; igb has 58 statistics with one queue, the kernel 64 features.
+/// More names than any known driver has; igb has 58 statistics with one queue, the kernel 64
+/// features. A driver with more is refused, and every request for names or statistics has the room
+/// for so many.
 const NAMES_MAX: u32 = 4096;
 /// `ETH_GSTRING_LEN`: the bytes of a name.
 const NAME_BYTES: usize = 32;
@@ -276,14 +286,14 @@ fn size(count: u32) -> usize {
 
 /// Asks for the `count` names in `set`, `count` as [`name_count`] gave it.
 ///
-/// A request for 0 names gets all there are, without room for them: it asks for one then, and one
-/// for more than there can be asks for the most.
+/// It has the room for 4096 names. One for 0 would get all there are: it asks for one then,
+/// and one for more than there can be asks for the most.
 ///
 /// Implements: TOR-CAPAG-017, TOR-CAPAG-020
 #[must_use]
 pub fn names_request(set: NameSet, count: u32) -> Request {
     let count = count.clamp(1, NAMES_MAX);
-    let room = size(count).saturating_mul(NAME_BYTES);
+    let room = size(NAMES_MAX).saturating_mul(NAME_BYTES);
     Request::new(
         Call::Ethtool,
         &[GET_NAMES, set.number(), count],
@@ -294,7 +304,7 @@ pub fn names_request(set: NameSet, count: u32) -> Request {
 /// The `count` names asked for.
 ///
 /// # Errors
-/// The answer has another number of names: the kernel gives none when their number has changed.
+/// The answer has another number of names: none, or on an older kernel all, when it has changed.
 ///
 /// Implements: TOR-CAPAG-017, TOR-CAPAG-020, TOR-CAPAG-021
 pub fn names(answer: &[u8], count: u32) -> Result<Vec<String>, OsError> {
@@ -382,12 +392,13 @@ impl Statistics {
         })
     }
 
-    /// Asks for the values, naming how many there were when the names were read.
+    /// Asks for the values, naming how many there were when the names were read, with the room for
+    /// 4096.
     ///
     /// Implements: TOR-CAPAG-020, TOR-CAPAG-021
     #[must_use]
     pub fn request(&self) -> Request {
-        let room = size(self.count).saturating_mul(STATISTIC_BYTES);
+        let room = size(NAMES_MAX).saturating_mul(STATISTIC_BYTES);
         Request::new(
             Call::Ethtool,
             &[GET_STATISTICS, self.count],

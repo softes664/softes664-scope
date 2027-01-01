@@ -247,8 +247,8 @@ fn a_refused_stop_keeps_the_name_of_the_end_system() {
     }
 }
 
-/// The agent's message of a stop that finished `FILE` but left `cards` (port, fault, system error),
-/// in the dialog's words.
+/// What the agent says of the `cards` it could not put back (port, fault, system error), in the dialog's
+/// words.
 fn left(cards: &[(&str, CardFault, &str)]) -> Vec<Line> {
     let cards: Vec<CardLeft> = cards
         .iter()
@@ -258,10 +258,9 @@ fn left(cards: &[(&str, CardFault, &str)]) -> Vec<Line> {
             error: error.into(),
         })
         .collect();
-    card_left(FILE, &proto::kept_but(FILE, &proto::cards_left(&cards)))
+    card_left(&proto::cards_left(&cards))
 }
 
-const FILE: &str = "20261211T101500Z-es-1.scope.pcapng";
 const EIO: &str = "Input/output error (os error 5)";
 const ENODEV: &str = "No such device (os error 19)";
 
@@ -311,21 +310,7 @@ fn several_faults_are_told_one_after_the_other() {
     assert_eq!(lines, expected.concat());
 }
 
-/// A start that fails for no port: its cards have their own lines there too.
-#[test]
-fn a_failed_start_tells_the_cards_apart() {
-    let why = "the disk is full; port eth2: not switched off again: No such device (os error 19)";
-    let told = card("switch off network card eth2", "No such device.");
-    let expected = [&[Line::error("The disk is full.")], &told[..]].concat();
-    assert_eq!(start_failed(why), expected);
-    let other = "the disk is full; try again";
-    assert_eq!(
-        start_failed(other),
-        [Line::error("The disk is full; try again.")]
-    );
-}
-
-/// The agent's text is shown as it came, only without the file, which the dialog speaks of itself.
+/// The agent's text is shown as it came.
 #[test]
 fn a_card_left_in_other_words_is_not_lost() {
     let why = "port eth1: its former setting is not back: no (os error 5); port eth2: its fan \
@@ -334,9 +319,7 @@ fn a_card_left_in_other_words_is_not_lost() {
         Line::error("A card of the capture machine was not put back."),
         Line::note(format!("{why}.")),
     ];
-    assert_eq!(card_left(FILE, &proto::kept_but(FILE, why)), expected);
-    // another beginning is shown as well
-    assert_eq!(card_left("other", why), expected);
+    assert_eq!(card_left(why), expected);
 }
 
 #[test]
@@ -384,6 +367,7 @@ fn a_file_that_was_not_copied_stays() {
                 cmd: "fetch".into(),
                 msg: "f: Permission denied".into(),
                 refused: None,
+                cards: None,
             },
             true,
             &["The file was not copied.", "f: Permission denied."],
@@ -414,8 +398,8 @@ fn a_file_that_was_not_copied_stays() {
 fn a_table_that_cannot_be_used_says_why() {
     let speed = "This table is for 1000 Mb/s. Capture supports 10 and 100 Mb/s.";
     assert_eq!(bad_table(BadTable::Speed(1000)), error(speed));
-    let version = BadTable::Format(scope_core::table::FormatError::Version(3).into());
-    let why = Line::note("Table format version 3, expected 5.");
+    let version = BadTable::Format(scope_core::table::TableError::Version(3));
+    let why = Line::note("Table format version 3, expected 6.");
     let unusable = Line::error("This table cannot be used.");
     assert_eq!(bad_table(version), [unusable, why]);
     assert_eq!(

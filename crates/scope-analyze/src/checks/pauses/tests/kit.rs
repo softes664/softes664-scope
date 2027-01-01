@@ -4,10 +4,12 @@
 //! The schedules, tolerances and captures several tests of the placement take, and the search on
 //! them.
 
+use super::super::doubt::Doubt;
 use super::super::schedule::Schedule;
-use super::super::search::{Remembered, fitting};
+use super::super::search::{REMEMBERED_BYTES, Remembered, fitting};
 use super::super::segments::{Chosen, Segment, long_enough, pauses_in_range, segments};
 use super::super::{PlacementError, Seen, Tolerances};
+use super::oracle::Text;
 use super::{PERIOD_NS, Random, entries_of};
 
 /// Tolerances of the spread limit `ls_ns`, 2 x `acc_ns` of it the error of the stamps.
@@ -140,7 +142,43 @@ pub(super) fn search_with(
 ) -> Result<Option<Chosen>, PlacementError> {
     let cut = segments(frames);
     let segments: Vec<Segment> = Segment::all(&cut, schedule).unwrap();
-    fitting(schedule, &segments, tolerances, remembered)
+    fitting(schedule, &segments, tolerances, remembered, None)
+}
+
+/// The doubt about the placement of `frames`, which several fit, found with room for `most_bytes`,
+/// and what was searched for it.
+pub(super) fn doubt_of(
+    schedule: &Schedule,
+    frames: &[Seen],
+    tolerances: &Tolerances,
+    most_bytes: u64,
+) -> (Doubt, Remembered) {
+    let cut = segments(frames);
+    let segments: Vec<Segment> = Segment::all(&cut, schedule).unwrap();
+    let (mut remembered, mut doubt) = (Remembered::new(most_bytes), Doubt::default());
+    let doubt_too = Some(&mut doubt);
+    let found = fitting(schedule, &segments, tolerances, &mut remembered, doubt_too);
+    assert_eq!(found, Err(PlacementError::NotUnique));
+    assert!(remembered.bytes <= most_bytes);
+    (doubt, remembered)
+}
+
+/// Asserts that the doubt about the placement of `frames`, the segments of `text`, is that of the
+/// text, whatever there is room to remember; gives the pauses in doubt.
+#[track_caller]
+pub(super) fn assert_doubt(text: &Text<'_>, frames: &[Seen]) -> Vec<usize> {
+    let (pauses, places, openings) = text.doubt();
+    for most_bytes in [REMEMBERED_BYTES, 0, 160, 400] {
+        let (doubt, _) = doubt_of(text.schedule, frames, text.tolerances, most_bytes);
+        assert_eq!(doubt.pauses, pauses, "{most_bytes}: {frames:?}");
+        let certain = (doubt.certain.places, doubt.certain.openings);
+        assert_eq!(
+            certain,
+            (places.clone(), openings),
+            "{most_bytes}: {frames:?}"
+        );
+    }
+    pauses
 }
 
 /// The placement of a capture that can be judged, with room for `most_bytes`, and what was searched

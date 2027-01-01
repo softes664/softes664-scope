@@ -1,145 +1,148 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Tests of the bench check on synthetic captures written as bench captures, with their stamps
-//! moved as a real run moves them.
+//! Tests of the bench check on recordings made of the scenarios, with their stamps moved as a real run
+//! moves them; what the analyzer says of them is made here too ([`made`]).
 
 use super::*;
-use scope_core::model::{LbSource, Meta};
+use made::judge;
+use scope_core::judgement::Role;
 use scope_core::text::MINUS;
-use scope_file::pcapng::{self, Capture, Writer};
+use scope_file::traffic;
 
-/// Writes the synthetic capture of `e` as its bench capture `ID/ID.bench.scope.pcapng` in folder
-/// `out`, with `ID/version`, its interfaces renamed and a drop on each that carries a network with a
-/// damaged frame, as the recorder counts it, each frame's stamp through `edit`
-/// (channel, frame index, stamp; `None` leaves the frame out); returns the capture's path.
-fn write_bench(out: &Path, e: &Entry, edit: impl Fn(usize, usize, i64) -> Option<i64>) -> PathBuf {
-    write_changed(out, e, |_| (), edit)
+/// When the first period of a bench capture made here begins, ns: a clock that lags leaves no frame
+/// before 0.
+const LEAD_NS: i64 = 1_000_000;
+
+/// Writes the bench capture `ID/ID.bench-A.pcapng` and `-B.pcapng` of `e` with the files beside them in
+/// folder `out`, as a right run leaves it: `ID/version`, the traffic files with the sender's records, and a
+/// drop at each port that got a damaged frame. Returns the path of the recording of A.
+fn write_bench(out: &Path, e: &Entry) -> PathBuf {
+    write_changed(out, e, |_, _, _| true, |_| ())
 }
 
-/// [`write_bench`] with the capture changed by `change` before it is written.
+/// [`write_bench`] with each frame through `edit` (its network, its place among the frames recorded of
+/// it, the frame; `false` leaves it out) and the capture changed by `change` before it is written.
 fn write_changed(
     out: &Path,
     e: &Entry,
-    change: impl FnOnce(&mut Capture),
-    edit: impl Fn(usize, usize, i64) -> Option<i64>,
+    edit: impl Fn(Net, usize, &mut Planned) -> bool,
+    change: impl FnOnce(&mut Recorded<'_>),
 ) -> PathBuf {
     let f = e.scenario.frames().unwrap();
-    let bytes = scenario::write_capture(Vec::new(), e, &f).unwrap();
-    let mut cap = pcapng::read(&bytes).unwrap();
-    let damaged = |net| f.planned.iter().any(|p| p.net == net && p.bad_fcs);
-    // Interface 0 carries A's frames, whatever network it is set as.
-    cap.stats.as_mut().unwrap().drops = [Net::A, Net::B].map(|n| u64::from(damaged(n))).to_vec();
-    change(&mut cap);
-    let dir = out.join(&e.id);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("version"), format!("{}\n", e.version)).unwrap();
-    let path = dir.join(format!("{}.bench.scope.pcapng", e.id));
-    let nets: Vec<Option<Net>> = cap.channels.iter().map(|c| c.net).collect();
-    let meta = cap.meta.unwrap();
-    let mut w = Writer::create(&path, &meta, &nets, cap.table.as_deref()).unwrap();
-    for c in 0..cap.channels.len() {
-        w.add_interface(&format!("port{c}")).unwrap();
-    }
-    for (c, ch) in cap.channels.iter().enumerate() {
-        let iface = u32::try_from(c).unwrap();
-        for (k, (&stamp, r)) in ch.stamps.iter().zip(&ch.ranges).enumerate() {
-            if let Some(t) = edit(c, k, stamp) {
-                w.write_frame(iface, t, &ch.data[r.clone()]).unwrap();
+    let mut frames = Vec::new();
+    for net in [Net::A, Net::B] {
+        let of_net = f.planned.iter().filter(|p| p.net == net && !p.bad_fcs);
+        for (k, p) in of_net.enumerate() {
+            let mut p = p.clone();
+            p.t_ns += LEAD_NS;
+            if edit(net, k, &mut p) {
+                frames.push(p);
             }
         }
     }
-    let mut stats = cap.stats.unwrap();
-    stats.frames = w.frames().to_vec();
-    w.finish(&stats).unwrap();
-    for net in [Net::A, Net::B] {
-        write_log(&path, e, net, |_| None);
+    let damaged = |net| f.planned.iter().any(|p| p.net == net && p.bad_fcs);
+    let mut card_drops = [Net::A, Net::B].map(|net| u64::from(damaged(net)));
+    if e.swap_ports {
+        card_drops.reverse();
     }
+    let mut capture = Recorded {
+        swap_ports: e.swap_ports,
+        card_drops,
+        ..Recorded::new(frames.iter().collect(), &f.table, f.speed_mbps)
+    };
+    change(&mut capture);
+    let dir = out.join(&e.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("version"), format!("{}\n", e.version)).unwrap();
+    let name = format!("{}.bench", e.id);
+    capture.files(&name).unwrap().write(&dir).unwrap();
+    let files = scenario::port_traffic(e, &f, [7; 32]).unwrap();
+    for (port, file) in ["A", "B"].into_iter().zip(files) {
+        fs::write(dir.join(format!("port-{port}.traffic.pcapng")), file).unwrap();
+        write_record(&dir, port);
+    }
+    dir.join(format!("{name}-A.pcapng"))
+}
+
+/// Writes the sender's record of the traffic file of `port` in `dir`, as after a right sending. Returns its
+/// path.
+fn write_record(dir: &Path, port: &str) -> PathBuf {
+    let bytes = fs::read(dir.join(format!("port-{port}.traffic.pcapng"))).unwrap();
+    let file = traffic::read(&bytes).unwrap();
+    let record = format!(
+        "softes664-sent/2 network={0} file_sha256={2} frames={1} sent={1} least_ahead_us=398912 \
+         begin_raw_ns=86407100000000 fault=none\n",
+        file.net.name(),
+        file.frames.len(),
+        traffic::hex(&traffic::sha256(&bytes))
+    );
+    let path = dir.join(format!("port-{port}.sent.txt"));
+    fs::write(&path, record).unwrap();
     path
 }
 
-/// The T0 of the sender's logs [`write_log`] writes, ns.
-const T0: i64 = 1_797_488_945_664_000_000;
-
-/// Writes the sender's log of network `net`'s schedule file beside `capture`, every frame stamped
-/// as the bench stamps it but those `instead` gives another last field.
-fn write_log(
-    capture: &Path,
+/// [`check_capture`] of the capture of `e` that [`write_changed`] writes.
+fn checked(
     e: &Entry,
-    net: Net,
-    instead: impl Fn(&Planned) -> Option<String>,
-) -> PathBuf {
-    let f = e.scenario.frames().unwrap();
-    let mut log = String::new();
-    for (k, p) in f.planned.iter().filter(|p| p.net == net).enumerate() {
-        let launch = T0 + p.t_ns;
-        let stamp = instead(p).unwrap_or_else(|| (launch + 2_300).to_string());
-        let _ = writeln!(log, "{k} {launch} {stamp}");
-    }
-    let path = capture.with_file_name(format!("{}.{}.txs.log", e.id, net.name()));
-    fs::write(&path, log).unwrap();
-    path
-}
-
-/// Opens the bench capture of `e` written by [`write_bench`] in a temporary folder.
-fn bench_run(e: &Entry, edit: impl Fn(usize, usize, i64) -> Option<i64>) -> Run {
+    edit: impl Fn(Net, usize, &mut Planned) -> bool,
+    change: impl FnOnce(&mut Recorded<'_>),
+) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
-    scope_file::open(&write_bench(dir.path(), e, edit)).unwrap()
+    check_capture(e, &write_changed(dir.path(), e, edit, change), &judge)
 }
 
-/// Opens the bench capture of `e` changed by `change`, each stamp as the synthetic one.
-fn changed_run(e: &Entry, change: impl FnOnce(&mut Capture)) -> Run {
-    let dir = tempfile::tempdir().unwrap();
-    scope_file::open(&write_changed(dir.path(), e, change, |_, _, s| Some(s))).unwrap()
+/// The same with the stamps alone changed: `late` ns are added to each (network, place, planned time).
+fn stamped(e: &Entry, late: impl Fn(Net, usize, i64) -> i64) -> Result<(), String> {
+    let edit = |net, k, p: &mut Planned| {
+        p.t_ns += late(net, k, p.t_ns);
+        true
+    };
+    checked(e, edit, |_| ())
 }
 
-/// The jitter of frame `k` of channel `c`, in -1000..=1000 ns.
-fn jitter(c: usize, k: usize) -> i64 {
-    i64::try_from((k * 7919 + c * 31) % 2001).unwrap() - 1_000
-}
-
-/// The bench run of `e` with the clock of each channel `ppm[c]` fast from the first frame on.
-fn drifted_run(e: &Entry, ppm: [i64; 2], jitter: impl Fn(usize, usize) -> i64) -> Run {
-    let base = std::cell::OnceCell::new();
-    bench_run(e, |c, k, s| {
-        let base = *base.get_or_init(|| s);
-        Some(s + (s - base) * ppm[c] / 1_000_000 + jitter(c, k))
-    })
+/// The jitter of frame `k` of `net`, in -1000..=1000 ns.
+fn jitter(net: Net, k: usize) -> i64 {
+    i64::try_from((k * 7919 + net as usize * 31) % 2001).unwrap() - 1_000
 }
 
 #[test]
-fn a_capture_with_an_lb_typed_in_is_compared_as_any_other() {
-    // a file can hold one; however small or large, it judges nothing
-    for (id, ns) in [("FS-01", 1), ("FS-09", 195_000), ("FS-09", 5_000_000)] {
-        let e = by_id(id);
-        let run = changed_run(&e, |cap| {
-            let meta = cap.meta.take().unwrap();
-            cap.meta = Some(Meta {
-                lb_a_ns: Some(ns),
-                lb_b_ns: Some(ns),
-                lb_source: Some(LbSource::Manual),
-                ..meta
-            });
-        });
-        assert_eq!(run.meta.lb_source, Some(LbSource::Manual), "{id}");
-        assert_eq!((run.meta.lb_a_ns, run.meta.lb_b_ns), (Some(ns), Some(ns)));
-        compare(&e, &run).unwrap_or_else(|err| panic!("Lb {ns} ns: {err}"));
+fn drift_and_jitter_line_up_and_pass() {
+    for id in ["FS-01", "FS-02"] {
+        let late = |net, k, t: i64| t * 50 / 1_000_000 + jitter(net, k);
+        stamped(&by_id(id), late).unwrap();
     }
 }
 
+/// What the bench check wants of a run holds of the analyzer itself: with the clock and the jitter of a
+/// bench, and with the refusal of a recording that lacks a damaged frame.
 #[test]
-fn drift_and_jitter_line_up_and_match() {
-    let e = by_id("FS-02");
-    let run = drifted_run(&e, [50, 50], jitter);
-    compare(&e, &run).unwrap();
+#[ignore = "runs the analyzer that SCOPE_REAL_ANALYZER names; run by tools/verify.sh"]
+fn the_analyzer_finds_the_faults_with_the_stamps_of_a_bench() {
+    let program = analyzer::program().unwrap_or_else(|err| panic!("{err}"));
+    let judge = |_: &Entry, lined: &Lined<'_>, slot| analyzer::run_program(&program, lined, slot);
+    let edit = |net, k, p: &mut Planned| {
+        p.t_ns += p.t_ns * 2 / 1_000_000 + jitter(net, k);
+        true
+    };
+    let mut failed = Vec::new();
+    for e in catalogue()
+        .iter()
+        .filter(|e| e.bench.is_none() && e.result.is_some())
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = write_changed(dir.path(), e, edit, |_| ());
+        failed.extend(check_capture(e, &capture, &judge).err());
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 #[test]
-fn a_clock_rate_out_of_bounds_fails_naming_the_channel() {
+fn a_clock_rate_out_of_bounds_fails_naming_the_port() {
     let e = by_id("FS-02");
     for ppm in [1_000, -1_000] {
-        let err = compare(&e, &drifted_run(&e, [ppm, ppm], |_, _| 0)).unwrap_err();
-        assert!(err.starts_with("FS-02 v1: port0: "), "{err}");
+        let err = stamped(&e, |_, _, t| t * ppm / 1_000_000).unwrap_err();
+        assert!(err.starts_with("FS-02 v1: cap0: "), "{err}");
         assert!(err.contains("ppm"), "{err}");
         assert_eq!(err.contains(MINUS), ppm < 0, "{err}");
     }
@@ -147,12 +150,12 @@ fn a_clock_rate_out_of_bounds_fails_naming_the_channel() {
 
 #[test]
 fn networks_apart_by_more_than_the_tolerance_fail() {
-    // FS-05's own fault is 100 us between A and B; its synthetic run shows no warning.
+    // FS-05's own fault is 100 us between A and B
     for id in ["FS-01", "FS-05"] {
         let e = by_id(id);
         for shift in [300_000, -300_000, 20_000] {
-            let run = bench_run(&e, |c, _, s| Some(s + if c == 1 { shift } else { 0 }));
-            let err = compare(&e, &run).unwrap_err();
+            let late = |net, _, _| if net == Net::B { shift } else { 0 };
+            let err = stamped(&e, late).unwrap_err();
             assert!(err.contains("network B"), "{id} {shift}: {err}");
             assert_eq!(err.contains(MINUS), shift < 0, "{id} {shift}: {err}");
         }
@@ -162,78 +165,24 @@ fn networks_apart_by_more_than_the_tolerance_fail() {
 #[test]
 fn one_network_on_a_faster_clock_fails() {
     // Within the bound of a rate, but 25 us apart at the end of the run.
-    let e = by_id("FS-01");
-    let err = compare(&e, &drifted_run(&e, [0, 50], |_, _| 0)).unwrap_err();
+    let late = |net, _, t: i64| if net == Net::B { t * 50 / 1_000_000 } else { 0 };
+    let err = stamped(&by_id("FS-01"), late).unwrap_err();
     assert!(err.contains("network B"), "{err}");
 }
 
 #[test]
-fn port_clocks_not_on_one_time_base_fail() {
-    let e = by_id("FS-01");
-    let run = changed_run(&e, |cap| cap.stats.as_mut().unwrap().clocks = None);
-    let err = compare(&e, &run).unwrap_err();
-    assert!(err.contains("port clock"), "{err}");
-}
-
-/// Leaves only channel `c` of `cap`.
-fn keep_channel(cap: &mut Capture, c: usize) {
-    cap.channels = vec![cap.channels.swap_remove(c)];
-    let stats = cap.stats.as_mut().unwrap();
-    stats.drops.truncate(1);
-    let clocks = stats.clocks.as_mut().unwrap();
-    clocks.start.truncate(1);
-    clocks.stop.truncate(1);
-}
-
-#[test]
-fn a_capture_of_one_network_fails_naming_the_other() {
-    for id in ["FS-01", "FS-24"] {
-        let e = by_id(id);
-        for (c, other) in [(0, "network B"), (1, "network A")] {
-            let err = compare(&e, &changed_run(&e, |cap| keep_channel(cap, c))).unwrap_err();
-            assert!(err.contains(other), "{id}: {err}");
-        }
-    }
-}
-
-#[test]
-fn two_channels_of_one_network_fail_naming_both() {
-    let e = by_id("FS-01");
-    let run = changed_run(&e, |cap| {
-        cap.channels[1] = cap.channels[0].clone();
-    });
-    let err = compare(&e, &run).unwrap_err();
-    assert!(err.contains("port0") && err.contains("port1"), "{err}");
-}
-
-#[test]
-fn the_same_frames_with_other_warnings_fail_naming_them() {
-    // More periods than were sent: slots without a frame after the last one.
-    let e = by_id("FS-01");
-    let run = changed_run(&e, |cap| cap.meta.as_mut().unwrap().periods = Some(9));
-    let err = compare(&e, &run).unwrap_err();
-    assert!(err.starts_with("FS-01 v1: warnings differ"), "{err}");
-    assert!(err.contains("\n    bench only: missing "), "{err}");
-    assert!(!err.contains("synthetic only"), "{err}");
-}
-
-#[test]
 fn a_frame_6_us_off_its_line_fails_naming_it() {
-    let e = by_id("FS-02");
-    let run = bench_run(&e, |c, k, s| {
-        Some(s + if (c, k) == (0, 100) { 6_000 } else { 0 })
-    });
-    let err = compare(&e, &run).unwrap_err();
-    assert!(err.starts_with("FS-02 v1: port0: frame 100 ("), "{err}");
-    assert!(err.contains("off the channel's line"), "{err}");
+    let late = |net, k, _| if (net, k) == (Net::A, 100) { 6_000 } else { 0 };
+    let err = stamped(&by_id("FS-02"), late).unwrap_err();
+    assert!(err.starts_with("FS-02 v1: cap0: frame 100 ("), "{err}");
+    assert!(err.contains("off the recording's line"), "{err}");
 }
 
 #[test]
 fn a_missing_frame_fails() {
-    let e = by_id("FS-02");
-    let run = bench_run(&e, |c, k, s| ((c, k) != (1, 50)).then_some(s));
-    let err = compare(&e, &run).unwrap_err();
-    assert!(err.starts_with("FS-02 v1: port1: "), "{err}");
+    let edit = |net, k, _: &mut Planned| (net, k) != (Net::B, 50);
+    let err = checked(&by_id("FS-02"), edit, |_| ()).unwrap_err();
+    assert!(err.starts_with("FS-02 v1: cap1: "), "{err}");
     assert!(err.contains("frame 50 differs"), "{err}");
 }
 
@@ -241,229 +190,232 @@ fn a_missing_frame_fails() {
 fn swapped_ports_line_up_by_content() {
     let e = by_id("FS-14");
     assert!(e.swap_ports);
-    let run = bench_run(&e, |_, _, s| Some(s));
-    let f = e.scenario.frames().unwrap();
-    let lined = line_up_bench(&run, &f.planned).unwrap();
-    for (ch, sent) in run.channels.iter().zip(&lined) {
-        assert_ne!(sent.len(), 0, "{}", ch.iface);
-        let carried = if ch.iface == "port0" { Net::A } else { Net::B };
-        assert!(sent.iter().all(|p| p.net == carried), "{}", ch.iface);
-    }
-    compare(&e, &run).unwrap();
-}
-
-/// The network of the one `copy_sn_differs` warning of `run`.
-fn copy_sn_differs_net(run: &Run) -> Option<Net> {
-    let mut w = run
-        .warnings
-        .iter()
-        .filter(|w| w.kind == WarningKind::CopySnDiffers);
-    let net = w.next().unwrap().net;
-    assert!(w.next().is_none());
-    net
+    stamped(&e, |_, _, _| 0).unwrap();
 }
 
 #[test]
-fn a_pair_warning_on_the_other_copy_still_matches() {
-    let e = by_id("FS-23");
-    let run = bench_run(&e, |c, _, s| Some(s + if c == 1 { 1_000 } else { 0 }));
-    let dir = tempfile::tempdir().unwrap();
-    let synth = open_capture(dir.path(), &e, &e.scenario.frames().unwrap());
-    assert_eq!(copy_sn_differs_net(&synth), Some(Net::A));
-    assert_eq!(copy_sn_differs_net(&run), Some(Net::B));
-    compare(&e, &run).unwrap();
-}
-
-#[test]
-fn a_pair_is_named_the_same_from_either_copy() {
-    let f = by_id("FS-06").scenario.frames().unwrap();
-    let a = f.planned.iter().find(|p| p.net == Net::A).unwrap();
-    let b = f.planned.iter().find(|p| p.net == Net::B).unwrap();
-    let of = |p, other| {
-        named(Target::Frame {
-            p,
-            other,
-            stray: false,
-            prev: None,
-        })
-    };
-    assert_eq!(of(a, Some(b)), of(b, Some(a)));
-    assert_ne!(of(a, Some(b)), of(a, None));
-}
-
-/// The identities of the warnings of `e`'s synthetic run.
-fn synthetic_identities(e: &Entry) -> Vec<(Identity, String)> {
-    let f = e.scenario.frames().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let run = open_capture(dir.path(), e, &f);
-    identities(&run, &line_up(&run, &f.planned).planned)
-}
-
-#[test]
-fn a_warning_on_another_planned_frame_shows_both_sides() {
+fn a_capture_that_is_not_whole_fails_naming_what_is_missing() {
     let e = by_id("FS-02");
-    let other = with_faults(
-        "FS-02",
-        vec![Fault::Drop {
-            net: Nets::B,
-            vl: 17,
-            nth: 21,
-            count: 1,
-        }],
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_bench(dir.path(), &e);
+    let beside = |end: &str| a.with_file_name(format!("FS-02.bench{end}"));
+    let without = |path: &Path| {
+        let kept = fs::read(path).unwrap();
+        fs::remove_file(path).unwrap();
+        let m = one_failure(dir.path(), &e);
+        fs::write(path, kept).unwrap();
+        m
+    };
+    assert!(without(&beside(".table.bin")).contains("no table"));
+    // one recording opens the capture, whichever it is
+    for (end, net) in [("-A.pcapng", "network A"), ("-B.pcapng", "network B")] {
+        let m = without(&beside(end));
+        assert!(m.contains("no recording of ") && m.contains(net), "{m}");
+    }
+    // the agent's note has the offsets of the port clocks
+    let m = without(&beside(".capture.json"));
+    assert!(m.contains("port clock"), "{m}");
+    // the recorder of A ended with an error
+    fs::rename(&a, beside("-A.pcapng.failed")).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(
+        m.contains("cap0: the count of its drops is not known"),
+        "{m}"
     );
-    let diff = differences(synthetic_identities(&other), synthetic_identities(&e));
-    assert_eq!(diff.len(), 2, "{diff:?}");
-    let bench = diff
-        .iter()
-        .find(|l| l.starts_with("bench only: copy_missing "));
-    let synth = diff
-        .iter()
-        .find(|l| l.starts_with("synthetic only: copy_missing "));
-    assert!(bench.is_some() && synth.is_some(), "{diff:?}");
-    assert_ne!(
-        bench.unwrap()["bench only: ".len()..],
-        synth.unwrap()["synthetic only: ".len()..]
-    );
+    fs::remove_file(beside("-B.pcapng")).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(m.contains("no bench capture"), "{m}");
 }
 
 #[test]
-fn equal_runs_pass_and_the_rest_are_listed() {
-    let mut pending = by_id("FS-26");
-    pending.pending_bench = Some("a bench fact".to_owned());
-    let entries = [by_id("FS-02"), by_id("FS-03"), pending];
+fn an_offset_of_the_port_clocks_known_too_roughly_fails() {
+    let e = by_id("FS-02");
     let dir = tempfile::tempdir().unwrap();
-    write_bench(dir.path(), &entries[0], |_, _, s| Some(s));
-    write_bench(dir.path(), &entries[2], |_, _, s| Some(s));
-    let r = bench_check(Some(dir.path().as_os_str()), &entries).unwrap();
-    assert_eq!(r.equal, ["FS-02"], "{}", r.text());
-    assert!(r.failed.is_empty(), "{}", r.text());
-    assert_eq!(r.missing, ["FS-03"]);
-    assert_eq!(r.pending, ["FS-26 (pending bench: a bench fact): equal"]);
-    assert!(r.synthetic_only.is_empty(), "{}", r.text());
+    let a = write_bench(dir.path(), &e);
+    let note = a.with_file_name("FS-02.bench.capture.json");
+    let text = fs::read_to_string(&note).unwrap();
+    let with_error = |ns: i64| {
+        let changed = text.replace("\"error_ns\": 120", &format!("\"error_ns\": {ns}"));
+        assert_ne!(changed, text);
+        fs::write(&note, changed).unwrap();
+    };
+    with_error(10_000);
+    check_capture(&e, &a, &judge).unwrap();
+    with_error(10_001);
+    let m = one_failure(dir.path(), &e);
+    assert!(m.contains("known to 10001 ns only"), "{m}");
 }
 
-/// The one failure of the bench check over `entry` in folder `dir`.
-fn one_failure(dir: &Path, entry: &Entry) -> String {
-    let r = bench_check(Some(dir.as_os_str()), std::slice::from_ref(entry)).unwrap();
-    assert_eq!(r.failed.len(), 1, "{}", r.text());
-    r.failed[0].clone()
+#[test]
+fn an_offset_that_the_run_does_not_use_fails_whatever_its_error() {
+    // the stamps agree as they are, and the offset would move those of B out of range
+    let e = by_id("FS-02");
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_bench(dir.path(), &e);
+    let path = a.with_file_name("FS-02.bench.capture.json");
+    let mut note: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let clocks = &mut note["clocks"];
+    for read in ["first", "last"] {
+        clocks[read][1] = 9_000_000_000_000_000_000_i64.into();
+    }
+    clocks["error_ns"] = 0.into();
+    fs::write(&path, note.to_string()).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(m.contains("offset of the port clocks is not known"), "{m}");
+}
+
+#[test]
+fn a_capture_with_another_table_fails() {
+    let e = by_id("FS-01");
+    let f = e.scenario.frames().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_bench(dir.path(), &e);
+    // that of another scenario: a table all the same
+    let other = by_id("FS-35").scenario.frames().unwrap().table;
+    assert_ne!(other, f.table);
+    fs::write(a.with_file_name("FS-01.bench.table.bin"), other).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(m.contains("not that of the scenario"), "{m}");
+}
+
+#[test]
+fn the_one_file_of_an_older_run_is_no_bench_capture() {
+    let e = by_id("FS-02");
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_bench(dir.path(), &e);
+    fs::rename(&a, a.with_file_name("FS-02.bench.scope.pcapng")).unwrap();
+    fs::remove_file(a.with_file_name("FS-02.bench-B.pcapng")).unwrap();
+    assert!(one_failure(dir.path(), &e).contains("no bench capture"));
+}
+
+#[test]
+fn two_recordings_of_one_network_fail_naming_both() {
+    let e = by_id("FS-01");
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_bench(dir.path(), &e);
+    fs::copy(&a, a.with_file_name("FS-01.bench-B.pcapng")).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(m.contains("both carry network A's frames"), "{m}");
 }
 
 /// The agent records whatever reaches a port: a frame to another destination, which no scenario
-/// sends, is not compared, wherever it lies in the capture.
+/// sends, is not compared, wherever it lies in the recording; the records count it.
 #[test]
 fn other_traffic_is_left_out() {
     let e = by_id("FS-02");
+    let mut others = e.scenario.frames().unwrap().planned;
+    others.retain(|p| !p.bad_fcs && p.nth.is_some_and(|n| n % 10 == 0));
+    for p in &mut others {
+        p.t_ns += LEAD_NS - 1;
+        p.bytes[..6].copy_from_slice(&[0x01, 0x80, 0xC2, 0, 0, 0x0E]);
+    }
     let dir = tempfile::tempdir().unwrap();
-    let add = |cap: &mut Capture| {
-        for ch in &mut cap.channels {
-            let mut with_others = RawChannel {
-                mac: ch.mac,
-                clock: ch.clock,
-                ..RawChannel::new(&ch.iface, ch.net)
-            };
-            for (k, (&stamp, r)) in ch.stamps.iter().zip(&ch.ranges).enumerate() {
-                let sent = &ch.data[r.clone()];
-                if k % 100 == 0 {
-                    let mut other = sent.to_vec();
-                    other[..6].copy_from_slice(&[0x01, 0x80, 0xC2, 0, 0, 0x0E]);
-                    with_others.push(stamp - 1, &other);
-                }
-                with_others.push(stamp, sent);
-            }
-            with_others.push(ch.stamps[0] + 1, &[3, 0, 0]);
-            *ch = with_others;
+    // the recordings with the others in them
+    let f = e.scenario.frames().unwrap();
+    let mut sent = f.planned.clone();
+    for p in &mut sent {
+        p.t_ns += LEAD_NS;
+    }
+    let path = write_bench(dir.path(), &e);
+    let all = sent.iter().chain(&others).collect();
+    let files = Recorded::new(all, &f.table, f.speed_mbps).files("FS-02.bench");
+    files.unwrap().write(path.parent().unwrap()).unwrap();
+    check_capture(&e, &path, &judge).unwrap();
+}
+
+/// A judge that says of `e` what [`made`] says, with the run `of` changed by `change`.
+fn judge_with(
+    of: Slot,
+    change: impl Fn(&Lined<'_>, &mut Vec<made::Said>),
+) -> impl Fn(&Entry, &Lined<'_>, Slot) -> Result<Vec<u8>, String> {
+    move |e, lined, slot| {
+        let mut said = made::said(e, lined, slot);
+        if slot == of {
+            change(lined, &mut said);
         }
-    };
-    write_changed(dir.path(), &e, add, |_, _, s| Some(s));
-    let r = bench_check(Some(dir.path().as_os_str()), std::slice::from_ref(&e)).unwrap();
-    assert_eq!(r.equal, ["FS-02"], "{}", r.text());
-}
-
-#[test]
-fn a_bad_fcs_frame_the_sender_did_not_send_fails_naming_it() {
-    let e = by_id("FS-26");
-    let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &e, |_, _, s| Some(s));
-    for field in ["-", "nofcs", "0", ""] {
-        write_log(&capture, &e, Net::A, |p| {
-            p.bad_fcs.then(|| field.to_owned())
-        });
-        let m = one_failure(dir.path(), &e);
-        assert!(m.starts_with("FS-26 v2: "), "{field:?}: {m}");
-        assert!(m.contains("network A, VL 17 SN "), "{field:?}: {m}");
-        assert!(m.contains("FS-26.A.txs.log"), "{field:?}: {m}");
+        Ok(made::result(lined, slot, said))
     }
 }
 
 #[test]
-fn a_bad_fcs_frame_sent_off_its_launch_time_fails_naming_it() {
-    let e = by_id("FS-26");
+fn other_codes_than_the_catalogue_has_fail() {
+    let e = by_id("FS-02");
     let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &e, |_, _, s| Some(s));
-    let stamp_late = |late: i64| {
-        write_log(&capture, &e, Net::A, |p| {
-            p.bad_fcs.then(|| (T0 + p.t_ns + late).to_string())
-        });
-    };
-    // 20 ms early is the moment txs hands the frame over: sent without waiting for its time.
-    for late in [-20_000_000, -1, 5_001, 100_000] {
-        stamp_late(late);
-        let m = one_failure(dir.path(), &e);
-        assert!(m.starts_with("FS-26 v2: "), "{late}: {m}");
-        assert!(m.contains("network A, VL 17 SN "), "{late}: {m}");
-        assert!(m.contains("launch time"), "{late}: {m}");
-        assert_eq!(m.contains(MINUS), late < 0, "{late}: {m}");
-    }
-    // The ends of the stamps measured on the bench.
-    for late in [2_208, 2_494] {
-        stamp_late(late);
-        let r = bench_check(Some(dir.path().as_os_str()), std::slice::from_ref(&e)).unwrap();
-        assert_eq!(r.equal, ["FS-26"], "{late}: {}", r.text());
-    }
-}
-
-#[test]
-fn a_bad_fcs_frame_without_a_whole_log_fails_naming_it() {
-    let e = by_id("FS-26");
-    let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &e, |_, _, s| Some(s));
-    let log = write_log(&capture, &e, Net::A, |_| None);
-    let text = fs::read_to_string(&log).unwrap();
-    // Its first line gone: every later line is one frame off.
-    fs::write(&log, text.split_once('\n').unwrap().1).unwrap();
-    assert!(one_failure(dir.path(), &e).contains("VL 17 SN "));
-    fs::remove_file(&log).unwrap();
-    let m = one_failure(dir.path(), &e);
+    let path = write_bench(dir.path(), &e);
+    let fewer = judge_with(Slot::Ab, |_, said| said.clear());
+    let err = check_capture(&e, &path, &fewer).unwrap_err();
     assert!(
-        m.contains("VL 17 SN ") && m.contains("FS-26.A.txs.log"),
-        "{m}"
+        err.contains("AB: expected {\"DUAL-002\": 1}, found {}"),
+        "{err}"
+    );
+    let more = judge_with(Slot::A, |_, said| said.push(("TIME-013", Place::Run)));
+    let err = check_capture(&e, &path, &more).unwrap_err();
+    assert!(
+        err.contains("A: expected {}, found {\"TIME-013\": 1}"),
+        "{err}"
     );
 }
 
-/// The result of [`compare`] for `e` captured with `drops` on the interface that carries A's frames
-/// and on the one that carries B's; `None` leaves the counts out.
-fn with_drops(e: &Entry, drops: Option<[u64; 2]>) -> Result<(), String> {
-    let run = changed_run(e, |cap| {
-        cap.stats.as_mut().unwrap().drops = drops.map_or(Vec::new(), |d| d.to_vec());
+#[test]
+fn the_right_count_at_the_wrong_frame_fails() {
+    let e = by_id("FS-02");
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_bench(dir.path(), &e);
+    let elsewhere = judge_with(Slot::Ab, |lined, said| {
+        *said = vec![("DUAL-002", made::compared(lined, Net::A, 17, 30))];
     });
-    compare(e, &run)
+    let err = check_capture(&e, &path, &elsewhere).unwrap_err();
+    assert!(!err.contains("expected"), "{err}");
+    assert!(
+        err.contains("AB DUAL-002 at ") && err.contains("VL 17 SN 30 "),
+        "{err}"
+    );
+}
+
+/// The analyzer refuses a recording with a drop, and with it the comparison; the other network is judged.
+#[test]
+fn a_recording_with_a_drop_has_to_be_refused() {
+    let e = by_id("FS-26");
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_bench(dir.path(), &e);
+    check_capture(&e, &path, &judge).unwrap();
+    for slot in [Slot::A, Slot::Ab] {
+        let silent = judge_with(slot, |_, said| said.clear());
+        let err = check_capture(&e, &path, &silent).unwrap_err();
+        assert!(err.contains("CAP-044 or CAP-045 is expected"), "{err}");
+        // what the catalogue says of a recording without drops does not count
+        let judged = judge_with(slot, |_, said| *said = vec![("CAP-045", said[0].1)]);
+        check_capture(&e, &path, &judged).unwrap();
+    }
+    // B dropped no frame
+    let of_b = judge_with(Slot::Ab, |_, said| {
+        *said = vec![("CAP-044", Place::File(Role::CaptureB))];
+    });
+    let err = check_capture(&e, &path, &of_b).unwrap_err();
+    assert!(err.contains("is expected of [CaptureA]"), "{err}");
+    let wrong = judge_with(Slot::B, |_, said| said.push(("TIME-013", Place::Run)));
+    let err = check_capture(&e, &path, &wrong).unwrap_err();
+    assert!(err.contains("B: expected {}"), "{err}");
+}
+
+/// The result of the check of `e` with the drops `drops` at the port of A and at that of B.
+fn with_drops(e: &Entry, drops: [u64; 2]) -> Result<(), String> {
+    checked(e, |_, _, _| true, |capture| capture.card_drops = drops)
 }
 
 #[test]
 fn a_damaged_frame_is_a_drop_on_its_network_and_on_no_other() {
     let e = by_id("FS-26");
     for drops in [[1, 0], [3, 0]] {
-        with_drops(&e, Some(drops)).unwrap_or_else(|err| panic!("{drops:?}: {err}"));
+        with_drops(&e, drops).unwrap_or_else(|err| panic!("{drops:?}: {err}"));
     }
     for (drops, why) in [
-        ([0, 0], "port0 counted no drop"),
-        ([0, 1], "port0 counted no drop"),
-        ([0, 1], "bench only: drops "),
-        ([1, 1], "bench only: drops "),
-        ([1, 30], "bench only: drops "),
+        ([0, 0], "cap0 counted no drop"),
+        ([0, 1], "cap0 counted no drop"),
+        ([1, 1], "cap1 counted 1 drops"),
+        ([1, 30], "cap1 counted 30 drops"),
     ] {
-        let err = with_drops(&e, Some(drops)).unwrap_err();
+        let err = with_drops(&e, drops).unwrap_err();
         assert!(err.contains(why), "{drops:?}: {err}");
     }
 }
@@ -471,18 +423,20 @@ fn a_damaged_frame_is_a_drop_on_its_network_and_on_no_other() {
 #[test]
 fn a_drop_without_a_damaged_frame_fails() {
     let e = by_id("FS-02");
-    with_drops(&e, Some([0, 0])).unwrap();
-    for drops in [[1, 0], [0, 1]] {
-        let err = with_drops(&e, Some(drops)).unwrap_err();
-        assert!(err.contains("bench only: drops "), "{drops:?}: {err}");
+    with_drops(&e, [0, 0]).unwrap();
+    for (drops, port) in [([1, 0], "cap0"), ([0, 1], "cap1")] {
+        let err = with_drops(&e, drops).unwrap_err();
+        assert!(err.contains(&format!("{port} counted 1 drops")), "{err}");
     }
 }
 
 #[test]
 fn unknown_drops_fail_with_and_without_a_damaged_frame() {
+    // the last block of a recording has its counts
     for id in ["FS-02", "FS-26"] {
-        let err = with_drops(&by_id(id), None).unwrap_err();
-        assert!(err.contains("bench only: drops_unknown "), "{id}: {err}");
+        let cut = |capture: &mut Recorded<'_>| capture.whole = false;
+        let err = checked(&by_id(id), |_, _, _| true, cut).unwrap_err();
+        assert!(err.contains("drops is not known"), "{id}: {err}");
     }
 }
 
@@ -494,12 +448,10 @@ fn damaged_frames_on_both_networks_are_drops_on_both() {
         nth: 20,
     };
     let e = with_faults("FS-26", vec![bad(Nets::A), bad(Nets::B)]);
-    let synth = synthetic_identities(&e);
-    assert!(!synth.iter().any(|((key, _), _)| *key == "drops"));
-    with_drops(&e, Some([1, 2])).unwrap();
-    for (drops, why) in [([1, 0], "port1"), ([0, 1], "port0")] {
-        let err = with_drops(&e, Some(drops)).unwrap_err();
-        assert!(err.contains(&format!("{why} counted no drop")), "{err}");
+    with_drops(&e, [1, 2]).unwrap();
+    for (drops, port) in [([1, 0], "cap1"), ([0, 1], "cap0")] {
+        let err = with_drops(&e, drops).unwrap_err();
+        assert!(err.contains(&format!("{port} counted no drop")), "{err}");
     }
 }
 
@@ -507,66 +459,150 @@ fn damaged_frames_on_both_networks_are_drops_on_both() {
 fn with_swapped_ports_the_drop_is_on_the_port_that_carries_the_frame() {
     let mut e = by_id("FS-26");
     e.swap_ports = true;
-    with_drops(&e, Some([1, 0])).unwrap();
-    let err = with_drops(&e, Some([0, 1])).unwrap_err();
-    assert!(err.contains("port0 counted no drop"), "{err}");
-    assert!(err.contains("bench only: drops "), "{err}");
+    let err = with_drops(&e, [1, 0]).unwrap_err();
+    assert!(err.contains("cap0 counted 1 drops"), "{err}");
+    // the port of B, whose recording is refused then
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_bench(dir.path(), &e);
+    let f = e.scenario.frames().unwrap();
+    let lined = Lined::open(&path, &f).unwrap();
+    drops::check(&lined).unwrap();
+    assert!(drops::damaged(&lined, Net::B) && !drops::damaged(&lined, Net::A));
 }
 
 #[test]
 fn a_frame_lost_beside_a_damaged_one_fails() {
     // The drops alone do not tell the two apart.
-    let e = by_id("FS-26");
-    let dir = tempfile::tempdir().unwrap();
-    let two = |cap: &mut Capture| cap.stats.as_mut().unwrap().drops = vec![2, 0];
-    let path = write_changed(dir.path(), &e, two, |c, k, s| {
-        ((c, k) != (0, 50)).then_some(s)
-    });
-    let err = compare(&e, &scope_file::open(&path).unwrap()).unwrap_err();
+    let edit = |net, k, _: &mut Planned| (net, k) != (Net::A, 50);
+    let two = |capture: &mut Recorded<'_>| capture.card_drops = [2, 0];
+    let err = checked(&by_id("FS-26"), edit, two).unwrap_err();
     assert!(err.contains("frame 50 differs"), "{err}");
 }
 
-#[test]
-fn a_frame_the_capture_holds_needs_no_stamp() {
-    let e = by_id("FS-26");
-    let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &e, |_, _, s| Some(s));
-    write_log(&capture, &e, Net::A, |p| {
-        (!p.bad_fcs).then(|| "-".to_owned())
-    });
-    fs::remove_file(write_log(&capture, &e, Net::B, |_| None)).unwrap();
-    let r = bench_check(Some(dir.path().as_os_str()), &[e]).unwrap();
-    assert_eq!(r.equal, ["FS-26"], "{}", r.text());
+/// The report on `entries` over the folder `dir`.
+fn report(dir: &Path, entries: &[Entry]) -> BenchReport {
+    bench_check(Some(dir.as_os_str()), entries, &judge).unwrap()
+}
+
+/// The one failure of the bench check over `entry` in folder `dir`.
+fn one_failure(dir: &Path, entry: &Entry) -> String {
+    let r = report(dir, std::slice::from_ref(entry));
+    assert_eq!(r.failed.len(), 1, "{}", r.text());
+    r.failed[0].clone()
 }
 
 #[test]
-fn with_swapped_ports_a_log_is_still_its_schedule_files() {
+fn runs_that_show_their_faults_pass_and_the_rest_are_listed() {
+    let mut pending = by_id("FS-26");
+    pending.pending_bench = Some("a bench fact".to_owned());
+    let entries = [by_id("FS-02"), by_id("FS-03"), pending];
+    let dir = tempfile::tempdir().unwrap();
+    write_bench(dir.path(), &entries[0]);
+    write_bench(dir.path(), &entries[2]);
+    let r = report(dir.path(), &entries);
+    assert_eq!(r.passed, ["FS-02"], "{}", r.text());
+    assert!(r.failed.is_empty(), "{}", r.text());
+    assert_eq!(r.missing, ["FS-03"]);
+    assert_eq!(r.pending, ["FS-26 (pending bench: a bench fact): passed"]);
+    assert!(r.synthetic_only.is_empty(), "{}", r.text());
+}
+
+/// Whether `m` tells of the traffic of FS-26 at the port and file of `path`.
+fn is_on_traffic(m: &str, port: &str, path: &Path) -> bool {
+    let begin = format!("FS-26 v2: the traffic was not right: port {port}: ");
+    m.starts_with(&begin) && m.contains(&path.display().to_string())
+}
+
+#[test]
+fn a_record_that_does_not_show_a_right_sending_fails_naming_it() {
+    let e = by_id("FS-26");
+    let dir = tempfile::tempdir().unwrap();
+    let capture = write_bench(dir.path(), &e);
+    let folder = capture.parent().unwrap();
+    for port in ["A", "B"] {
+        let path = write_record(folder, port);
+        let right = fs::read_to_string(&path).unwrap();
+        let sum = right.split_once("file_sha256=").unwrap().1;
+        let of_other = right.replace(&sum[..64], &"0".repeat(64));
+        for record in [
+            right.replace("fault=none", "fault=link first=120 again=140"),
+            right.replace(" sent=22", " sent=21"),
+            of_other,
+        ] {
+            assert_ne!(record, right);
+            fs::write(&path, &record).unwrap();
+            let m = one_failure(dir.path(), &e);
+            assert!(is_on_traffic(&m, port, &path), "{record}: {m}");
+        }
+        // the sender writes none when the count of the card was not known
+        fs::remove_file(&path).unwrap();
+        let m = one_failure(dir.path(), &e);
+        assert!(is_on_traffic(&m, port, &path), "{m}");
+        write_record(folder, port);
+    }
+    let r = report(dir.path(), std::slice::from_ref(&e));
+    assert_eq!(r.passed, ["FS-26"], "{}", r.text());
+}
+
+#[test]
+fn wrong_traffic_is_told_before_missing_recordings() {
+    let e = by_id("FS-26");
+    let dir = tempfile::tempdir().unwrap();
+    let capture = write_bench(dir.path(), &e);
+    fs::remove_file(capture.with_file_name("FS-26.bench-B.pcapng")).unwrap();
+    fs::remove_file(&capture).unwrap();
+    assert!(one_failure(dir.path(), &e).contains("no bench capture"));
+    let path = capture.with_file_name("port-B.sent.txt");
+    let right = fs::read_to_string(&path).unwrap();
+    fs::write(&path, right.replace("fault=none", "fault=link")).unwrap();
+    let m = one_failure(dir.path(), &e);
+    assert!(is_on_traffic(&m, "B", &path), "{m}");
+}
+
+#[test]
+fn a_file_whose_damaged_frame_has_no_mark_fails_naming_the_frame() {
+    let e = by_id("FS-26");
+    let dir = tempfile::tempdir().unwrap();
+    let capture = write_bench(dir.path(), &e);
+    let path = capture.with_file_name("port-A.traffic.pcapng");
+    let mut file = traffic::read(&fs::read(&path).unwrap()).unwrap();
+    let damaged = file.frames.iter_mut().find(|x| x.bad_fcs).unwrap();
+    damaged.bad_fcs = false;
+    fs::write(&path, traffic::write(&file).unwrap()).unwrap();
+    // the sender sent this file, and says so
+    write_record(capture.parent().unwrap(), "A");
+    let m = one_failure(dir.path(), &e);
+    assert!(is_on_traffic(&m, "A", &path), "{m}");
+    assert!(m.contains("VL 17 SN ") && m.contains("wrong FCS"), "{m}");
+}
+
+#[test]
+fn with_swapped_ports_each_port_has_sent_the_other_network() {
     let mut e = by_id("FS-26");
     e.swap_ports = true;
+    // the recording of B is refused, that of A holds the whole of B
+    e.result = Some(Expected::default());
     let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &e, |_, _, s| Some(s));
-    write_log(&capture, &e, Net::B, |_| Some("-".to_owned()));
-    let r = bench_check(Some(dir.path().as_os_str()), std::slice::from_ref(&e)).unwrap();
-    assert_eq!(r.equal, ["FS-26"], "{}", r.text());
-    write_log(&capture, &e, Net::A, |p| p.bad_fcs.then(|| "-".to_owned()));
-    assert!(one_failure(dir.path(), &e).contains("FS-26.A.txs.log"));
+    write_bench(dir.path(), &e);
+    let r = report(dir.path(), std::slice::from_ref(&e));
+    assert_eq!(r.passed, ["FS-26"], "{}", r.text());
 }
 
 #[test]
 fn a_synthetic_only_scenario_is_listed_and_never_checked() {
-    // FS-25 has `bench`; its capture of an older version with a frame missing is not looked at.
-    let entries = [by_id("FS-25"), by_id("FS-02")];
-    let why = entries[0].bench.clone().unwrap();
+    // Its capture of another version with a frame missing is not looked at.
+    let why = "no card sends it";
+    let mut entries = [by_id("FS-02"), by_id("FS-03")];
+    entries[0].bench = Some(why.to_owned());
     let (played, empty) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let capture = write_bench(played.path(), &entries[0], |c, k, s| {
-        ((c, k) != (0, 10)).then_some(s)
-    });
-    fs::write(capture.with_file_name("version"), "1\n").unwrap();
+    let edit = |net, k, _: &mut Planned| (net, k) != (Net::A, 10);
+    let capture = write_changed(played.path(), &entries[0], edit, |_| ());
+    fs::write(capture.with_file_name("version"), "7\n").unwrap();
     for dir in [played.path(), empty.path()] {
-        let r = bench_check(Some(dir.as_os_str()), &entries).unwrap();
+        let r = report(dir, &entries);
         assert!(r.failed.is_empty(), "{}", r.text());
-        assert_eq!(r.synthetic_only, [format!("FS-25: {why}")], "{}", r.text());
-        assert_eq!(r.missing, ["FS-02"], "{}", r.text());
+        assert_eq!(r.synthetic_only, [format!("FS-02: {why}")], "{}", r.text());
+        assert_eq!(r.missing, ["FS-03"], "{}", r.text());
         assert!(r.text().contains("1 synthetic only"), "{}", r.text());
     }
 }
@@ -575,15 +611,15 @@ fn a_synthetic_only_scenario_is_listed_and_never_checked() {
 fn a_later_folder_replaces_an_earlier_one_of_another_version() {
     let mut e = by_id("FS-26");
     let first = tempfile::tempdir().unwrap();
-    write_bench(first.path(), &e, |_, _, s| Some(s));
+    write_bench(first.path(), &e);
     e.version += 1;
     let second = tempfile::tempdir().unwrap();
-    write_bench(second.path(), &e, |_, _, s| Some(s));
+    write_bench(second.path(), &e);
     let entries = [e];
     let both = std::env::join_paths([first.path(), second.path()]).unwrap();
-    let r = bench_check(Some(&both), &entries).unwrap();
-    assert_eq!(r.equal, ["FS-26"], "{}", r.text());
-    let r = bench_check(Some(first.path().as_os_str()), &entries).unwrap();
+    let r = bench_check(Some(&both), &entries, &judge).unwrap();
+    assert_eq!(r.passed, ["FS-26"], "{}", r.text());
+    let r = report(first.path(), &entries);
     assert_eq!(r.failed.len(), 1, "{}", r.text());
     assert!(r.verdict().is_err());
 }
@@ -592,12 +628,13 @@ fn a_later_folder_replaces_an_earlier_one_of_another_version() {
 fn a_failed_run_in_a_later_folder_is_not_hidden_by_an_earlier_one() {
     let entries = [by_id("FS-02")];
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    write_bench(first.path(), &entries[0], |_, _, s| Some(s));
-    let capture = write_bench(second.path(), &entries[0], |_, _, s| Some(s));
-    fs::remove_file(capture).unwrap();
+    write_bench(first.path(), &entries[0]);
+    let a = write_bench(second.path(), &entries[0]);
+    fs::remove_file(a.with_file_name("FS-02.bench-B.pcapng")).unwrap();
+    fs::remove_file(a).unwrap();
     let both = std::env::join_paths([first.path(), second.path()]).unwrap();
-    let r = bench_check(Some(&both), &entries).unwrap();
-    assert!(r.equal.is_empty(), "{}", r.text());
+    let r = bench_check(Some(&both), &entries, &judge).unwrap();
+    assert!(r.passed.is_empty(), "{}", r.text());
     assert_eq!(r.failed.len(), 1, "{}", r.text());
     assert!(
         r.failed[0].starts_with("FS-02: ") && r.failed[0].contains("no bench capture"),
@@ -611,26 +648,30 @@ fn a_check_that_compared_nothing_fails() {
     let entries = [by_id("FS-02"), by_id("FS-25")];
     let dir = tempfile::tempdir().unwrap();
     // The parent of an OUT_DIR holds no scenario itself.
-    write_bench(&dir.path().join("run"), &entries[0], |_, _, s| Some(s));
+    write_bench(&dir.path().join("run"), &entries[0]);
     for folder in [dir.path().to_owned(), dir.path().join("run/FS-02")] {
-        let r = bench_check(Some(folder.as_os_str()), &entries).unwrap();
+        let r = report(&folder, &entries);
         assert!(r.failed.is_empty(), "{}", r.text());
         let err = r.verdict().unwrap_err();
         assert!(err.contains("no bench capture was compared"), "{err}");
     }
-    let r = bench_check(Some(dir.path().join("run").as_os_str()), &entries).unwrap();
+    let r = report(&dir.path().join("run"), &entries);
     r.verdict().unwrap();
 }
 
 #[test]
 fn a_folder_list_without_an_absolute_folder_fails() {
     for value in [":", "target/run", "/:target/run"] {
-        let err = bench_check(Some(OsStr::new(value)), &[]).err().unwrap();
+        let err = bench_check(Some(OsStr::new(value)), &[], &judge)
+            .err()
+            .unwrap();
         assert!(err.contains("SCOPE_BENCH_CAPTURES"), "{value:?}: {err}");
     }
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("gone");
-    let err = bench_check(Some(gone.as_os_str()), &[]).err().unwrap();
+    let err = bench_check(Some(gone.as_os_str()), &[], &judge)
+        .err()
+        .unwrap();
     assert!(err.contains("gone"), "{err}");
 }
 
@@ -638,24 +679,26 @@ fn a_folder_list_without_an_absolute_folder_fails() {
 fn a_capture_without_its_version_or_unreadable_fails() {
     let entries = [by_id("FS-02")];
     let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &entries[0], |_, _, s| Some(s));
+    let capture = write_bench(dir.path(), &entries[0]);
     let failure = || {
-        let r = bench_check(Some(dir.path().as_os_str()), &entries).unwrap();
+        let r = report(dir.path(), &entries);
         assert_eq!(r.failed.len(), 1, "{}", r.text());
         assert_eq!(r.verdict().unwrap_err(), r.text());
         r.failed[0].clone()
     };
     fs::write(&capture, b"not a capture").unwrap();
-    assert!(failure().contains("FS-02.bench.scope.pcapng"));
+    assert!(failure().contains("FS-02.bench-A.pcapng"));
     fs::remove_file(capture.with_file_name("version")).unwrap();
     assert!(failure().contains("version"));
 }
 
 #[test]
 fn an_unset_variable_fails_naming_it() {
-    let err = bench_check(None, &[]).err().unwrap();
+    let err = bench_check(None, &[], &judge).err().unwrap();
     assert!(err.contains("SCOPE_BENCH_CAPTURES"), "{err}");
-    let err = bench_check(Some(OsStr::new("")), &[]).err().unwrap();
+    let err = bench_check(Some(OsStr::new("")), &[], &judge)
+        .err()
+        .unwrap();
     assert!(err.contains("SCOPE_BENCH_CAPTURES"), "{err}");
 }
 
@@ -663,9 +706,9 @@ fn an_unset_variable_fails_naming_it() {
 fn another_version_fails_naming_both() {
     let entries = [by_id("FS-02")];
     let dir = tempfile::tempdir().unwrap();
-    let capture = write_bench(dir.path(), &entries[0], |_, _, s| Some(s));
+    let capture = write_bench(dir.path(), &entries[0]);
     fs::write(capture.with_file_name("version"), "7\n").unwrap();
-    let r = bench_check(Some(dir.path().as_os_str()), &entries).unwrap();
+    let r = report(dir.path(), &entries);
     assert_eq!(r.failed.len(), 1, "{}", r.text());
     let m = &r.failed[0];
     assert!(m.contains("version 7") && m.contains("version 1"), "{m}");
@@ -676,8 +719,8 @@ fn a_capture_of_no_scenario_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = by_id("FS-02");
     e.id = "FS-99".into();
-    write_bench(dir.path(), &e, |_, _, s| Some(s));
-    let r = bench_check(Some(dir.path().as_os_str()), &[by_id("FS-02")]).unwrap();
+    write_bench(dir.path(), &e);
+    let r = report(dir.path(), &[by_id("FS-02")]);
     assert_eq!(r.failed, ["FS-99: no such scenario in the catalogue"]);
     assert_eq!(r.missing, ["FS-02"]);
 }

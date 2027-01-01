@@ -43,14 +43,14 @@ fn longest_gap_of(log: &[(u64, Call)], calls: &[Call]) -> u64 {
     longest
 }
 
-/// The calls of each pass of `log`, which begins with the look for the stop request.
+/// The calls of each pass of `log`, without the look for the stop request with which it begins.
 fn passes(log: &[(u64, Call)]) -> Vec<Vec<Call>> {
     let calls: Vec<Call> = log.iter().map(|(_, call)| *call).collect();
     let begins = |call: &Call| *call == Call::StopRequested;
-    let mut passes: Vec<Vec<Call>> = calls.split(begins).map(<[Call]>::to_vec).collect();
-    // The bind and the write of the first two blocks.
-    passes.remove(0);
-    passes
+    let parts = calls.split(begins).map(<[Call]>::to_vec);
+    // Before the first pass there are the bind, the write of the first two blocks and the first
+    // reading of the clock.
+    parts.filter(|calls| calls.contains(&Call::Ready)).collect()
 }
 
 /// Verifies: TOR-CAPAG-027 (holds), TOR-CAPAG-022 (holds)
@@ -62,12 +62,13 @@ fn a_pass_takes_the_frames_reads_the_loss_count_and_only_then_writes() {
     run.recorded();
     let mut with_frames = 0;
     for pass in passes(&window(&run)) {
-        assert_eq!(pass[..2], [Call::Ready, Call::Link]);
+        assert_eq!(pass[..3], [Call::RawNs, Call::Ready, Call::Link]);
         let once = |call: Call| pass.iter().filter(|other| **other == call).count() == 1;
         assert!(once(Call::Ready) && once(Call::Link), "{pass:?}");
         // It waits only when it took no frame, and at most 5 ms.
-        if let Call::Append(_) = pass[2] {
-            assert_eq!(pass[3], Call::Release(1));
+        if pass.contains(&Call::Release(1)) {
+            assert!(matches!(pass[3], Call::Append(_)), "{pass:?}");
+            assert_eq!(pass[4], Call::Release(1));
             assert!(!pass.iter().any(|call| matches!(call, Call::Wait(_))));
             with_frames += 1;
         } else if let Some(Call::Wait(ms)) = pass.last() {
@@ -218,8 +219,9 @@ fn the_reads_that_fall_due_while_a_whole_ring_is_written_are_made_between_its_pa
         let bound = if write_ns < S {
             500 * MS
         } else {
-            // A write that is blocked is time held: the reads follow it at once.
-            write_ns + MS
+            // A write that is blocked is time held. A pass makes that of its last frames and that of
+            // the readings of the clock one after the other.
+            2 * write_ns + 250 * MS
         };
         for call in [Call::Card, Call::Clock] {
             let gap = longest_gap(&log[begin..], call);
@@ -296,7 +298,7 @@ fn a_frame_that_comes_before_the_stop_request_is_recorded_at_every_step_of_a_pas
 /// finds it takes what came since the bind.
 ///
 /// Verifies: TOR-CAPAG-003 (holds), TOR-CAPAG-005 (holds), TOR-CAPAG-024 (holds),
-/// TOR-CAPAG-030 (holds)
+/// TOR-CAPAG-030 (holds), TOR-CAPAG-036 (holds)
 #[test]
 fn a_stop_request_in_the_bind_ends_a_recording() {
     const BIND_NS: u64 = 5 * S;
@@ -320,6 +322,7 @@ fn a_stop_request_in_the_bind_ends_a_recording() {
         let run = stopped(&[]);
         let capture = run.recorded();
         assert_eq!(capture.packets, []);
+        assert_eq!(capture.clocked, []);
         capture.assert_totals(0, 0, NO_LOSS);
 
         // Just after the bind and just before the frames are taken.
@@ -398,8 +401,10 @@ fn waits_for_the_lock_of_the_kernel_without_a_loss_change_nothing() {
         let log = recorded_with(lock_wait);
         let reads = log.iter().filter(|(_, call)| *call == Call::Link);
         let begins: Vec<u64> = reads.map(|(at, _)| *at).collect();
-        let long = begins.windows(2).filter(|pair| pair[1] - pair[0] > 20 * MS);
-        assert!(long.count() >= 5, "passes above 20 ms: {begins:?}");
+        let long = begins
+            .windows(2)
+            .filter(|pair| pair[1] - pair[0] > 200 * MS);
+        assert!(long.count() >= 5, "passes above 200 ms: {begins:?}");
     }
 }
 
@@ -475,12 +480,13 @@ fn waits_for_the_lock_of_the_kernel_at_the_start_change_nothing() {
     }
 }
 
-/// The neighbour of TVP-CAPAG-052: the link is lost while the read of the carrier waits. The file
-/// has every frame but those of the pass that finds the loss.
+/// The neighbour of TVP-CAPAG-052: the link is lost while the reads wait, those of the counters and
+/// that of the carrier one after the other, for more than 200 ms in all. The file has every frame
+/// but those of the pass that finds the loss.
 ///
-/// Verifies: TOR-CAPAG-004 (holds), TOR-CAPAG-027 (fails)
+/// Verifies: TOR-CAPAG-004 (holds), TOR-CAPAG-046 (fails)
 #[test]
-fn a_loss_during_a_wait_for_the_lock_of_the_kernel_aborts() {
+fn a_loss_during_long_waits_for_the_lock_of_the_kernel_aborts() {
     for lock_wait in LOCK_WAITS {
         let mut host = Host::new();
         let sent = short(0..3_000);
@@ -495,7 +501,8 @@ fn a_loss_during_a_wait_for_the_lock_of_the_kernel_aborts() {
         assert!(matches!(run.end, End::Aborted(Abort::LossLate { .. })));
         assert_eq!(capture.marks(), []);
         let taken = run.times(|call| *call == Call::Ready);
-        let written_until = taken[taken.len() - 2] + STEP_NS;
+        // The last two looks are those of the pass that found the loss.
+        let written_until = taken[taken.len() - 3] + STEP_NS;
         let arrived = written_until.min(cut_ns) - READY;
         let count = usize::try_from(arrived / (2 * MS)).unwrap() + 1;
         assert!(count > 1, "a pass before the loss had frames");

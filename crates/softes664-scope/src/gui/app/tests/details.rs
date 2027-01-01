@@ -1,32 +1,42 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The details panel of a frame with a wrong field: its red labels, the outline of its selected
-//! bytes in the dump, and the scroll of each column to the red field when a frame is newly shown;
+//! The details panel of a frame with a fault: its red labels, the outline of its selected
+//! bytes in the dump, and the scroll of tree and dump to the red field when a frame is newly shown;
 //! the height of the panel and the room it leaves above it.
 
-use scope_core::model::{Net, Warning, WarningKind, idx32};
+use scope_core::model::Net;
+use tempfile::TempDir;
 
+use super::judged::opened_as;
 use super::*;
 use crate::gui::details;
+use crate::gui::judge::states;
 
 /// Passes enough for the animated scroll to the red field, half a second.
 const SETTLE: usize = 30;
 
-/// The bench capture with `kind`, if any, on frame `f` of channel 0 (A).
-fn with_warning(kind: Option<WarningKind>, f: u32) -> (PathBuf, Run) {
-    let (path, mut run) = sabre();
-    if let Some(kind) = kind {
-        run.warnings.push(Warning::at(kind, Net::A, 0, 0, Some(f)));
-    }
-    (path, run)
+/// The code of a fault with the values of its result.
+type Fault = (&'static str, &'static str);
+/// Another UDP length (bytes 38..40).
+const LENGTH: Fault = ("UDP-004", "found=110 expected=108");
+/// Another destination address (bytes 30..34).
+const DEST: Fault = ("IPV4-012", "found=224.224.0.99");
+/// The frame of A with the fault, VL and place, and one without.
+const WRONG: (u16, u32) = (17, 5);
+const CLEAN: (u16, u32) = (17, 6);
+
+/// The viewer on a capture whose frame [`WRONG`] has the fault, frame `shown` of A selected.
+fn with_fault((code, values): Fault, shown: (u16, u32)) -> (Window, TempDir) {
+    let (mut w, dir) = opened_as(|dir| states::with_fault(dir, code, values, &[WRONG]));
+    select(&mut w, shown);
+    (w, dir)
 }
 
-/// Opens `run` in `w` with frame `f` of channel 0 selected and its details shown, and lets the
-/// panel settle.
-fn show_frame(w: &mut Window, (path, run): (PathBuf, Run), f: u32) {
-    w.app.show(Doc::new(&path, run));
-    w.app.selected = Some((0, f));
+/// Selects `frame` of A with its details shown over the whole width, and lets the panel settle.
+fn select(w: &mut Window, frame: (u16, u32)) {
+    w.app.doc.as_mut().expect("a run").reasons.show(false);
+    w.app.selected = Some(w.frame(Net::A, frame));
     w.app.details_open = true;
     settle(w);
 }
@@ -108,28 +118,26 @@ fn overlap(a: Rect, b: Rect) -> bool {
     i.width() > 0.01 && i.height() > 0.01
 }
 
-/// The UDP ports of a frame of VL 17 are wrong (bytes 34..38, on dump line 0x20) and its
-/// destination port (36..38) is selected: one white outline in the hex column and one in the
+/// The UDP length of a frame is wrong (bytes 38..40, on dump line 0x20) and selected: one white outline in the hex column and one in the
 /// character column, each around the two cells as a group, its stroke on neither the other
-/// cells of the line nor the next lines, the red fill under all four wrong bytes kept.
+/// cells of the line nor the next lines, the red fill under both wrong bytes kept.
 #[test]
 fn a_selected_wrong_field_is_outlined_once_around_its_bytes() {
-    let mut w = Window::open(|_| Start::default());
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(Some(WarningKind::UdpPorts), f), f);
-    select_field(&mut w, "Destination port");
+    let (mut w, _dir) = with_fault(LENGTH, WRONG);
+    select_field(&mut w, "Length");
     let (hex, chars) = red_cells(&w);
-    assert_eq!((hex.len(), chars.len()), (4, 4), "{hex:?} {chars:?}");
+    assert_eq!((hex.len(), chars.len()), (2, 2), "{hex:?} {chars:?}");
     let shown = outlines(&w);
     assert_eq!(shown.len(), 2, "one outline a column, not one a cell");
     let (line, _) = offset_at(&w, "0020").expect("dump line 0x20");
     let (next, _) = offset_at(&w, "0030").expect("dump line 0x30");
     let pitch = next.top() - line.top();
     for (column, cells) in [("hex", &hex), ("characters", &chars)] {
-        // the cells of bytes 35, 36, 37 and the place of byte 38, one cell step after 37
-        let step = cells[1].left() - cells[0].left();
-        let (before, after) = (cells[1], cells[3].translate(Vec2::new(step, 0.0)));
-        let selected = cells[2].union(cells[3]);
+        // the places of bytes 37 and 40, one cell step beside the wrong ones; byte 40 begins the
+        // second half of the line, further on
+        let step = Vec2::new(cells[1].left() - cells[0].left(), 0.0);
+        let (before, after) = (cells[0].translate(-step), cells[1].translate(step));
+        let selected = cells[0].union(cells[1]);
         let o = shown
             .iter()
             .find(|o| o.rect.rect.intersects(selected))
@@ -155,60 +163,73 @@ fn a_selected_wrong_field_is_outlined_once_around_its_bytes() {
     // in the hex column the cells are apart: the stroke is off the selected digits too
     let o = shown
         .iter()
-        .find(|o| o.rect.rect.intersects(hex[2]))
+        .find(|o| o.rect.rect.intersects(hex[0]))
         .unwrap();
-    assert!(o.rect.rect.contains_rect(hex[2].union(hex[3])));
+    assert!(o.rect.rect.contains_rect(hex[0].union(hex[1])));
 }
 
 /// A selected field without a wrong byte shows its selection by its colour alone, without an
-/// outline; so does a field of a frame without a warning.
+/// outline; so does a field of a frame without a fault.
 #[test]
 fn a_selected_field_without_a_wrong_byte_has_no_outline() {
-    let mut w = Window::open(|_| Start::default());
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(Some(WarningKind::UdpPorts), f), f);
-    select_field(&mut w, "Length");
-    assert_eq!(outlines(&w).len(), 0);
-    assert_eq!(red_cells(&w).0.len(), 4);
-    show_frame(&mut w, with_warning(None, f), f);
+    let (mut w, _dir) = with_fault(LENGTH, WRONG);
     select_field(&mut w, "Destination port");
+    assert_eq!(outlines(&w).len(), 0);
+    assert_eq!(red_cells(&w).0.len(), 2);
+    select(&mut w, CLEAN);
+    select_field(&mut w, "Length");
     assert_eq!(outlines(&w).len(), 0);
     assert_eq!(red_cells(&w).0.len(), 0);
 }
 
-/// Whether the details column shows the value `text` whole, under the panel's title.
-fn value_shows(w: &Window, text: &str) -> bool {
-    let top = w.text("Frame details").bottom();
-    let value = w.text(text);
-    value.top() > top && value.bottom() <= SCREEN.y
-}
-
-/// The red field of the destination, row 13 of the details column, below its first height.
-const DEST: WarningKind = WarningKind::IpDestination {
-    addr: [224, 224, 0, 99],
-};
-const DEST_TEXT: &str = "224.224.0.99: not in the table";
-
-/// A run opened after another shows the red field of its frame though the same frame (channel
-/// and index) was shown last in the run before.
+/// A long frame with a wrong SN, its last byte, shows the dump line of that byte.
 #[test]
-fn a_frame_of_a_newly_opened_run_scrolls_to_its_red_field() {
-    let mut w = Window::open(|_| Start::default());
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(None, f), f);
-    show_frame(&mut w, with_warning(Some(DEST), f), f);
-    assert!(value_shows(&w, DEST_TEXT));
+fn the_dump_of_a_long_frame_scrolls_to_its_wrong_byte() {
+    // the first fragment of a datagram of VL 19
+    let long = (19, 2);
+    let (mut w, _dir) = opened_as(|dir| {
+        let values = "found=2 expected=1 before=1";
+        states::with_fault(dir, "SEQ-001", values, &[long])
+    });
+    let (c, f) = w.frame(Net::A, long);
+    let n = details::frame_bytes(w.run(), c, f).len();
+    assert!(
+        n > 400,
+        "a frame longer than the dump's first height: {n} B"
+    );
+    select(&mut w, long);
+    let offset = format!(
+        "{:04x}",
+        (n - 1) / details::HEX_PER_LINE * details::HEX_PER_LINE
+    );
+    let (at, clip) = offset_at(&w, &offset).expect("the dump line of the SN");
+    assert!(
+        clip.y_range().contains(at.top()) && clip.y_range().contains(at.bottom()),
+        "{offset} at {at:?}, shown in {clip:?}"
+    );
+    assert!(at.bottom() <= SCREEN.y, "{offset} at {at:?}");
 }
 
-/// The scroll to the red field happens once: scrolled away by hand, the column stays; selected
-/// again after no frame was, the frame scrolls to its red field again.
+/// The field tree scrolls to the wrong field of a selected frame, which lies below its first height.
+#[test]
+fn the_field_tree_shows_the_wrong_field_of_a_selected_frame() {
+    let (w, _dir) = with_fault(DEST, WRONG);
+    let row = tree_row(&w, "Destination address");
+    let tree = w.text("Fields").bottom();
+    assert!(
+        row.top() > tree && row.bottom() <= SCREEN.y,
+        "the tree's field shows: {row}, tree from {tree}"
+    );
+}
+
+/// The scroll to the red field happens once: scrolled away by hand, the tree stays; selected again
+/// after no frame was, the frame scrolls to its red field again.
 #[test]
 fn the_scroll_to_the_red_field_comes_once_a_selection() {
-    let mut w = Window::open(|_| Start::default());
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(Some(DEST), f), f);
-    assert!(value_shows(&w, DEST_TEXT));
-    let over = w.text("Frame details").center() + Vec2::new(0.0, 60.0);
+    let (mut w, _dir) = with_fault(DEST, WRONG);
+    let shows = |w: &Window| tree_row(w, "Destination address").bottom() <= SCREEN.y;
+    assert!(shows(&w));
+    let over = w.text("Fields").center() + Vec2::new(0.0, 60.0);
     let wheel = Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: Vec2::new(0.0, 400.0),
@@ -220,119 +241,46 @@ fn the_scroll_to_the_red_field_comes_once_a_selection() {
     for _ in 0..SETTLE {
         w.pass(vec![Event::PointerMoved(over)]);
     }
-    assert!(
-        !value_shows(&w, DEST_TEXT),
-        "the column stays where the user scrolled"
-    );
+    assert!(!shows(&w), "the tree stays where the user scrolled");
     w.app.selected = None;
     settle(&mut w);
-    w.app.selected = Some((0, f));
-    settle(&mut w);
-    assert!(
-        value_shows(&w, DEST_TEXT),
-        "selected again, the frame shows its red field"
-    );
+    select(&mut w, WRONG);
+    assert!(shows(&w), "selected again, the frame shows its red field");
 }
 
-/// A long frame with a wrong SN, its last byte, shows the dump line of that byte.
+/// The longest text of a fault and a long time between the copies go on to the next line in the column
+/// of the values.
 #[test]
-fn the_dump_of_a_long_frame_scrolls_to_its_wrong_byte() {
-    let mut w = Window::open(|_| Start::default());
-    let ch = &w.run().channels[0];
-    let (f, n) = (0..ch.frames.len())
-        .map(|i| (idx32(i), details::frame_bytes(w.run(), 0, idx32(i)).len()))
-        .max_by_key(|&(_, n)| n)
-        .expect("frames");
-    assert!(
-        n > 400,
-        "a frame longer than the dump's first height: {n} B"
-    );
-    show_frame(&mut w, with_warning(Some(WarningKind::SnRestart), f), f);
-    let offset = format!(
-        "{:04x}",
-        (n - 1) / details::HEX_PER_LINE * details::HEX_PER_LINE
-    );
-    let (at, clip) = offset_at(&w, &offset).expect("the dump line of the SN");
-    assert!(
-        clip.contains_rect(at),
-        "{offset} at {at:?}, shown in {clip:?}"
-    );
-    assert!(at.bottom() <= SCREEN.y, "{offset} at {at:?}");
-}
-
-/// The longest texts of the frame checks stay on one line in the column of the details panel.
-#[test]
-fn the_longest_frame_check_texts_fit_the_details_column() {
-    let mut w = Window::open(|_| Start::default());
-    let (path, mut run) = sabre();
-    let f = vl_frames(&run, 17)[0];
-    let frame = &mut run.channels[0].frames[f as usize];
-    frame.captured = 1514;
-    frame.udp = Some((65_535, 65_535));
-    for kind in [
-        WarningKind::FrameLong { lmax: 1518 },
-        WarningKind::SourceMac {
-            mac: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-        },
-        WarningKind::IpChecksum {
-            found: 0xffff,
-            expected: 0xfffe,
-        },
-        WarningKind::IpLength {
-            total: 65_535,
-            room: 1499,
-        },
-        WarningKind::IpDestination {
-            addr: [255, 255, 255, 255],
-        },
-        WarningKind::UdpPorts,
-    ] {
-        run.warnings.push(Warning::at(kind, Net::A, 0, 0, Some(f)));
-    }
-    let fields = details::fields(&run, 0, f);
-    w.app.show(Doc::new(&path, run));
-    w.app.selected = Some((0, f));
-    w.app.details_open = true;
-    w.pass(vec![]);
-    w.pass(vec![]);
+fn long_values_stay_in_the_details_column() {
+    let (mut w, _dir) = opened_as(|dir| {
+        let values = "other=1 distance=127999999 least=128000000";
+        let recording = states::with_fault(dir, "TIME-021", values, &[WRONG]);
+        let path = dir.join("tx-100-AB.result.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let far = |line: &str| match line.split(' ').collect::<Vec<_>>()[..] {
+            ["pair", a, b, ..] => format!("pair {a} {b} -999999999 -99803500\n"),
+            _ => format!("{line}\n"),
+        };
+        std::fs::write(&path, text.lines().map(far).collect::<String>()).unwrap();
+        recording
+    });
+    select(&mut w, WRONG);
+    let (c, i) = w.frame(Net::A, WRONG);
+    let fields = details::fields(&w.doc().run, &w.doc().results, c, i);
     let column = w.text(fields[0].key).left();
-    let red = fields.iter().filter(|d| d.tone == details::Tone::Red);
-    assert_eq!(red.clone().count(), 6, "{fields:?}");
-    for d in red {
+    let long = ["Fault", "A/B skew"].map(|key| fields.iter().find(|d| d.key == key).unwrap());
+    assert!(long[0].value.len() > 150, "{:?}", long[0]);
+    for d in long {
         let value = w.text(&d.value);
-        assert!(
-            value.right() <= column + 400.0,
-            "{:?} is cut off: {value}",
-            d.value
-        );
-        assert!(value.height() < 20.0, "{:?} on one line: {value}", d.value);
+        assert!(value.right() <= column + 400.0, "{d:?} is cut off: {value}");
     }
-}
-
-/// A frame selected with a field a frame check found wrong scrolls the details column so that
-/// field shows, at the panel's first height.
-#[test]
-fn the_details_column_shows_the_wrong_field_of_a_selected_frame() {
-    let mut w = Window::open(|_| Start::default());
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(Some(DEST), f), f);
-    assert!(value_shows(&w, DEST_TEXT), "the field shows");
-    // the field tree scrolls to its wrong field too, which lies below its first height
-    let row = tree_row(&w, "Destination address");
-    let tree = w.text("Fields").bottom();
-    assert!(
-        row.top() > tree && row.bottom() <= SCREEN.y,
-        "the tree's field shows: {row}, tree from {tree}"
-    );
 }
 
 /// A frame selected with its wrong field in a group the user closed opens that group and shows
 /// the field's row.
 #[test]
 fn the_field_tree_opens_the_closed_group_of_the_wrong_field() {
-    let mut w = Window::open(|_| Start::default());
-    let (f, clean) = (vl_frames(w.run(), 17)[0], vl_frames(w.run(), 17)[1]);
-    show_frame(&mut w, with_warning(Some(DEST), f), clean);
+    let (mut w, _dir) = with_fault(DEST, CLEAN);
     // a group's toggle is the first thing on its header row, at the tree's left edge; the
     // Ethernet group is closed first, so that the IPv4 header shows in the short panel
     for group in ["Ethernet", "IPv4"] {
@@ -346,8 +294,7 @@ fn the_field_tree_opens_the_closed_group_of_the_wrong_field() {
         tree_row_shown(&w, "Destination address").is_none(),
         "the IPv4 group is closed"
     );
-    w.app.selected = Some((0, f));
-    settle(&mut w);
+    select(&mut w, WRONG);
     let row = tree_row_shown(&w, "Destination address").expect("the IPv4 group opened");
     let tree = w.text("Fields").bottom();
     assert!(
@@ -371,38 +318,35 @@ fn tree_row_shown(w: &Window, name: &str) -> Option<Rect> {
     })
 }
 
-/// The wrong field's value and its rows in the field tree are filled labels drawn as a red frame
-/// (its ground, its text); a frame without a warning shows its fields as before, plain.
+/// The fault and the rows of its fields in the field tree are filled labels drawn as a red frame
+/// (its ground, its text); a frame without a fault shows its fields plain.
 #[test]
 fn the_wrong_field_is_a_filled_red_label_and_a_clean_frame_has_none() {
     let (ground, text) = (pal::RED_DARK, pal::RED_TEXT);
-    let mut w = Window::open(|_| Start::default());
-    let (f, clean) = (vl_frames(w.run(), 17)[0], vl_frames(w.run(), 17)[1]);
-    let opened = with_warning(Some(WarningKind::UdpPorts), f);
-    let fields = details::fields(&opened.1, 0, f);
-    let plain = details::fields(&opened.1, 0, clean);
-    show_frame(&mut w, opened, f);
+    let (mut w, _dir) = with_fault(LENGTH, WRONG);
+    let of = |frame| {
+        let (c, i) = w.frame(Net::A, frame);
+        details::fields(&w.doc().run, &w.doc().results, c, i)
+    };
+    let (fields, plain) = (of(WRONG), of(CLEAN));
     let value = &fields
         .iter()
         .find(|d| d.tone == details::Tone::Red)
-        .expect("the wrong field")
+        .expect("the fault")
         .value;
     assert_eq!(w.ground_of(w.text(value)), Some(ground), "{value:?}");
     assert_eq!(w.text_colour(value), Some(text), "{value:?}");
-    for name in ["Source port", "Destination port"] {
-        assert_eq!(w.ground_of(tree_row(&w, name)), Some(ground), "{name}");
-        assert_eq!(w.text_colour(name), Some(text), "{name}");
-    }
-    assert_ne!(w.ground_of(tree_row(&w, "Length")), Some(ground));
+    assert_eq!(w.ground_of(tree_row(&w, "Length")), Some(ground));
+    assert_eq!(w.text_colour("Length"), Some(text));
+    assert_ne!(w.ground_of(tree_row(&w, "Destination port")), Some(ground));
 
-    w.app.selected = Some((0, clean));
-    settle(&mut w);
+    select(&mut w, CLEAN);
     let top = w.text("Frame details").bottom();
     let red = w
         .painted()
         .into_iter()
         .any(|s| matches!(s, egui::Shape::Rect(x) if x.fill == ground && x.rect.top() > top));
-    assert!(!red, "no red label on a frame without a warning");
+    assert!(!red, "no red label on a frame without a fault");
     // the column keeps the earlier frame's scroll: the values in view are checked, those long
     // enough not to start another text on the screen
     let mut shown = 0;
@@ -417,10 +361,8 @@ fn the_wrong_field_is_a_filled_red_label_and_a_clean_frame_has_none() {
         }
     }
     assert!(shown >= 3, "{shown} values in view");
-    for name in ["Source port", "Destination port"] {
-        assert_ne!(w.ground_of(tree_row(&w, name)), Some(ground), "{name}");
-        assert_ne!(w.text_colour(name), Some(text), "{name}");
-    }
+    assert_ne!(w.ground_of(tree_row(&w, "Length")), Some(ground));
+    assert_ne!(w.text_colour("Length"), Some(text));
 }
 
 /// The least window.
@@ -432,8 +374,13 @@ const LEAST_PANEL: f32 = 120.0;
 fn panel_in(size: Vec2) -> Window {
     let mut w = Window::open(|_| Start::default());
     w.screen = size;
-    let f = vl_frames(w.run(), 17)[0];
-    show_frame(&mut w, with_warning(None, f), f);
+    w.app.selected = Some((0, vl_frames(w.run(), 17)[0]));
+    w.app.details_open = true;
+    w.app.set_view(ViewWindow {
+        v0_ns: 0,
+        span_ns: 20_000_000,
+    });
+    settle(&mut w);
     w
 }
 
@@ -534,12 +481,17 @@ fn the_panel_in_the_least_window_leaves_the_overview_and_the_legend() {
     }
 }
 
-/// With the summary open in the least window the panel gets lower than its least height, dragged or
+/// With a long summary open in the least window the panel gets lower than its least height, dragged or
 /// not: the overview and the legend above it and its title row with × stay whole.
 #[test]
 fn the_panel_under_the_summary_in_the_least_window_keeps_its_title_row() {
     let mut w = panel_in(LEAST);
     w.app.summary_open = true;
+    let summary = &mut w.app.doc.as_mut().expect("a run").summary;
+    summary.push(summary::Item {
+        key: "Note".to_owned(),
+        value: "a note of many words ".repeat(12),
+    });
     settle(&mut w);
     let window = Rect::from_min_size(Pos2::ZERO, LEAST);
     for case in ["at first", "dragged up"] {

@@ -28,6 +28,9 @@ pub(crate) struct Extent {
 pub(crate) struct Delays {
     /// Those of all ES frames.
     pub network: Extent,
+    /// The smallest one, in ns times the denominator of the slope and without the offset of the
+    /// map, which makes it 0.
+    least_ns_q: i128,
     /// Per VL record those of the ES frames on its entries, whatever VL they carry; a VL without
     /// such a frame is not in it.
     pub vls: BTreeMap<usize, Extent>,
@@ -51,10 +54,21 @@ impl Delays {
         let extents = vls
             .into_iter()
             .map(|(vl, ends)| Some((vl, ends.extent(slope)?)));
+        let network = network?;
         Some(Delays {
-            network: network?.extent(slope)?,
+            network: network.extent(slope)?,
+            least_ns_q: network.least_ns_q,
             vls: extents.collect::<Option<_>>()?,
         })
+    }
+
+    /// The delay of `frame`, one of these, in whole ns, rounded up; `slope` is the one they were
+    /// made with.
+    ///
+    /// Implements: TOR-TXCAP-139
+    pub(super) fn delay_ns(&self, frame: &PlacedFrame, slope: Slope) -> Option<i128> {
+        let width = slope.delay(frame.point())?.checked_sub(self.least_ns_q)?;
+        Some(Spread { width, q: slope.q }.ceil_ns())
     }
 }
 

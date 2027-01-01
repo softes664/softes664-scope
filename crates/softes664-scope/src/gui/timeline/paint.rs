@@ -1,31 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The painting of the timeline: frame boxes, slot markers with the
-//! window of the allowed jitter, edge SNs, the
-//! outlines of search matches, the axis, the markers with their handles, the scrollbar and the
-//! channel caret.
+//! The painting of the timeline: frame boxes, slot markers, edge SNs, the outlines of search
+//! matches, the axis, the markers with their handles, the scrollbar and the channel caret.
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
-use scope_core::model::{Channel, Slot};
+use scope_core::layer::Due;
+use scope_core::model::Channel;
 use scope_core::view::{ViewWindow, density, last_before_view, visible_range};
 
-use super::ends::clear_of;
 use super::{
-    Area, BOX_H, BoxGeom, ChannelIndex, DENSE_PX_PER_FRAME, Look, RowIndex, box_geom, edge_label,
-    frame_labels, outline_of, pick_label,
+    BOX_H, BoxGeom, ChannelIndex, DENSE_PX_PER_FRAME, Look, RowIndex, box_geom, edge_label,
+    frame_labels, outline_of, pick_label, silhouettes::firsts,
 };
 use crate::gui::axis;
 use crate::gui::markers::Edge;
 use crate::gui::palette as pal;
 
-mod ends;
+mod losses;
+mod silhouettes;
 
-pub use ends::{dashed_border, paint_area_borders, paint_areas, paint_hatched};
+pub use losses::{paint_hatched, paint_loss_borders, paint_loss_words, paint_losses};
+pub use silhouettes::{dashed_border, paint_silhouettes};
 
-/// Band of the allowed jitter after a slot in a VL row: top and bottom from the row top, px.
-const BAND_TOP: f32 = 20.0;
-const BAND_BOTTOM: f32 = 56.0;
 /// Slot marker in a VL row: triangle half width, its top and tip from the row top, and the
 /// bottom of the dashed line under it, px.
 const SLOT_HALF_W: f32 = 5.0;
@@ -131,12 +128,7 @@ pub fn paint_frames(
     let y = box_top..=box_top + BOX_H;
     if r.len() as f32 > w / DENSE_PX_PER_FRAME {
         for cell in density(&row.starts, r, p.view, w) {
-            let look = row.look_of(cell.frames.clone());
-            let dark = if look == Look::AtEnd {
-                pal::AT_END_BAR
-            } else {
-                look.colours().1
-            };
+            let dark = row.look_of(cell.frames.clone()).colours().1;
             let x = p.tl.left() + cell.col as f32;
             p.painter
                 .rect_filled(Rect::from_x_y_ranges(x..=x + 1.0, y.clone()), 0.0, dark);
@@ -154,8 +146,6 @@ pub fn paint_frames(
         }
         paint_box(p.painter, &g, look, box_top);
         if let Some(colour) = outline_of(f) {
-            // a 1 px outline marks a frame that could not be parsed (its label is `?`) or one
-            // sent by the capturing host
             p.painter.rect_stroke(
                 Rect::from_x_y_ranges(g.pre.0..=g.end(), y.clone()),
                 0.0,
@@ -184,8 +174,7 @@ pub fn paint_frames(
     }
 }
 
-/// The parts `g` of a frame's box of look `look`, its top at `box_top`; one at an end of the
-/// capture with its dashed border.
+/// The parts `g` of a frame's box of look `look`, its top at `box_top`.
 fn paint_box(painter: &Painter, g: &BoxGeom, look: Look, box_top: f32) {
     let y = box_top..=box_top + BOX_H;
     let (light, dark, _) = look.colours();
@@ -197,12 +186,8 @@ fn paint_box(painter: &Painter, g: &BoxGeom, look: Look, box_top: f32) {
     part(g.pre, light);
     part(g.data, dark);
     part(g.fcs, light);
-    let at_end = look == Look::AtEnd;
-    if at_end {
-        ends::paint_dashed(painter, g, box_top);
-    }
     if let Some((x0, x1)) = g.ifg {
-        let s = Stroke::new(1.0, if at_end { pal::AT_END_BORDER } else { light });
+        let s = Stroke::new(1.0, light);
         let (t, b) = (box_top + 0.5, box_top + BOX_H - 0.5);
         let path = [
             Pos2::new(x0, t),
@@ -240,7 +225,7 @@ pub fn paint_match_frames(
 }
 
 /// A 1 px outline around the marker of the slot at `t_ns` in a VL row whose top is `top` px:
-/// a search match on an empty slot.
+/// the place of a fault at an entry.
 pub fn paint_match_slot(p: &Canvas<'_>, t_ns: i64, top: f32) {
     let x = p.x(t_ns);
     p.painter.rect_stroke(
@@ -254,101 +239,44 @@ pub fn paint_match_slot(p: &Canvas<'_>, t_ns: i64, top: f32) {
     );
 }
 
-/// Slot markers and the windows of the allowed jitter of a VL row whose top is `top` px; the
-/// windows end at the channel's `areas`, where no frame is to be judged by them.
-pub fn paint_slots(
-    p: &Canvas<'_>,
-    ch: &Channel,
-    ci: &ChannelIndex,
-    areas: &[Area],
-    vl: usize,
-    top: f32,
-) {
-    let slots = &ch.vls[vl].slots;
-    let allowed = ci.allowed_ns.unwrap_or(0);
-    let end = p.view.v0_ns + p.view.span_ns;
-    let lo = slots.partition_point(|s| s.t_ns + allowed < p.view.v0_ns);
-    let hi = slots.partition_point(|s| s.t_ns <= end);
-    if lo >= hi {
-        return;
-    }
-    let band_px = p.view.x_of(p.view.v0_ns + allowed, p.tl.width());
-    // the bands first, markers over them
-    if band_px >= 1.0 {
-        let clear = clear_of(areas, p.tl.width());
-        let (from, to) = (p.tl.left() + clear.start, p.tl.left() + clear.end);
-        let mut last = f32::NEG_INFINITY;
-        for s in slots[lo..hi].iter().filter(|s| !s.outside) {
-            let x = p.x(s.t_ns);
-            if x < last + 1.0 {
-                continue;
-            }
-            last = x;
-            let (x0, x1) = (x.max(from), (x + band_px).min(to));
-            if x0 >= x1 {
-                continue;
-            }
-            p.painter.rect_filled(
-                Rect::from_x_y_ranges(x0..=x1, top + BAND_TOP..=top + BAND_BOTTOM),
-                0.0,
-                pal::JITTER_BAND,
-            );
-        }
-    }
-    for (x, missing) in slot_marks(&slots[lo..hi], |t| p.x(t)) {
-        let c = if missing {
-            pal::SLOT_MISSING
-        } else {
-            pal::SLOT
-        };
-        p.painter.add(Shape::convex_polygon(
-            vec![
-                Pos2::new(x - SLOT_HALF_W, top + SLOT_TOP),
-                Pos2::new(x + SLOT_HALF_W, top + SLOT_TOP),
-                Pos2::new(x, top + SLOT_TIP),
-            ],
-            c,
-            Stroke::NONE,
-        ));
+/// The markers of `slots`, those of a VL row whose top is `top` px.
+pub fn paint_slots(p: &Canvas<'_>, slots: &[Due], top: f32) {
+    let w = p.tl.width();
+    for x in slot_marks(slots, p.view, w).map(|x| p.tl.left() + x) {
+        let y = top + SLOT_TOP..=top + SLOT_TIP;
+        let mark = Rect::from_x_y_ranges(x - SLOT_HALF_W..=x + SLOT_HALF_W, y);
+        p.painter.add(slot_shape(mark));
         p.painter.extend(Shape::dashed_line(
             &[
                 Pos2::new(x, top + SLOT_TIP),
                 Pos2::new(x, top + SLOT_LINE_BOTTOM),
             ],
-            Stroke::new(1.0, c),
+            Stroke::new(1.0, pal::SLOT),
             3.0,
             3.0,
         ));
     }
 }
 
-/// Slot markers to draw for `slots` (in time order) at `x(t_ns)` px: one per pixel column, the
-/// column's first slot, missing (`true`) when any slot of the column is missing (then at the
-/// first missing slot). The count is bounded by the columns spanned, not by the slots.
-pub(super) fn slot_marks(slots: &[Slot], x: impl Fn(i64) -> f32) -> Vec<(f32, bool)> {
-    let mut out: Vec<(f32, bool)> = Vec::new();
-    let mut col = f32::NAN;
-    for s in slots.iter().filter(|s| !s.outside) {
-        let xs = x(s.t_ns);
-        let missing = s.frame.is_none();
-        let c = xs.floor();
-        #[expect(
-            clippy::float_cmp,
-            reason = "both sides are floor() of pixel positions, equal exactly when in one column"
-        )]
-        if c == col {
-            if let Some(last) = out.last_mut()
-                && missing
-                && !last.1
-            {
-                *last = (xs, true);
-            }
-            continue;
-        }
-        col = c;
-        out.push((xs, missing));
-    }
-    out
+/// The marker of a slot in `r`: a triangle that points down.
+pub fn slot_shape(r: Rect) -> Shape {
+    let tip = Pos2::new(r.center().x, r.bottom());
+    let corners = vec![r.left_top(), r.right_top(), tip];
+    Shape::convex_polygon(corners, pal::SLOT, Stroke::NONE)
+}
+
+/// Where the markers of `slots` (in time order) are in a `view` drawn `width_px` wide, px from the
+/// timeline's left edge: one per pixel column, for the first slot in it. One beside the view counts too
+/// when a part of its marker is seen.
+pub(super) fn slot_marks(
+    slots: &[Due],
+    view: ViewWindow,
+    width_px: f32,
+) -> impl Iterator<Item = f32> {
+    let x = move |s: &Due| view.x_of(s.t_ns, width_px);
+    let from = slots.partition_point(|s| x(s) <= -SLOT_HALF_W);
+    let to = slots.partition_point(|s| x(s) < width_px + SLOT_HALF_W);
+    firsts(&slots[from..to.max(from)], x).map(x)
 }
 
 /// The SN of the last frame before the view at the left edge of a VL row.

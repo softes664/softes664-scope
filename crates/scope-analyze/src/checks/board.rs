@@ -5,7 +5,7 @@
 //! each with its VL record (TOR-TXCAP-031). The capture has one receive queue, so the order of its
 //! records is that on the wire, while two stamps may be swapped within their accuracy.
 //!
-//! [`select`] builds the [`Board`] once per run ([`Inputs::new`](super::Inputs::new)).
+//! [`select`] builds the [`Board`] once per run, before its limits.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use scope_decode::bytes::be16;
 use scope_decode::frame::{
     DST_CONSTANT, DST_VL_ID, ETH_SRC, ETH_TYPE, ETHERTYPE_IPV4, SRC_MAC_CONST,
 };
-use scope_decode::table::Table;
+use scope_decode::table::{Table, VlDef};
 
 use crate::cli::Net;
 use crate::out::Place;
@@ -42,10 +42,23 @@ impl Board<'_> {
     }
 }
 
-/// The destination MACs of the transmit VLs of a network: the table's constant, then the `vl_id`,
-/// most significant byte first.
+impl<'a> Board<'a> {
+    /// The board frames of each VL that has one, by the index of its record, in file order.
+    pub(super) fn by_vl(&self) -> BTreeMap<usize, Vec<&BoardFrame<'a>>> {
+        let mut of_vls: BTreeMap<usize, Vec<&BoardFrame<'a>>> = BTreeMap::new();
+        for frame in &self.frames {
+            if let Some(vl) = frame.vl {
+                of_vls.entry(vl).or_default().push(frame);
+            }
+        }
+        of_vls
+    }
+}
+
+/// The destination MACs of some VLs of a table: its constant, then the `vl_id`, most significant
+/// byte first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Destinations {
+pub(crate) struct Destinations {
     /// The table's constant.
     mac_const: [u8; 4],
     /// The index of the VL record of each `vl_id`.
@@ -53,20 +66,20 @@ struct Destinations {
 }
 
 impl Destinations {
-    /// Those of `table`, whose `vl_id`s differ (TOR-TXCAP-096), on network `net`.
-    fn of(table: &Table, net: Net) -> Destinations {
-        let transmit = table.vls.iter().enumerate();
+    /// Those of the VLs of `table`, whose `vl_id`s differ (TOR-TXCAP-096), that are `wanted`.
+    pub(crate) fn of(table: &Table, wanted: impl Fn(&VlDef) -> bool) -> Destinations {
+        let vls = table.vls.iter().enumerate();
         Destinations {
             mac_const: table.mac_const,
-            vls: transmit
-                .filter(|(_, v)| v.transmits_on(net.bit()))
+            vls: vls
+                .filter(|(_, v)| wanted(v))
                 .map(|(i, v)| (v.vl_id, i))
                 .collect(),
         }
     }
 
     /// The VL record whose destination MAC frame `data` begins with.
-    fn vl(&self, data: &[u8]) -> Option<usize> {
+    pub(crate) fn vl(&self, data: &[u8]) -> Option<usize> {
         if data.get(DST_CONSTANT)? != self.mac_const {
             return None;
         }
@@ -105,7 +118,7 @@ pub struct BoardFrame<'a> {
 #[must_use]
 pub fn select<'a>(table: &Table, capture: &Capture<'a>, net: Net) -> Board<'a> {
     let own = Net::ALL.map(|n| (n, source(table.user_id, n)));
-    let destinations = Destinations::of(table, net);
+    let destinations = Destinations::of(table, |v| v.transmits_on(net.bit()));
     let mut frames = Vec::new();
     for record in &capture.records {
         let src = record.data.get(ETH_SRC);

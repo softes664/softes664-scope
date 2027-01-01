@@ -31,8 +31,14 @@ pub const TFTP_PORT: u16 = 69;
 /// TFTP opcodes of the requests that open a transfer.
 pub(crate) const TFTP_RRQ: u16 = 1;
 pub(crate) const TFTP_WRQ: u16 = 2;
-/// First byte of a multicast VL destination MAC (`03:00:00:00`), used without a table.
-pub const VL_MAC_FIRST: u8 = 0x03;
+/// Bits of the first byte of the destination MAC that are set in every VL address: group and locally
+/// administered (ARINC 664 P7-1, 3.2.5.1, page 17, Figure 3-10).
+const VL_MAC_BITS: u8 = 0x03;
+/// First byte of the usual VL address, `03:00:00:00`: with it a frame that is not IPv4 is a VL frame
+/// that cannot be parsed.
+const VL_MAC_FIRST: u8 = 0x03;
+/// The broadcast address: it has [`VL_MAC_BITS`] set and is no VL address.
+const BROADCAST: [u8; 6] = [0xff; 6];
 /// Place in a frame of the last byte of the source MAC, which names the network.
 pub const SRC_NET_AT: usize = SRC_INTERFACE_ID.start;
 /// Last byte of the source MAC on network A.
@@ -47,6 +53,12 @@ pub enum Net {
     A,
     /// Network B.
     B,
+}
+
+/// The name of a network to show: `A`/`B`, `unknown` without one.
+#[must_use]
+pub fn net_name(net: Option<Net>) -> &'static str {
+    net.map_or("unknown", Net::name)
 }
 
 impl Net {
@@ -74,9 +86,6 @@ impl Net {
 pub enum Unparsed {
     /// Shorter than [`MIN_FRAME`].
     Short,
-    /// Destination MAC does not start with the table's MAC constant (or with `0x03` without
-    /// a table).
-    MacConstant,
     /// Ethertype is not IPv4, or the IP version is not 4.
     NotIpv4,
     /// IP protocol is not UDP.
@@ -137,10 +146,8 @@ pub enum FrameKind {
     Other(Proto),
 }
 
-/// One captured frame with its header fields. Fields that belong to the schedule match
-/// (`slot`, `late_ns`, `twin`) are filled later by the fit, `copy_skew_ns` by the run model;
-/// `frag_k`/`frag_n` by [`number_fragments`]; `wire_ns` by the caller that knows the speed
-/// ([`crate::wire::wire_ns`]).
+/// One captured frame with its header fields; `frag_k`/`frag_n` are filled by [`number_fragments`],
+/// `wire_ns` by the caller that knows the speed ([`crate::wire::wire_ns`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     /// Time of the preamble start, ns (the capture stamp until the model rebases it).
@@ -155,8 +162,7 @@ pub struct Frame {
     pub kind: FrameKind,
     /// Network from the source MAC, else the interface network; `None` when unparsed for it.
     pub net: Option<Net>,
-    /// The network came from the interface, not from the source MAC (the run gets one
-    /// `NetworkFromInterface` warning).
+    /// The network came from the interface, not from the source MAC.
     pub net_from_iface: bool,
     /// VL number: the last two bytes of the destination MAC.
     pub vl: u16,
@@ -175,34 +181,11 @@ pub struct Frame {
     /// UDP (source, destination) ports, from the fragment with offset 0, read after the IPv4
     /// header and its options ([`scope_decode::frame::Ipv4::header_len`]).
     pub udp: Option<(u16, u16)>,
-    /// (VL row, slot index) of the matched slot.
-    pub slot: Option<(u16, u32)>,
-    /// Lateness against the slot, ns; negative for a frame sent before it.
-    pub late_ns: Option<i64>,
-    /// Index of the frame of the same schedule position on the other network.
-    pub twin: Option<u32>,
-    /// Time of the B copy minus the A copy, ns, the same value in both; `None` when not measured
-    /// ([`crate::model::CopySkew`]) or when the frame has no copy.
-    pub copy_skew_ns: Option<i64>,
     /// Source MAC is the capturing port's MAC ([`mark_host`]): sent by the host, whose stamps
     /// may come from another clock.
     pub from_host: bool,
-}
-
-impl Frame {
-    /// Lateness above `allowed_ns`, the allowed jitter of its channel's network
-    /// ([`crate::model::Run::allowed_jitter_ns`]); false without either.
-    #[must_use]
-    pub fn is_late(&self, allowed_ns: Option<i64>) -> bool {
-        matches!((self.late_ns, allowed_ns), (Some(late), Some(allowed)) if late > allowed)
-    }
-
-    /// Whether its source MAC names the other network than `net`, its port's (a network taken
-    /// from the interface names none); the model's `NetworksMixed` warning counts these frames.
-    #[must_use]
-    pub fn names_other_net(&self, net: Net) -> bool {
-        !self.net_from_iface && self.net.is_some_and(|n| n != net)
-    }
+    /// Number of the frame in its file, from 1 (0 until the model sets it).
+    pub record: u32,
 }
 
 /// A VL number in decimal, as shown in the text: `VL 17`.
@@ -213,17 +196,12 @@ pub fn fmt_vl(vl: u16) -> String {
 
 /// Parses one captured frame stamped `stamp_ns`.
 ///
-/// VL: bytes 4..6 of the destination MAC when bytes 0..4 equal `mac_const`; without a table
-/// (`mac_const` None) when byte 0 is `0x03`. Network from the last source MAC byte (`0x20` A,
-/// `0x40` B), else `iface_net` with `net_from_iface` set. Other frames get [`FrameKind::Other`]
-/// and no network (the channel's applies).
+/// VL: bytes 4..6 of the destination MAC of an IPv4 frame to a group, locally administered address
+/// but the broadcast one; no table is asked. Network from the last source MAC byte (`0x20` A, `0x40` B),
+/// else `iface_net` with `net_from_iface` set. A frame that is not IPv4 and whose destination begins
+/// with `03` is unparsed. Other frames get [`FrameKind::Other`] and no network (the channel's applies).
 #[must_use]
-pub fn parse(
-    bytes: &[u8],
-    stamp_ns: i64,
-    iface_net: Option<Net>,
-    mac_const: Option<[u8; 4]>,
-) -> Frame {
+pub fn parse(bytes: &[u8], stamp_ns: i64, iface_net: Option<Net>) -> Frame {
     let captured = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
     let mut f = Frame {
         t_ns: stamp_ns,
@@ -241,13 +219,10 @@ pub fn parse(
         frag_k: 0,
         frag_n: 0,
         udp: None,
-        slot: None,
-        late_ns: None,
-        twin: None,
-        copy_skew_ns: None,
         from_host: false,
+        record: 0,
     };
-    match parse_fields(bytes, iface_net, mac_const, &mut f) {
+    match parse_fields(bytes, iface_net, &mut f) {
         Ok(()) => f,
         Err(reason) => Frame {
             kind: FrameKind::Unparsed(reason),
@@ -256,26 +231,12 @@ pub fn parse(
     }
 }
 
-fn parse_fields(
-    b: &[u8],
-    iface_net: Option<Net>,
-    mac_const: Option<[u8; 4]>,
-    f: &mut Frame,
-) -> Result<(), Unparsed> {
+fn parse_fields(b: &[u8], iface_net: Option<Net>, f: &mut Frame) -> Result<(), Unparsed> {
     let d = decode(b);
     let eth = d.eth.ok_or(Unparsed::Short)?;
-    let is_vl = match mac_const {
-        Some(mc) => eth.dst.starts_with(&mc),
-        None => eth.dst[0] == VL_MAC_FIRST,
-    };
-    if !is_vl {
-        // malformed VL: IPv4 to a group address with the VL bits (both set) that is not the
-        // broadcast address; any other destination is traffic of another kind
-        let vl_bits = eth.dst[0] & 0x03 == 0x03;
-        let broadcast = eth.dst == [0xff; 6];
-        if vl_bits && !broadcast && eth.ethertype == ETHERTYPE_IPV4 {
-            return Err(Unparsed::MacConstant);
-        }
+    let vl_address = eth.dst[0] & VL_MAC_BITS == VL_MAC_BITS && eth.dst != BROADCAST;
+    // IPv6 multicast (33:33) has the bits too, so the EtherType counts
+    if !vl_address || (eth.ethertype != ETHERTYPE_IPV4 && eth.dst[0] != VL_MAC_FIRST) {
         f.kind = FrameKind::Other(classify_other(&d, f));
         return Ok(());
     }
@@ -395,28 +356,23 @@ pub fn mark_tftp(frames: &mut [Frame], data: &[u8]) {
 }
 
 /// Numbers the fragments of the messages in `frames` (one channel, in capture order), as
-/// `capture.reassemble()`: per VL, offset 0 opens a new message and MF clear closes it.
+/// `capture.reassemble()`: per VL, offset 0 or another IPv4 identification opens a new message and MF
+/// clear closes it.
 ///
-/// Returns the index of the first frame of each incomplete message (one per
-/// `IncompleteMessage` warning): a message broken by a new offset 0, left open at the end, or
-/// a tail whose offset-0 fragment is not in the capture. Unparsed frames are skipped.
-pub fn number_fragments(frames: &mut [Frame]) -> Vec<u32> {
+/// A message broken by a new one, left open at the end, or whose offset-0 fragment is not in the
+/// capture counts the fragments it has. Unparsed frames are skipped.
+pub fn number_fragments(frames: &mut [Frame]) {
     // per VL: frame indices of the open message
     let mut open: HashMap<u16, Vec<usize>> = HashMap::new();
-    let mut incomplete = Vec::new();
     let mut messages: Vec<Vec<usize>> = Vec::new();
     for (i, f) in frames.iter().enumerate() {
         if f.kind != FrameKind::Data {
             continue;
         }
-        if f.frag_off == 0 {
-            if let Some(cut) = open.remove(&f.vl) {
-                incomplete.push(cut[0]);
-                messages.push(cut);
-            }
-        } else if !open.contains_key(&f.vl) {
-            // tail of a message whose first fragment is not in the capture
-            incomplete.push(i);
+        let id_of = |m: &Vec<usize>| m.first().map(|&i| frames[i].ip_id);
+        let is_new = f.frag_off == 0 || open.get(&f.vl).and_then(id_of) != Some(f.ip_id);
+        if is_new && let Some(cut) = open.remove(&f.vl) {
+            messages.push(cut);
         }
         let m = open.entry(f.vl).or_default();
         m.push(i);
@@ -426,12 +382,7 @@ pub fn number_fragments(frames: &mut [Frame]) -> Vec<u32> {
             messages.push(done);
         }
     }
-    let mut left: Vec<Vec<usize>> = open.into_values().collect();
-    left.sort_by_key(|m| m[0]);
-    for m in left {
-        incomplete.push(m[0]);
-        messages.push(m);
-    }
+    messages.extend(open.into_values());
     for m in messages {
         let n = u8::try_from(m.len()).unwrap_or(u8::MAX);
         for (k, &i) in m.iter().enumerate() {
@@ -439,13 +390,6 @@ pub fn number_fragments(frames: &mut [Frame]) -> Vec<u32> {
             frames[i].frag_n = n;
         }
     }
-    // a headless tail that stays open is reported once, not again when cut or left open
-    incomplete.sort_unstable();
-    incomplete.dedup();
-    incomplete
-        .into_iter()
-        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-        .collect()
 }
 
 #[cfg(test)]

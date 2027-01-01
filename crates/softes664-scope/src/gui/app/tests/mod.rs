@@ -9,16 +9,21 @@ use scope_core::model::FrameKind;
 
 use super::*;
 
+mod analyzing;
 mod axis;
 mod bars;
 mod chooser;
 mod controls;
 mod details;
-mod ends;
+mod facts;
 mod find;
+mod idle;
+mod judged;
 mod legend;
+mod link_lost;
 mod loss;
 mod render;
+mod schedule;
 
 /// Size of the headless screen, px.
 const SCREEN: Vec2 = Vec2::new(1440.0, 900.0);
@@ -44,6 +49,8 @@ struct Window {
     tree: Option<egui::accesskit::TreeUpdate>,
     /// What the last pass painted.
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// How long the window waits after the last pass until it draws the next one by itself.
+    wait: std::time::Duration,
     /// Size of the screen, px: [`SCREEN`] unless a test changes it.
     screen: Vec2,
     /// Files dropped on the window in the next pass.
@@ -71,6 +78,7 @@ impl Window {
             time: 0.0,
             tree: None,
             shapes: Vec::new(),
+            wait: std::time::Duration::ZERO,
             screen: SCREEN,
             dropped: Vec::new(),
         };
@@ -105,6 +113,8 @@ impl Window {
         out.textures_delta.clear();
         self.tree = out.platform_output.accesskit_update;
         self.shapes = out.shapes;
+        let root = &out.viewport_output[&egui::ViewportId::ROOT];
+        self.wait = root.repaint_delay;
     }
 
     /// A press of `key` with `modifiers`, and its release.
@@ -207,6 +217,14 @@ impl Window {
                 let own = own.filter(|c| *c != Color32::PLACEHOLDER);
                 Some(t.override_text_color.or(own).unwrap_or(t.fallback_color))
             }
+            _ => None,
+        })
+    }
+
+    /// Where the text `text` is painted in the last pass, by no widget.
+    fn painted_text(&self, text: &str) -> Option<Rect> {
+        self.painted().into_iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
             _ => None,
         })
     }
@@ -368,18 +386,11 @@ fn summary_items_of_two_networks_wrap_whole() {
     let mut w = Window::open(|_| Start::default());
     let (path, mut run) = sabre();
     let mut b = run.channels[0].clone();
-    b.net = scope_core::model::Net::B;
+    b.net = Some(scope_core::model::Net::B);
     run.channels.push(b);
-    run.copy_skew = scope_core::model::CopySkew::Measured {
-        channels: [0, 1],
-        error_ns: 400,
-        pairs: 2240,
-        max_ns: Some(803_500),
-    };
     w.app.show(Doc::new(&path, run));
     w.app.summary_open = true;
     let mut items = w.app.doc.as_ref().expect("a run").summary.clone();
-    assert!(items.iter().any(|i| i.key == "A/B skew"));
     // the note may be longer than a line
     items.retain(|i| i.key != "Note");
     for width in [1440.0, 1100.0] {
@@ -396,49 +407,6 @@ fn summary_items_of_two_networks_wrap_whole() {
         tops.dedup();
         let lines = if width > 1200.0 { 2 } else { 3 };
         assert!(tops.len() <= lines, "keys at {tops:?}");
-    }
-}
-
-/// The longest texts of the A/B skew go on to the next line in the column of the details panel.
-#[test]
-fn long_skew_texts_stay_in_the_details_column() {
-    let mut w = Window::open(|_| Start::default());
-    let (path, mut run) = sabre();
-    let f = vl_frames(&run, 17)[0];
-    let mut b = run.channels[0].clone();
-    b.net = scope_core::model::Net::B;
-    b.frames[f as usize].twin = Some(f);
-    run.channels[0].frames[f as usize].twin = Some(f);
-    run.channels[0].twins = Some(1);
-    run.channels.push(b);
-    run.copy_skew = scope_core::model::CopySkew::Measured {
-        channels: [0, 1],
-        error_ns: 400,
-        pairs: 1,
-        max_ns: None,
-    };
-    for skew in [None, Some(-99_803_500)] {
-        run.channels[0].frames[f as usize].copy_skew_ns = skew;
-        let fields = crate::gui::details::fields(&run, 0, f);
-        assert!(
-            skew.is_some()
-                || fields
-                    .iter()
-                    .any(|d| d.value.contains("IPv4 identification"))
-        );
-        let text = &fields.iter().find(|d| d.key == "A/B skew").unwrap().value;
-        w.app.show(Doc::new(&path, run.clone()));
-        w.app.selected = Some((0, f));
-        w.app.details_open = true;
-        w.pass(vec![]);
-        w.pass(vec![]);
-        // the first row's key starts the column
-        let (column, value) = (w.text(fields[0].key).left(), w.text(text));
-        assert!(
-            value.right() <= column + 400.0,
-            "{text:?} is cut off: {value}"
-        );
-        assert!(value.height() < 45.0, "{text:?} in two lines: {value}");
     }
 }
 

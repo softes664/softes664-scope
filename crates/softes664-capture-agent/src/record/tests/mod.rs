@@ -9,8 +9,11 @@ mod bounds;
 mod ends;
 mod file;
 mod frames;
+mod late;
 mod losses;
+mod readings;
 mod reads;
+mod sample;
 mod settled;
 
 use std::cell::{Ref, RefCell};
@@ -22,7 +25,7 @@ use super::*;
 use crate::config::cases::CFG_1;
 use crate::pcapng::walk::{self, Block};
 use crate::request::Mode;
-use crate::sim::{Call, Counts, Event, Host, MS};
+use crate::sim::{BOOT_ID, Call, Counts, Event, Host, MS};
 
 /// A microsecond.
 const US: u64 = 1_000;
@@ -147,6 +150,19 @@ struct Statistics {
     totals: String,
 }
 
+/// A clock block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Clocked {
+    /// The packets that lie before it in the file.
+    behind: usize,
+    /// Its timestamp, the clock of the card.
+    card_ns: u64,
+    /// The clocks of the host before and after.
+    before_ns: u64,
+    after_ns: u64,
+    link_down: bool,
+}
+
 /// A capture in the form of TOR-CAPAG-012; one that ends an abort may lack its last blocks.
 #[derive(Debug)]
 struct Capture {
@@ -155,6 +171,7 @@ struct Capture {
     /// The `opt_comment` of the Interface Description Block.
     set_up: String,
     packets: Vec<Packet>,
+    clocked: Vec<Clocked>,
     statistics: Option<Statistics>,
     /// The bytes behind the last whole block.
     unfinished: usize,
@@ -187,10 +204,21 @@ impl Capture {
     fn of(file: &[u8]) -> Capture {
         let whole = whole_bytes(file);
         let mut blocks = walk::walk(&file[..whole]).unwrap();
-        let has_end = blocks.last().is_some_and(|block| block.kind == 5);
+        let is_clocked = |block: &Block| block.kind == 5 && block.codes() == [1];
+        let has_end = blocks
+            .last()
+            .is_some_and(|block| block.kind == 5 && !is_clocked(block));
         let statistics = has_end.then(|| Capture::statistics(&blocks.pop().unwrap()));
         assert!(blocks.len() >= 2, "the first two blocks: {blocks:?}");
-        let packets = blocks.split_off(2);
+        let mut packets = Vec::new();
+        let mut clocked = Vec::new();
+        for block in blocks.split_off(2) {
+            if is_clocked(&block) {
+                clocked.push(Capture::clocked(&block, packets.len()));
+            } else {
+                packets.push(Capture::packet(&block));
+            }
+        }
         let (section, interface) = (&blocks[0], &blocks[1]);
 
         assert_eq!(section.kind, 0x0A0D_0D0A);
@@ -211,12 +239,64 @@ impl Capture {
         assert_eq!(interface.text(15), "8086:1521");
         assert_eq!(interface.options[2].1, [9]);
 
-        Capture {
+        let capture = Capture {
             system: section.text(3),
             set_up: interface.text(1),
-            packets: packets.iter().map(Capture::packet).collect(),
+            packets,
+            clocked,
             statistics,
             unfinished: file.len() - whole,
+        };
+        capture.assert_clocked();
+        capture
+    }
+
+    /// Reads the clock block `block`, behind `behind` packets, and asserts its form.
+    fn clocked(block: &Block, behind: usize) -> Clocked {
+        assert_eq!((block.word(0), block.list_ended), (0, true));
+        let text = block.text(1);
+        let fields: Vec<&str> = text.split(' ').collect();
+        let [marker, before, after, link, boot] = fields[..] else {
+            panic!("{text}");
+        };
+        assert_eq!(marker, "softes664-clock/1");
+        assert_eq!(boot, format!("boot={BOOT_ID}"));
+        let number = |field: &str, key: &str| field.strip_prefix(key).unwrap().parse().unwrap();
+        Clocked {
+            behind,
+            card_ns: block.stamp(4),
+            before_ns: number(before, "before_ns="),
+            after_ns: number(after, "after_ns="),
+            link_down: match link {
+                "link=up" => false,
+                "link=down" => true,
+                _ => panic!("{text}"),
+            },
+        }
+    }
+
+    /// Asserts what holds for the clock blocks of every capture: none in mode host; in mode adapter
+    /// their clocks rise, each is at most 10 us wide, and no packet behind one has a stamp further
+    /// below it than the accuracy of the stamps.
+    fn assert_clocked(&self) {
+        if !self.set_up.contains(" mode=adapter ") {
+            assert_eq!(self.clocked, []);
+            return;
+        }
+        let accuracy = self.set_up.split("stamp_acc_ns=").nth(1).unwrap();
+        let accuracy_ns: u64 = accuracy.split(' ').next().unwrap().parse().unwrap();
+        for pair in self.clocked.windows(2) {
+            assert!(pair[0].card_ns < pair[1].card_ns, "{pair:?}");
+            assert!(pair[0].after_ns < pair[1].before_ns, "{pair:?}");
+        }
+        for block in &self.clocked {
+            let width_ns = block.after_ns - block.before_ns;
+            assert!((1..=10_000).contains(&width_ns), "{block:?}");
+            let behind = &self.packets[block.behind..];
+            let early = behind
+                .iter()
+                .find(|packet| packet.stamp_ns + accuracy_ns < block.card_ns);
+            assert_eq!(early, None, "behind {block:?}");
         }
     }
 

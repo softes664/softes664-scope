@@ -4,6 +4,7 @@
 //! Tests of `agent.toml`: defaults, refusals, `--check`.
 
 use std::fs;
+use std::num::NonZeroU32;
 
 use super::*;
 use crate::agent::ports::Network;
@@ -30,6 +31,10 @@ fn ports() -> Vec<Port> {
     vec![port("eth1", Network::A), port("eth2", Network::B)]
 }
 
+fn mb(mb: u32) -> NonZeroU32 {
+    NonZeroU32::new(mb).unwrap()
+}
+
 /// The example the packaging gives.
 const EXAMPLE: &str = include_str!("../../../../../packaging/agent.toml");
 
@@ -46,10 +51,11 @@ fn the_packaged_example_parses() {
         Ok(FileConfig {
             socket: DEFAULT_SOCKET.into(),
             data_dir: DEFAULT_DATA_DIR.into(),
-            table_roots: Vec::new(),
             recorder: "/usr/local/bin/softes664-capture-agent".into(),
             recorder_config: "/etc/softes664-scope/capture-recorder.conf".into(),
             sysfs: "/sys".into(),
+            sender_run: "/run/softes664-traffic-sender".into(),
+            max_capture_mb: mb(2000),
             ports: vec![port("cap0", Network::A), port("cap1", Network::B)],
         })
     );
@@ -66,9 +72,9 @@ fn the_keys_the_example_comments_out_are_the_defaults() {
     for key in [
         "socket",
         "data_dir",
-        "table_roots",
         "recorder",
         "recorder_config",
+        "max_capture_mb",
     ] {
         assert!(shown.contains(&format!("{key} = ")), "{key}: {shown}");
     }
@@ -104,10 +110,11 @@ fn a_full_file_parses() {
         r#"
 socket = "/tmp/a/agent.sock"
 data_dir = "/data/scope"
-table_roots = ["/srv/tables/*/tables", "/srv/more"]
 recorder = "/opt/recorder"
 recorder_config = "/opt/recorder.conf"
 sysfs = "/tmp/sys"
+sender_run = "/tmp/sender"
+max_capture_mb = 500
 {PORTS}"#
     );
     assert_eq!(
@@ -115,10 +122,11 @@ sysfs = "/tmp/sys"
         Ok(FileConfig {
             socket: "/tmp/a/agent.sock".into(),
             data_dir: "/data/scope".into(),
-            table_roots: vec!["/srv/tables/*/tables".into(), "/srv/more".into()],
             recorder: "/opt/recorder".into(),
             recorder_config: "/opt/recorder.conf".into(),
             sysfs: "/tmp/sys".into(),
+            sender_run: "/tmp/sender".into(),
+            max_capture_mb: mb(500),
             ports: ports(),
         })
     );
@@ -131,10 +139,11 @@ fn a_file_with_ports_only_gets_the_defaults() {
         Ok(FileConfig {
             socket: "/run/softes664-scope/agent.sock".into(),
             data_dir: "/var/lib/softes664-scope".into(),
-            table_roots: Vec::new(),
             recorder: "/usr/local/bin/softes664-capture-agent".into(),
             recorder_config: "/etc/softes664-scope/capture-recorder.conf".into(),
             sysfs: "/sys".into(),
+            sender_run: "/run/softes664-traffic-sender".into(),
+            max_capture_mb: mb(2000),
             ports: ports(),
         })
     );
@@ -217,7 +226,14 @@ fn a_board_and_a_speed_of_a_port_are_refused() {
 
 #[test]
 fn paths_that_are_not_absolute_name_their_key() {
-    for key in ["socket", "data_dir", "recorder", "recorder_config", "sysfs"] {
+    for key in [
+        "socket",
+        "data_dir",
+        "recorder",
+        "recorder_config",
+        "sysfs",
+        "sender_run",
+    ] {
         for value in ["", "some/path", "~/path"] {
             refused(
                 &format!("{key} = \"{value}\"\n{PORTS}"),
@@ -225,20 +241,22 @@ fn paths_that_are_not_absolute_name_their_key() {
             );
         }
     }
-    for value in ["tables/*", "~/tables"] {
-        refused(
-            &format!("table_roots = [\"/srv/tables\", \"{value}\"]\n{PORTS}"),
-            &["table_roots", &format!("{value:?}"), "absolute"],
-        );
+}
+
+/// A maximum size of 0 would end every capture at once.
+#[test]
+fn a_maximum_size_that_is_no_number_of_mb_names_its_key() {
+    for value in ["0", "-1", "\"2GB\""] {
+        let text = format!("max_capture_mb = {value}\n{PORTS}");
+        refused(&text, &["line 1", "max_capture_mb"]);
     }
 }
 
+/// The agent knows no configuration tables: a file that still names their folders is refused by the key.
 #[test]
-fn an_empty_table_root_is_refused() {
-    refused(
-        &format!("table_roots = [\"\"]\n{PORTS}"),
-        &["table_roots", "empty"],
-    );
+fn table_roots_is_an_unknown_key() {
+    let text = format!("table_roots = [\"/srv/tables\"]\n{PORTS}");
+    refused(&text, &["line 1", "unknown field `table_roots`"]);
 }
 
 #[test]

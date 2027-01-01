@@ -69,13 +69,6 @@ impl Search {
         self.shown()
     }
 
-    /// The first match at or after `t_ns`, wrapping round to the first match when none is
-    /// later (a chip's click from the view centre). `None` when there is no match.
-    pub fn go_from(&mut self, t_ns: i64) -> Option<Target> {
-        self.current = query::first_from_wrapping(&self.targets, t_ns);
-        self.shown()
-    }
-
     fn shown(&self) -> Option<Target> {
         self.current.and_then(|i| self.targets.get(i).copied())
     }

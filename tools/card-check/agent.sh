@@ -34,6 +34,7 @@ run_agent() {
     [ -n "$cable" ] || rm -f "$state_dir/old_results"
     agent_summary >"$folder/summary.txt"
     if [ -z "$failed" ]; then
+        remove_schedules agent
         last="The new agent PASSED on these cards. Leave the cables as they are. The results:"
         last="$last $folder/summary.txt"
         return 0
@@ -102,25 +103,28 @@ agent_step() {
         same_frames "$i"
     done
     [ -z "$cut" ] || cut_named
-    viewer_file "$cut"
+    read_capture
     [ -z "$reason" ]
 }
 
-# viewer_file CUT: the viewer reads its file, and what that ends with are the numbers of the frames
-# in it and of those dropped: none, or not known when a recorder gave up, as with CUT.
-viewer_file() {
-    local file=$dir/capture.scope.pcapng found wanted="frames ${held[*]-}, drops 0 0"
-    [ -z "$1" ] || wanted="frames ${held[*]-}, drops unknown"
-    if ! "$here/bin/softes664-scope" info "$file" >"$dir/viewer.txt" 2>&1; then
-        fault "the viewer cannot read its file: $(tail -n 1 "$dir/viewer.txt")"
+# read_capture: the agent's note is there, and the viewer opens the recordings as one capture and
+# counts in each what it holds: its frames, no drops, or drops not known when its recorder gave up.
+read_capture() {
+    local i drops found wanted=''
+    [ -f "$dir/capture.capture.json" ] || fault "there is no note of the agent"
+    for i in "${!record[@]}"; do
+        drops=0
+        [ "${rec_status[i]}" -eq 0 ] || drops=null
+        wanted="$wanted, ${record[i]}: frames ${held[i]-}, drops $drops"
+    done
+    if ! "$here/bin/softes664-scope" info --json "$dir/capture-A.pcapng" \
+        >"$dir/info.json" 2>"$dir/info.err"; then
+        fault "the viewer cannot read the capture: $(tail -n 1 "$dir/info.err")"
         return 1
     fi
-    tell "the viewer file: $(grep -m 1 '^drops:' "$dir/viewer.txt")"
-    if ! found=$(statistics_of "$file" 2>&1); then
-        fault "the viewer file: $found"
-    elif [ "$found" != "$wanted" ]; then
-        fault "the viewer file: its statistics say $found, not $wanted"
-    fi
+    found=$(counts_of "$dir/info.json")
+    tell "the viewer counts $found"
+    [ "$found" == "${wanted#, }" ] || fault "the viewer counts $found, not ${wanted#, }"
 }
 
 # old_speed PORT: the speed it had before this command, where that is known.
@@ -176,8 +180,8 @@ start_capture() {
     spawn capture "$dir/capture.out" "$dir/capture.err" setpriv --reuid "$uid" --regid "$gid" \
         --groups "$groups" --no-new-privs --inh-caps=-all --ambient-caps=-all \
         --bounding-set=-all env -u SCOPE_RESERVATION "$here/bin/softes664-scope" capture \
-        --host "unix://$socket" --table "$schedules/$1/$1.table.bin" --recording --pcap \
-        -o "$dir/capture.scope.pcapng"
+        --host "unix://$socket" --table "$schedules/$1/$1.table.bin" --pcap \
+        -o "$dir/capture"
     capture_pid=$child
     until grep -q '^started ' "$dir/capture.err"; do
         if gone "$capture_pid" || [ "$(ms_since "$began")" -gt 60000 ]; then
@@ -274,10 +278,10 @@ cut_named() {
     [ "${rec_status[*]}" == "0 1" ] || fault "the recorders ended with ${rec_status[*]}, not 0 1"
 }
 
-# same_frames I: the recorder's file of cable I, the viewer file and the pcap hold the same frames
-# in the same order with the same time stamps, and each is read to its end.
+# same_frames I: the recording of cable I and the pcap made of it hold the same frames in the same
+# order with the same time stamps, and each is read to its end.
 same_frames() {
-    local port=${record[$1]} nets=(A B) wanted found name file interface
+    local port=${record[$1]} nets=(A B) wanted found
     # A recorder that gave up may leave a block that is not whole.
     # shellcheck disable=SC2086 # no argument for the status 0
     if ! wanted=$(frames_of "$dir/$port.pcapng" 0 ${rec_status[$1]/0/} 2>&1); then
@@ -285,42 +289,28 @@ same_frames() {
         return 1
     fi
     held[$1]=${wanted%% *}
-    while read -r file interface name; do
-        if ! found=$(frames_of "$dir/$file" "$interface" 2>&1); then
-            fault "$port: the $name: $found"
-        elif [ "$found" != "$wanted" ]; then
-            fault "$port: the recording holds $wanted, the $name $found"
-        else
-            tell "$port: recording and $name hold the same $wanted"
-        fi
-    done <<<"capture.scope.pcapng $1 viewer file
-capture-${nets[$1]}.pcap 0 pcap"
+    if ! found=$(frames_of "$dir/capture-${nets[$1]}.pcap" 0 2>&1); then
+        fault "$port: the pcap: $found"
+    elif [ "$found" != "$wanted" ]; then
+        fault "$port: the recording holds $wanted, the pcap $found"
+    else
+        tell "$port: recording and pcap hold the same $wanted"
+    fi
 }
 
-# statistics_of FILE: what the statistics say that a viewer file ends with (docs/file-format.md,
-# `stats`), for each network: "frames N N, drops N N", or "drops unknown". False, with the reason on
-# stderr, for a file without them.
-statistics_of() {
+# counts_of FILE: what `info --json` in FILE counts in each recording: "PORT: frames N, drops N",
+# with `null` for a number that is not known (docs/info-json.md, `drops`).
+counts_of() {
     # shellcheck disable=SC2016 # the variables are perl's
-    perl -e '
-        open(my $in, "<:raw", $ARGV[0]) or die "it cannot be opened\n";
-        sub end {
-            seek($in, -$_[0], 2) && read($in, my $text, $_[0]) or die "it is no pcapng\n";
-            return $text;
+    perl -0777 -ne '
+        my ($list) = /"drops": *\[(.*?)\]/s;
+        my @ports;
+        for (($list // "") =~ /\{(.*?)\}/gs) {
+            my %value = /"(\w+)": *"?([^",\s]+)/g;
+            push(@ports, sprintf("%s: frames %s, drops %s",
+                map { $value{$_} // "missing" } qw(iface frames drops)));
         }
-        # The last word of a file is the length of its last block.
-        my $length = unpack("V", end(4));
-        my $block = end($length);
-        my ($type, $first, $number, $kind) = unpack("V3 v", $block);
-        die "it ends without its statistics\n"
-            if $length < 20 || $type != 0xBAD || $first != $length || $number || $kind != 3;
-        my %value;
-        for (my $at = 16; $at + 8 < $length;) {
-            my ($tag, $size) = unpack("v x2 V", substr($block, $at, 8));
-            $value{$tag} = join(" ", unpack("Q<*", substr($block, $at + 8, $size)));
-            $at += 8 + $size + (-$size & 3);
-        }
-        printf("frames %s, drops %s\n", map { $value{$_} // "unknown" } 1, 2);' "$1"
+        print(join(", ", @ports) || "nothing");' "$1"
 }
 
 # frames_of FILE INTERFACE [CUT]: how many frames of INTERFACE are in FILE, a pcapng or a pcap

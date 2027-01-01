@@ -23,6 +23,11 @@ mod order;
     reason = "test arithmetic on lengths of messages and places of bytes"
 )]
 mod ports;
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on lengths, places of bytes and sums of words"
+)]
+mod reasons;
 mod sub_vls;
 
 /// The requirements of the frame checks.

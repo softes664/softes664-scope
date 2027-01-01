@@ -32,7 +32,9 @@ check_static() {
 binary=$("$root/tools/build-agent.sh")
 check_static softes664-scope "$binary"
 check_static softes664-capture-agent "$("$root/tools/build-agent.sh" softes664-capture-agent)"
+check_static softes664-traffic-sender "$("$root/tools/build-agent.sh" softes664-traffic-sender)"
 check_static scope-analyze "$("$root/tools/build-agent.sh" scope-analyze)"
+check_static scope-traffic "$("$root/tools/build-agent.sh" scope-traffic)"
 check_static card_check "$("$root/tools/build-agent.sh" card_check)"
 check_static gen_scenario "$("$root/tools/build-agent.sh" gen_scenario)"
 for wrong in softes664-analyze "" "softes664-scope softes664-capture-agent"; do

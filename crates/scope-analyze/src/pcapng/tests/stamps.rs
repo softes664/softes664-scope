@@ -75,6 +75,7 @@ fn tor_txcap_106_a_stamp_is_below_2_to_the_63_ns() {
                 offset: blocks_of(&c)[..2].concat().len() + 12,
                 record: Some(1),
                 kind: PcapngErrorKind::Stamp(units),
+                code: Code::Cap047,
             };
             assert_eq!(stamps(order, tsresol, &[units]), Err(expected));
         }
@@ -100,6 +101,7 @@ fn step(c: &AgentCapture, record: usize, back_ns: i64) -> PcapngError {
         offset: blocks_of(c)[..blocks_before].concat().len() + 12,
         record: Some(u64::try_from(record).unwrap()),
         kind: PcapngErrorKind::StampStep(back_ns),
+        code: Code::Cap048,
     }
 }
 

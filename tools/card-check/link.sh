@@ -5,8 +5,9 @@
 # back, for the single cases, with four commands of the ports file: before_cut, before the recorder
 # of a case starts; cut_link; close_link; after_cut, when no recorder runs any more. They cut the
 # cable itself. A port of this machine switched off instead would break what the recorder relies
-# on: the kernel closes the port under a lock, a read of the carrier waited 26 to 29 ms for it
-# (three measurements, links at their default speed), and a loss has to be found within 20 ms.
+# on: the kernel closes the port under a lock, and a read of the carrier waited 26 to 29 ms for it
+# (three measurements, links at their default speed). A loss is marked only when its two reads are
+# through within 200 ms and find no carrier, so nothing here may hold them up.
 # Sourced, not run.
 # shellcheck shell=bash disable=SC2034,SC2154 # sourced; variables of root.sh
 

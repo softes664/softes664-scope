@@ -13,6 +13,8 @@ use super::board::BoardFrame;
 use super::pauses::{Pause, Pauses, PlacedFrame, Placement};
 use super::{Inputs, Outcome};
 use crate::out::{Failure, Place, Value, vl_hex};
+use crate::result::codes::Code;
+use crate::result::reasons;
 
 /// The UID of the check of the VLs against the entries.
 const UID_050: u16 = 50;
@@ -27,14 +29,21 @@ pub(super) fn check_050(inputs: &Inputs<'_>) -> Outcome {
         place,
         text,
     };
-    let failures = match &inputs.placement {
-        Placement::NoFrame => vec![fails(Place::Run, "no frame of the ES".to_owned())],
+    let mut out = Outcome::of(inputs);
+    out.failures = match &inputs.placement {
+        Placement::NoFrame => {
+            out.reasons.add(Code::Time001, reasons::Place::Run, &[]);
+            vec![fails(Place::Run, "no frame of the ES".to_owned())]
+        }
         // A run does not judge it then; a verdict without a placement is never a pass.
         Placement::NotTaken(_) => {
             let text = "no placement: frames closer than the BAG allows";
             vec![fails(Place::Run, text.to_owned())]
         }
         Placement::Placed(pauses) => {
+            if !pauses.fits {
+                out.reasons.add(Code::Time013, reasons::Place::Run, &[]);
+            }
             let placed = inputs.board.frames.iter().zip(&pauses.frames);
             let differ = placed.filter(|(frame, placed)| frame.vl != Some(placed.entry.vl));
             let failure = |(frame, placed): (&BoardFrame<'_>, &PlacedFrame)| {
@@ -43,10 +52,7 @@ pub(super) fn check_050(inputs: &Inputs<'_>) -> Outcome {
             differ.map(failure).collect()
         }
     };
-    Outcome {
-        failures,
-        blocked_by: None,
-    }
+    out
 }
 
 /// The text of a frame of VL record `vl` on an entry of VL record `want`.

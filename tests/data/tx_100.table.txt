@@ -1,4 +1,4 @@
-format version 5, total_size 1752 bytes, crc32 0xfbea4620 (bytes 16 to 1751)
+format version 6, total_size 1752 bytes, crc32 0xfbea4620 (bytes 16 to 1751)
 speed 100 Mb/s, user_id 258, mac_const 03:00:00:00, ttl 1, tos 0
 timer 3000 ticks/ms, window 40 periods of 128 ms, Lb 195.0 us, board late_max 9.7 us
 

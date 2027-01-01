@@ -93,6 +93,7 @@ fn source_mac_and_ip_source_follow_the_table() {
     let f = Scenario {
         table: b,
         periods: 1,
+        data: Data::Offsets,
         faults: vec![],
     }
     .frames()

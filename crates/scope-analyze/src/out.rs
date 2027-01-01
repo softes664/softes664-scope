@@ -6,19 +6,20 @@
 //!
 //! [`Report::write`] writes the lines one by one, so no second copy of them is held (012), in a
 //! fixed order whatever order they were added in: failures by UID, then by place (the run, then
-//! the frames by record). The value lines follow them in the order of [`Results::values`].
-//! Numbers are formed from integers only, stamps in s with 6 or 9 decimals. The output is UTF-8 and
-//! only a line feed ends a line: a word of the command line is shown by [`word`], and every other
-//! text is formed here or in a check, but for the set-up fields, which the decoder takes in
-//! printable ASCII only.
+//! the frames by record, in a comparison those of network A first). The value lines follow them in
+//! the order of [`Results::values`]. Numbers are formed from integers only, stamps in s with 6 or 9
+//! decimals. The output is UTF-8 and only a line feed ends a line: a word of the command line is
+//! shown by [`word`], and every other text is formed here or in a check, but for the set-up fields,
+//! which the decoder takes in printable ASCII only.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 
 use crate::NS_PER_US;
-use crate::cli::Role;
+use crate::cli::{Net, Role};
 use crate::pcapng::{Record, Resolution};
+use crate::result::reasons::Reasons;
 use crate::word::{self, UNREADABLE};
 
 /// Nanoseconds in a second.
@@ -56,6 +57,16 @@ pub struct Stamp {
     pub resolution: Resolution,
 }
 
+impl Stamp {
+    /// That of `record` of a capture whose stamps are written in `resolution`.
+    fn of(resolution: Resolution, record: &Record<'_>) -> Stamp {
+        Stamp {
+            ns: record.stamp_ns,
+            resolution,
+        }
+    }
+}
+
 impl fmt::Display for Stamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The decoder gives no stamp below 0.
@@ -80,6 +91,15 @@ pub enum Place {
         /// Its stamp.
         stamp: Stamp,
     },
+    /// A record of one of the two captures of a comparison.
+    Compared {
+        /// The network of the capture.
+        net: Net,
+        /// The record's number in the file of that network, from 1.
+        record: u64,
+        /// Its stamp.
+        stamp: Stamp,
+    },
 }
 
 impl Place {
@@ -88,10 +108,18 @@ impl Place {
     pub fn frame(resolution: Resolution, record: &Record<'_>) -> Place {
         Place::Frame {
             record: record.number,
-            stamp: Stamp {
-                ns: record.stamp_ns,
-                resolution,
-            },
+            stamp: Stamp::of(resolution, record),
+        }
+    }
+
+    /// The place of `record` of the capture of network `net` in a comparison, whose stamps are
+    /// written in `resolution`.
+    #[must_use]
+    pub fn compared(net: Net, resolution: Resolution, record: &Record<'_>) -> Place {
+        Place::Compared {
+            net,
+            record: record.number,
+            stamp: Stamp::of(resolution, record),
         }
     }
 }
@@ -101,6 +129,9 @@ impl fmt::Display for Place {
         match self {
             Place::Run => f.write_str("run"),
             Place::Frame { record, stamp } => write!(f, "frame {record} {stamp}"),
+            Place::Compared { net, record, stamp } => {
+                write!(f, "frame {} {record} {stamp}", net.name())
+            }
         }
     }
 }
@@ -167,9 +198,10 @@ impl fmt::Display for Uid {
     }
 }
 
-/// A value for the run record, one `value` line. The order of the variants is that of the lines.
+/// A value for the run record, one `value` line. The order of the variants is that of the lines of
+/// a run on one capture, then that of the lines of a comparison.
 ///
-/// Implements: TOR-TXCAP-010, TOR-TXCAP-107
+/// Implements: TOR-TXCAP-010, TOR-TXCAP-107, TOR-TXCAP-126
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     /// The records of the capture that are no ES frames.
@@ -239,6 +271,60 @@ pub enum Value {
         /// In ns, rounded up; `None` without a placement.
         spread_ns: Option<i128>,
     },
+    /// The set-up of one capture of a comparison.
+    SetupOf {
+        /// The network of the capture.
+        net: Net,
+        /// The seven `key=value` fields of its set-up line, as the capture gives them.
+        fields: String,
+    },
+    /// What one capture of a comparison holds.
+    File {
+        /// The network of the capture.
+        net: Net,
+        /// Its records that are no ES frames of this network.
+        skipped: usize,
+        /// Its frames to compare.
+        frames: usize,
+        /// Those of them that are judged.
+        judged: usize,
+        /// Its clock blocks.
+        readings: usize,
+        /// The losses of the link.
+        losses: u32,
+        /// The damaged frames counted while the link was lost.
+        damaged: u32,
+    },
+    /// The time both captures of a comparison cover.
+    CommonTime {
+        /// Its length in host time, ns.
+        length_ns: i128,
+    },
+    /// A gap of one capture of a comparison with its link lost.
+    Gap {
+        /// The network of the capture.
+        net: Net,
+        /// The record number of the ES frame before it; `None` at the start.
+        before: Option<u64>,
+        /// The record number of the ES frame after it; `None` at the end.
+        after: Option<u64>,
+        /// The losses in it.
+        losses: u64,
+        /// Its length in host time, ns.
+        length_ns: i128,
+        /// The judged frames of the other capture without a copy that it excuses.
+        no_copy: usize,
+    },
+    /// The copies of a transmit VL of both networks.
+    Copies {
+        /// Its id.
+        vl_id: u16,
+        /// The pairs of a frame and its copy of which one at least is judged.
+        pairs: usize,
+        /// The least and the greatest time from a frame of network A to its copy on B that the
+        /// host times of the pairs allow, ns; `None` without a pair.
+        skew_ns: Option<(i128, i128)>,
+    },
 }
 
 impl fmt::Display for Value {
@@ -269,7 +355,7 @@ impl fmt::Display for Value {
                 f,
                 "value pause before={before} after={after} losses={losses} pause_ns={step_ns} \
                  entries={}",
-                OrNone(entries.as_ref())
+                or_none(entries.as_ref())
             ),
             Value::Vl {
                 vl_id,
@@ -280,35 +366,87 @@ impl fmt::Display for Value {
                 f,
                 "value vl vl_id={} frames={frames} entries={} spread_ns={}",
                 vl_hex(*vl_id),
-                OrNone(entries.as_ref()),
-                OrNone(spread_ns.as_ref())
+                or_none(entries.as_ref()),
+                or_none(spread_ns.as_ref())
             ),
             Value::Rate { hundredths } => {
                 let rate = hundredths.map(Hundredths);
-                write!(f, "value rate_ppb={}", OrNone(rate.as_ref()))
+                write!(f, "value rate_ppb={}", or_none(rate.as_ref()))
             }
             Value::Limits { j_ns, ls_ns } => write!(f, "value j_ns={j_ns} limit_ns={ls_ns}"),
             Value::Spread { spread_ns } => {
-                write!(f, "value spread_ns={}", OrNone(spread_ns.as_ref()))
+                write!(f, "value spread_ns={}", or_none(spread_ns.as_ref()))
+            }
+            Value::SetupOf { net, fields } => {
+                write!(f, "value setup net={} {fields}", net.name())
+            }
+            Value::File {
+                net,
+                skipped,
+                frames,
+                judged,
+                readings,
+                losses,
+                damaged,
+            } => write!(
+                f,
+                "value file net={} skipped={skipped} frames={frames} judged={judged} \
+                 readings={readings} losses={losses} damaged={damaged}",
+                net.name()
+            ),
+            Value::CommonTime { length_ns } => write!(f, "value common_ns={length_ns}"),
+            Value::Gap {
+                net,
+                before,
+                after,
+                losses,
+                length_ns,
+                no_copy,
+            } => write!(
+                f,
+                "value gap net={} before={} after={} losses={losses} length_ns={length_ns} \
+                 no_copy={no_copy}",
+                net.name(),
+                Or(before.as_ref(), "start"),
+                Or(after.as_ref(), "end")
+            ),
+            Value::Copies {
+                vl_id,
+                pairs,
+                skew_ns,
+            } => {
+                let (least, most) = skew_ns.unzip();
+                write!(
+                    f,
+                    "value copy vl_id={} pairs={pairs} skew_min_ns={} skew_max_ns={}",
+                    vl_hex(*vl_id),
+                    or_none(least.as_ref()),
+                    or_none(most.as_ref())
+                )
             }
         }
     }
 }
 
-/// A value, or the word `none` for one the capture leaves undefined.
-struct OrNone<'a, T>(Option<&'a T>);
+/// `value`, or the word `none` for one the capture leaves undefined.
+pub(crate) fn or_none<T>(value: Option<&T>) -> Or<'_, T> {
+    Or(value, "none")
+}
 
-impl<T: fmt::Display> fmt::Display for OrNone<'_, T> {
+/// A value, or the word that stands for a missing one.
+pub(crate) struct Or<'a, T>(Option<&'a T>, &'static str);
+
+impl<T: fmt::Display> fmt::Display for Or<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Some(value) => value.fmt(f),
-            None => f.write_str("none"),
+            None => f.write_str(self.1),
         }
     }
 }
 
 /// A number of hundredths with two decimals, `-` before one below 0.
-struct Hundredths(i128);
+pub(crate) struct Hundredths(pub(crate) i128);
 
 impl fmt::Display for Hundredths {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -326,6 +464,8 @@ pub struct Results {
     pub failures: Vec<Failure>,
     /// The value lines, in their order.
     pub values: Vec<Value>,
+    /// The reasons for the result file, none without one.
+    pub reasons: Reasons,
 }
 
 impl Results {
@@ -395,6 +535,26 @@ impl Report {
     ///
     /// Implements: TOR-TXCAP-006, TOR-TXCAP-007, TOR-TXCAP-008, TOR-TXCAP-009, TOR-TXCAP-010
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_body(out)?;
+        writeln!(out, "{}", self.last_line())
+    }
+
+    /// The last line of the output.
+    ///
+    /// Implements: TOR-TXCAP-008, TOR-TXCAP-011
+    pub(crate) fn last_line(&self) -> String {
+        match &self.ending {
+            Ending::Checked(r) if r.passed() => "PASS".to_owned(),
+            Ending::Checked(_) => "FAIL".to_owned(),
+            Ending::Error(cause) => format!("ERROR {cause}"),
+        }
+    }
+
+    /// Writes the output but its last line.
+    ///
+    /// # Errors
+    /// Those of `out`.
+    pub(crate) fn write_body(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "tool {VERSION}")?;
         for (name, value) in &self.identification.options {
             writeln!(out, "option {name}={}", word::escaped(value))?;
@@ -408,18 +568,20 @@ impl Report {
                 writeln!(out, "input {role} {UNREADABLE} {path}")?;
             }
         }
-        match &self.ending {
-            Ending::Error(cause) => writeln!(out, "ERROR {cause}"),
-            Ending::Checked(r) => {
-                for f in &r.failures {
-                    writeln!(out, "{f}")?;
-                }
-                for v in &r.values {
-                    writeln!(out, "{v}")?;
-                }
-                writeln!(out, "{}", if r.passed() { "PASS" } else { "FAIL" })
+        if let Ending::Checked(r) = &self.ending {
+            for f in &r.failures {
+                writeln!(out, "{f}")?;
+            }
+            for v in &r.values {
+                writeln!(out, "{v}")?;
             }
         }
+        Ok(())
+    }
+
+    /// The report of a run that ends in the input error `cause` in place of this one's end.
+    pub(crate) fn ended_by(self, cause: String) -> Report {
+        Report::error(self.identification, cause)
     }
 }
 

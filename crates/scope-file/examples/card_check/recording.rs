@@ -23,7 +23,7 @@ pub struct Got {
     pub stamp_ns: i64,
 }
 
-/// What the statistics block says.
+/// What the closing block says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Totals {
     pub ifdrop: Option<u64>,
@@ -41,7 +41,7 @@ pub struct Recording {
     /// Index in `frames` and losses of each mark.
     pub marks: Vec<(usize, u64)>,
     pub totals: Option<Totals>,
-    /// The statistics block ends the file.
+    /// The closing block ends the file.
     pub whole: bool,
     /// Why the file is read no further.
     pub error: Option<PcapngError>,

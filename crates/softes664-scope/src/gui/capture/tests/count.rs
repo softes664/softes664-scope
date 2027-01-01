@@ -36,7 +36,9 @@ fn starting(t0: Steady) -> Machine {
 /// It runs; no other command was answered.
 fn started(t0: Steady) -> Machine {
     let mut m = starting(t0);
-    m.on(Report::Started { file: FILE.into() });
+    m.on(Report::Started {
+        capture: CAPTURE.into(),
+    });
     m
 }
 

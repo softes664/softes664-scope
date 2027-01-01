@@ -17,8 +17,10 @@ crates/scope-analyze/
 crates/scope-core/
 crates/scope-decode/
 crates/scope-file/
+crates/scope-traffic/
 crates/softes664-capture-agent/
 crates/softes664-scope/
+crates/softes664-traffic-sender/
 docs/release-notes/
 tests/
 tools/card-check/
@@ -34,12 +36,17 @@ docs/fault-scenarios.md
 docs/file-format.md
 docs/guide.md
 docs/info-json.md
+docs/traffic-generator.md
+docs/traffic-sender.md
 docs/trio-format.md
 
 # The agent's example configuration and systemd unit, the recorder's configuration file
 packaging/agent.toml
 packaging/capture-recorder.conf
+packaging/install-traffic-sender.sh
 packaging/softes664-scope-agent.service
+packaging/softes664-traffic-sender.socket
+packaging/softes664-traffic-sender@.service
 
 # Bench examples; the bench's own configuration (bench/*.toml) stays closed
 bench/bench.example.toml
@@ -66,6 +73,7 @@ tools/leak-patterns.txt
 tools/leak-scan.sh
 tools/module-size.sh
 tools/render-dialog.sh
+tools/render-result.sh
 tools/render-view.sh
 tools/open-copy.sh
 tools/recorder-check.sh
@@ -79,12 +87,14 @@ tools/test-bench-target.sh
 tools/test-card-check.sh
 tools/test-deploy-agent.sh
 tools/test-header-check.sh
+tools/test-install-traffic-sender.sh
 tools/test-module-size.sh
 tools/test-open-copy.sh
 tools/test-recorder-check.sh
 tools/test-recorder-netns.sh
 tools/test-scenario-bench.sh
 tools/test-sender.sh
+tools/test-traffic-netns.sh
 tools/test-verify.sh
 tools/test-workflow.sh
 tools/verify.sh

@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::agent::port_lock;
 use crate::agent::test_group::Group;
 use crate::test_data::recorder_keys;
 
@@ -50,6 +51,17 @@ fn example(name: &str) -> PathBuf {
         path.display()
     );
     path
+}
+
+/// Waits until the lock of `port` in `data_dir` can be taken, and gives it back. A copy that was closed
+/// may live on for a moment: a child that another test starts just then has one until its `exec`.
+#[track_caller]
+pub fn lock_comes_free(data_dir: &Path, port: &str) {
+    let t0 = Instant::now();
+    while let Err(why) = port_lock::take(data_dir, port) {
+        assert!(t0.elapsed() < Duration::from_secs(15), "{why}");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A server (`agent --config`) in the folder `dir`, once it serves on `dir/agent.sock`: data in

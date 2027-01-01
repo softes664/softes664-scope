@@ -6,7 +6,7 @@
 # start.
 #
 # Usage: tools/render-view.sh OUT.png FILE [view flags...]
-#   e.g. tools/render-view.sh /tmp/late.png tests/data/tx_100.pcap --find "warn late"
+#   e.g. tools/render-view.sh /tmp/frame.png tests/data/tx_100.pcap --find "vl 17 sn 5"
 #
 # SCOPE_RENDER_SCALE sets the pixels per point (default 1; 2 for a Retina-sized picture).
 # SCOPE_RENDER_FIELD selects a field of the frame that --at or --find selected, by its name in
@@ -16,6 +16,9 @@
 # SCOPE_RENDER_DETAILS=1 drags the upper edge of the details panel to the top of the window; without
 # a frame that --at or --find selected the drawing fails.
 # SCOPE_RENDER_LEGEND=1 shows the list of the legend, with a pointer on its line.
+# SCOPE_RENDER_SPAN=FROM-TO shows this part of the run, in whole ms (e.g. 98-118).
+# SCOPE_RENDER_POINTER=X,Y rests the pointer there, in points from the top left corner, for the text
+# that it shows.
 # SCOPE_RENDER_SIZE is the window, WIDTHxHEIGHT in points (default 1440x900; 640x360 is its least
 # size).
 # Builds and runs the ignored test `render_view_png` of the softes664-scope binary.

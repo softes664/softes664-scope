@@ -1122,7 +1122,7 @@ if [ "$status" -eq 0 ] && [ -z "$out" ] && [ ! -s "$SCOPE_TEST_LOG" ]; then
 else
     fail "look at a port that has recorded: $(show)"
 fi
-# As tools/scenario-bench.sh calls it.
+# Without --shared.
 run_setup start porta portb 37 run1
 wanted="$(port_setup porta)
 ethtool -K portb gro on rxvlan on
@@ -1466,8 +1466,9 @@ fi
 shared_case "shared killed" systemd-timesyncd 0
 SCOPE_TEST_RT=5000 "$sender/setup.sh" start --shared porta portb 37 run1 2>/dev/null &
 starter=$!
+# Not before both pid files are written (phc2sys-b's is the last): a stop finds a phc2sys only by its file.
 for ((i = 0; i < 200; i++)); do
-    [ "$(cat "$SCOPE_TEST_CLOCKS/rate")" == "$good_rate" ] || break
+    [ "$(cat "$SCOPE_TEST_CLOCKS/rate")" == "$good_rate" ] || [ ! -s "$SCOPE_RUN_DIR/phc2sys-b.pid" ] || break
     sleep 0.05
 done
 kill -KILL "$starter"

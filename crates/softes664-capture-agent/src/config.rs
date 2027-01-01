@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The configuration file: the stamp accuracy, the timebase accuracy and the evidence of their
-//! measurement per card and mode (TOR-CAPAG-006, TOR-CAPAG-010).
+//! measurement per card and mode, and what is known of a card for sending (TOR-CAPAG-006,
+//! TOR-CAPAG-010, TOR-CAPAG-037).
 //!
 //! Input: the file, read once. Output: its lines and the SHA-256 of the same bytes, or the first
 //! thing wrong with it as a refusal that gives the line. The form of a line, one space between two
 //! fields and a line feed at its end:
 //!
 //! `card=C mode=M stamp_acc_ns=A timebase_ppb=T evidence=E`
+//!
+//! or, for sending, which plays no part in a recording:
+//!
+//! `card=C send=S evidence=E`
 //!
 //! The forms and ranges of the values are those the analyzer reads in the set-up line of a capture
 //! (TOR-TXCAP-105), into which the line chosen is copied.
@@ -46,11 +51,44 @@ pub struct Line {
     pub timebase_ppb: u32,
 }
 
+/// How a card starts the frames it sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sending {
+    /// `launchtime`: by its own clock, each at a time given beforehand.
+    LaunchTime,
+    /// `none`: it cannot.
+    None,
+}
+
+impl Sending {
+    /// The one that the file calls `name`.
+    ///
+    /// Implements: TOR-CAPAG-037
+    fn named(name: &str) -> Option<Sending> {
+        match name {
+            "launchtime" => Some(Sending::LaunchTime),
+            "none" => Some(Sending::None),
+            _ => None,
+        }
+    }
+}
+
+/// One line of the configuration file for sending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendingLine {
+    /// The PCI vendor and device id it is for, such as `8086:1533`.
+    pub card: String,
+    /// What the card can do.
+    pub send: Sending,
+}
+
 /// A configuration file whose form holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Its lines, in their order.
+    /// Its lines for recording, in their order.
     pub lines: Vec<Line>,
+    /// Its lines for sending, in their order.
+    pub sending: Vec<SendingLine>,
     /// The SHA-256 of the file as it was read.
     pub sha256: sha256::Digest,
 }
@@ -72,26 +110,42 @@ impl Config {
     /// Reads `bytes`, a whole configuration file.
     ///
     /// # Errors
-    /// The refusal for the first line that is not of the form or repeats a card and mode.
+    /// The refusal for the first line that is of neither form, repeats a card and mode, or repeats a
+    /// card for sending.
     ///
-    /// Implements: TOR-CAPAG-006
+    /// Implements: TOR-CAPAG-006, TOR-CAPAG-037
     pub fn decode(bytes: &[u8]) -> Result<Config, Refusal> {
         let mut lines: Vec<Line> = Vec::new();
+        let mut sending: Vec<SendingLine> = Vec::new();
         for (before, text) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
             let number = before.saturating_add(1);
             let line =
                 decode_line(text).map_err(|why| Refusal::ConfigForm { line: number, why })?;
-            if lines.iter().any(|own| own.is_of(&line.card, line.mode)) {
-                return Err(Refusal::ConfigRepeated {
-                    line: number,
-                    card: line.card,
-                    mode: line.mode,
-                });
+            match line {
+                AnyLine::Recording(line) => {
+                    if lines.iter().any(|own| own.is_of(&line.card, line.mode)) {
+                        return Err(Refusal::ConfigRepeated {
+                            line: number,
+                            card: line.card,
+                            mode: line.mode,
+                        });
+                    }
+                    lines.push(line);
+                }
+                AnyLine::Sending(line) => {
+                    if sending.iter().any(|own| own.card == line.card) {
+                        return Err(Refusal::ConfigSendingRepeated {
+                            line: number,
+                            card: line.card,
+                        });
+                    }
+                    sending.push(line);
+                }
             }
-            lines.push(line);
         }
         Ok(Config {
             lines,
+            sending,
             sha256: sha256::digest(bytes),
         })
     }
@@ -102,6 +156,15 @@ impl Config {
     #[must_use]
     pub fn line_of(&self, card: &str, mode: Mode) -> Option<&Line> {
         self.lines.iter().find(|line| line.is_of(card, mode))
+    }
+
+    /// How the card `card` starts the frames it sends; `None` when the file has no line for it.
+    ///
+    /// Implements: TOR-CAPAG-037
+    #[must_use]
+    pub fn sending_of(&self, card: &str) -> Option<Sending> {
+        let line = self.sending.iter().find(|line| line.card == card);
+        line.map(|line| line.send)
     }
 }
 
@@ -132,10 +195,17 @@ fn regular_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The line `bytes`, its line feed included, or what is wrong with it.
+/// A line of either form.
+enum AnyLine {
+    Recording(Line),
+    Sending(SendingLine),
+}
+
+/// The line `bytes`, its line feed included, or what is wrong with it. The second field tells its
+/// form.
 ///
-/// Implements: TOR-CAPAG-006
-fn decode_line(bytes: &[u8]) -> Result<Line, String> {
+/// Implements: TOR-CAPAG-006, TOR-CAPAG-037
+fn decode_line(bytes: &[u8]) -> Result<AnyLine, String> {
     let bytes = bytes
         .strip_suffix(b"\n")
         .ok_or("the line has no line feed at its end")?;
@@ -147,7 +217,16 @@ fn decode_line(bytes: &[u8]) -> Result<Line, String> {
         "two groups of 4 lower case hex digits joined by a colon",
         |text| is_card(text).then_some(text),
     )?;
-    let mode = value(fields.next(), "mode", "adapter or host", Mode::named)?;
+    let kind = fields.next();
+    if kind.is_some_and(|field| field.starts_with("send=")) {
+        let send = value(kind, "send", "launchtime or none", Sending::named)?;
+        evidence_at_the_end(fields)?;
+        return Ok(AnyLine::Sending(SendingLine {
+            card: card.to_owned(),
+            send,
+        }));
+    }
+    let mode = value(kind, "mode", "adapter or host", Mode::named)?;
     value(
         fields.next(),
         "stamp_acc_ns",
@@ -160,6 +239,19 @@ fn decode_line(bytes: &[u8]) -> Result<Line, String> {
         &format!("a decimal number up to {TIMEBASE_MAX_PPB} without a leading zero"),
         |text| decimal(text, TIMEBASE_MAX_PPB),
     )?;
+    evidence_at_the_end(fields)?;
+    Ok(AnyLine::Recording(Line {
+        text: text.to_owned(),
+        card: card.to_owned(),
+        mode,
+        timebase_ppb,
+    }))
+}
+
+/// Checks that the evidence and nothing else is left of a line's `fields`.
+///
+/// Implements: TOR-CAPAG-006, TOR-CAPAG-037
+fn evidence_at_the_end<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<(), String> {
     value(
         fields.next(),
         "evidence",
@@ -171,12 +263,7 @@ fn decode_line(bytes: &[u8]) -> Result<Line, String> {
     if fields.next().is_some() {
         return Err("the line does not end after evidence".to_owned());
     }
-    Ok(Line {
-        text: text.to_owned(),
-        card: card.to_owned(),
-        mode,
-        timebase_ppb,
-    })
+    Ok(())
 }
 
 /// The value of `field`, which has to be `key=` and a text that `read` takes; `form` says in the

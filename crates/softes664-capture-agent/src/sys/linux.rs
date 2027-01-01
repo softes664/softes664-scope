@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The system as the recorder meets it: [`System`] by the calls of Linux (TOR-CAPAG-003, 007, 008,
-//! 011, 014 to 017, 019 to 028, 032 and 034, each named by the function that builds it).
+//! 011, 014 to 017, 019 to 028, 032, 034 and 035, each named by the function that builds it).
 //!
 //! Input: the name of the interface and the stop request. The facts of the interface come from
 //! rtnetlink, the requests to its driver and `/sys`; no call runs another program.
@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use super::clock::{ClockDevice, ProgramClock, sleep_ns};
+use super::clock::{ClockDevice, ProgramClock, raw_ns, sleep_ns};
 use super::ring::Ring;
 use super::{StopRequest, ioctl, route, socket};
 use crate::card::{Access, Card};
@@ -22,8 +22,8 @@ use crate::netlink;
 use crate::request::Mode;
 use crate::sysfs::{LinkFiles, Steering, Sysfs};
 use crate::system::{
-    CLOCK_SAMPLES, CardRead, ClockSample, Driver, Frame, LinkRead, LinkState, PciIds, Setting,
-    System,
+    BootId, CLOCK_SAMPLES, CardRead, ClockSample, Driver, Frame, LinkRead, LinkState, PciIds,
+    Setting, System,
 };
 
 /// The questions about one interface of this system.
@@ -157,6 +157,11 @@ impl System for Linux {
         self.port.now_ns()
     }
 
+    /// Implements: TOR-CAPAG-036
+    fn raw_ns(&mut self) -> Result<u64, OsError> {
+        raw_ns()
+    }
+
     fn sleep_ns(&mut self, ns: u64) {
         sleep_ns(ns);
     }
@@ -189,6 +194,11 @@ impl System for Linux {
     /// Implements: TOR-CAPAG-014
     fn kernel_release(&mut self) -> Result<String, OsError> {
         self.port.files.kernel_release()
+    }
+
+    /// Implements: TOR-CAPAG-035
+    fn boot_id(&mut self) -> Result<BootId, OsError> {
+        self.port.files.boot_id()
     }
 
     /// Implements: TOR-CAPAG-017

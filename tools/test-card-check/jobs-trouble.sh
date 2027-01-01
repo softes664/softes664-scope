@@ -5,8 +5,13 @@
 # what is not put back, sudo with a terminal of its own, the password.
 # shellcheck shell=bash disable=SC2016,SC2034,SC2154 # sourced by job.sh; conditions of `check`
 
-# digests_agree FOLDER: every file of a step is as its SHA256SUMS says.
-digests_agree() { (cd "$1" && sha256sum -c --quiet SHA256SUMS) >&2; }
+# digests_agree FOLDER [GONE]: every file of a step is as its SHA256SUMS says, but for those whose
+# names end with GONE, which are not there.
+digests_agree() {
+    (cd "$1" && awk -v gone="${2:-/}" 'substr($0, length($0) - length(gone) + 1) != gone' \
+        SHA256SUMS | sha256sum -c --quiet -) >&2 &&
+        { [ -z "${2:-}" ] || [ -z "$(find "$1" -name "*$2")" ]; }
+}
 
 job_run_fails() {
     new_world "tx0 tx1"
@@ -19,7 +24,7 @@ job_run_fails() {
             [ ! -d "$world/data/state-3/line" ]'
     check "the digests of a step agree with its files, in one that failed and in one that passed" \
         eval 'digests_agree "$world/data/state-3/CC-100" &&
-            digests_agree "$world/data/state-3/CC-10"'
+            digests_agree "$world/data/state-3/CC-10" .pcapng'
     rm "$world/check-fails"
     : >"$world/log"
     card_check 3

@@ -17,6 +17,8 @@ use scope_decode::table::Table;
 use super::board::{self, UID_030};
 use super::{BETWEEN_TEXTS, Board, BoardFrame, Inputs, Outcome};
 use crate::out::{Failure, Place};
+use crate::result::codes::Code;
+use crate::result::reasons::{self, Reasons, Value};
 
 mod fragments;
 mod headers;
@@ -57,33 +59,89 @@ fn failure(uid: u16, place: Place, texts: &[String]) -> Option<Failure> {
     })
 }
 
-/// The outcome of check `uid` that judges each board frame of `inputs` by itself: one failure at
-/// each frame for which `judge` gives texts, those joined by `; `.
+/// What a check finds at one board frame.
+struct Found<'o> {
+    /// The number of its record.
+    record: u64,
+    /// The texts of the failure there; none when the frame passes.
+    texts: Vec<String>,
+    /// Those of the check.
+    reasons: &'o mut Reasons,
+}
+
+impl Found<'_> {
+    /// The reason `code` with `values` at the frame, which may hold beside the text or without one.
+    fn reason(&mut self, code: Code, values: &[Value]) {
+        let place = reasons::Place::Frame(self.record);
+        self.reasons.add(code, place, values);
+    }
+
+    /// The failure of `text` and its reason `code` with `values`.
+    fn fails(&mut self, code: Code, values: &[Value], text: String) {
+        self.reason(code, values);
+        self.texts.push(text);
+    }
+}
+
+/// Takes into `out`, the outcome of check `uid`, what `judge` finds at board frame `frame`: one
+/// failure when it gives texts, those joined by `; `; as its error the UID of the check whose
+/// failure left it without its input, the same one at every frame.
+fn at_frame(
+    out: &mut Outcome,
+    uid: u16,
+    frame: &BoardFrame<'_>,
+    judge: impl FnOnce(&mut Found<'_>) -> Result<(), u16>,
+) {
+    let mut found = Found {
+        record: frame.record.number,
+        texts: Vec::new(),
+        reasons: &mut out.reasons,
+    };
+    let judged = judge(&mut found);
+    let texts = found.texts;
+    out.failures.extend(failure(uid, frame.place, &texts));
+    if let Err(by) = judged {
+        out.blocked_by = Some(by);
+    }
+}
+
+/// The outcome of check `uid` that judges each board frame of `inputs` by itself: what `judge`
+/// finds there.
 fn per_frame(
     inputs: &Inputs<'_>,
     uid: u16,
-    judge: impl Fn(&BoardFrame<'_>) -> Vec<String>,
+    judge: impl Fn(&BoardFrame<'_>, &mut Found<'_>),
 ) -> Outcome {
-    each_frame(&inputs.board, uid, |_, f| Ok(judge(f)))
+    each_frame(inputs, uid, |_, f, found| {
+        judge(f, found);
+        Ok(())
+    })
 }
 
-/// The outcome of check `uid` on each frame of `board`: `judge`, given the frame's index in
-/// [`Board::frames`] and the frame, gives the texts of its failure there (joined by `; `), none
-/// when the frame passes, or as the error the UID of the check whose failure left it without its
-/// input, the same one at every frame.
+/// The outcome of check `uid` on each board frame of `inputs`: what `judge`, given the frame's
+/// index in [`Board::frames`] and the frame, finds there ([`at_frame`]).
 fn each_frame(
-    board: &Board<'_>,
+    inputs: &Inputs<'_>,
     uid: u16,
-    judge: impl Fn(usize, &BoardFrame<'_>) -> Result<Vec<String>, u16>,
+    judge: impl Fn(usize, &BoardFrame<'_>, &mut Found<'_>) -> Result<(), u16>,
 ) -> Outcome {
-    let mut out = Outcome::default();
-    for (i, f) in board.frames.iter().enumerate() {
-        match judge(i, f) {
-            Ok(texts) => out.failures.extend(failure(uid, f.place, &texts)),
-            Err(by) => out.blocked_by = Some(by),
-        }
+    let mut out = Outcome::of(inputs);
+    for (i, f) in inputs.board.frames.iter().enumerate() {
+        at_frame(&mut out, uid, f, |found| judge(i, f, found));
     }
     out
+}
+
+/// The record number of frame `i` of `b`; 0 for an index the board lacks.
+fn number_at(b: &Board<'_>, i: usize) -> u64 {
+    b.frames.get(i).map_or(0, |f| f.record.number)
+}
+
+/// The values `first` and `frames` of a reason: the record of the first frame of the datagram
+/// `datagram` and the number of its frames up to frame `until`, one of them.
+fn head(inputs: &Inputs<'_>, datagram: usize, until: usize) -> [Value; 2] {
+    let (first, count) = inputs.datagrams.head(datagram, until).unwrap_or_default();
+    [number_at(&inputs.board, first).into(), Value::count(count)]
 }
 
 /// 030: fails at each board frame whose source is the End System's address of another network than
@@ -93,16 +151,21 @@ fn each_frame(
 pub(super) fn check_030(inputs: &Inputs<'_>) -> Outcome {
     let net = inputs.options.net;
     let user_id = inputs.table.user_id;
-    per_frame(inputs, UID_030, |f| {
+    per_frame(inputs, UID_030, |f, found| {
         if f.net == net {
-            return Vec::new();
+            return;
         }
-        vec![format!(
-            "source {} is the address on network {}, not {}",
-            Mac(board::source(user_id, f.net)),
-            f.net.name(),
-            net.name()
-        )]
+        let source = board::source(user_id, f.net);
+        found.fails(
+            Code::Eth001,
+            &[Value::Mac(source), Value::Mac(board::source(user_id, net))],
+            format!(
+                "source {} is the address on network {}, not {}",
+                Mac(source),
+                f.net.name(),
+                net.name()
+            ),
+        );
     })
 }
 

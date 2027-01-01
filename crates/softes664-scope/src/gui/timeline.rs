@@ -2,29 +2,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The timeline: channel rows (network A, B) with their VL rows, frame boxes in four parts,
-//! slot markers with the window of the allowed jitter, and the axis above them.
+//! slot markers, and the axis above them.
 //!
 //! The pure parts (row layout, box geometry, label choice, frame look, the per-row index) are
 //! functions with tests; `paint_*` only turn their results into shapes.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use scope_core::model::{Channel, Frame, FrameKind, Net, Run, Slot, WarningKind, idx32};
+use scope_core::judgement::Kind;
+use scope_core::layer::{Due, Layer};
+use scope_core::model::{Channel, Frame, FrameKind, Run, VlRow, idx32};
 use scope_core::view::{self, ViewWindow};
 use scope_core::wire::{FCS_BYTES, IFG_BYTES, PREAMBLE_BYTES};
+use scope_file::results::Results;
 
 use super::palette as pal;
-use super::summary::{ChipTone, chip_tone};
 
-mod ends;
+mod losses;
 mod paint;
+mod silhouettes;
 
-pub use ends::{Area, Borders, Shown};
+pub use losses::{Loss, LossArea, loss_areas};
 pub use paint::{
-    Canvas, HANDLE_HIT_PX, dashed_border, paint_area_borders, paint_areas, paint_axis, paint_caret,
-    paint_edge_sn, paint_frames, paint_hatched, paint_marker, paint_marker_edge,
-    paint_marker_handle, paint_match_frames, paint_match_slot, paint_scrollbar, paint_slots,
+    Canvas, HANDLE_HIT_PX, dashed_border, paint_axis, paint_caret, paint_edge_sn, paint_frames,
+    paint_hatched, paint_loss_borders, paint_loss_words, paint_losses, paint_marker,
+    paint_marker_edge, paint_marker_handle, paint_match_frames, paint_match_slot, paint_scrollbar,
+    paint_silhouettes, paint_slots, slot_shape,
 };
+pub use silhouettes::{Empty, silhouettes};
+
+/// What time 0 of the axis is, for its base label.
+pub const ORIGIN: &str = "from first frame";
 
 /// Width of the label column left of the timeline, px.
 pub const LABEL_COL_PX: f32 = 150.0;
@@ -176,25 +185,14 @@ pub fn scroll_for_drag(thumb_top: f32, content_h: f32, view_h: f32) -> f32 {
 
 // ---------------------------------------------------------------- frame look
 
-/// How a frame is coloured. The variants are in order of precedence: of two looks a frame has,
-/// the later one shows (`max`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// How a frame is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
     Normal,
-    /// Pale blue with a dashed border: no fault, but its copy or a part of its message lies beyond
-    /// an end of the capture ([`ends`]).
-    AtEnd,
-    /// Orange: late (above the allowed jitter of its network), its copy on the other network is
-    /// missing, or a warning with an orange chip names it.
-    Alert,
-    /// Pink: too far from its copy on the other network, late or not, or with another SN than
-    /// its copy: both copies look the same.
-    Apart,
-    /// Red: an SN out of sequence, a field a frame check found wrong, or a frame of the other
-    /// network on its port.
+    /// The analyzer found a fault in it.
     Red,
-    /// Grey: not parsed as VL, either unparsed or other traffic (ARP, other IPv4, TFTP), which
-    /// is labelled by its protocol, or sent by the capturing host.
+    /// The analyzer did not make a check of it, or it is no VL frame: not parsed, other traffic (ARP,
+    /// other IPv4, TFTP), or sent by the capturing host.
     Grey,
 }
 
@@ -204,55 +202,42 @@ impl Look {
     pub fn colours(self) -> (egui::Color32, egui::Color32, egui::Color32) {
         match self {
             Self::Normal => (pal::FRAME_LIGHT, pal::FRAME_DARK, pal::FRAME_TEXT),
-            Self::AtEnd => (pal::AT_END_LIGHT, pal::AT_END_DARK, pal::AT_END_TEXT),
-            Self::Alert => (pal::ALERT_LIGHT, pal::ALERT_DARK, pal::ALERT_TEXT),
-            Self::Apart => (pal::APART_LIGHT, pal::APART_DARK, pal::APART_TEXT),
             Self::Red => (pal::RED_LIGHT, pal::RED_DARK, pal::RED_TEXT),
             Self::Grey => (pal::UNPARSED_LIGHT, pal::UNPARSED_DARK, pal::UNPARSED_TEXT),
         }
     }
 }
 
-/// The look of the frames a warning names, from the tone of its chip: a warning and its frames
-/// have one colour, and the chip is drawn as such a frame (`ChipTone::colours`).
-#[must_use]
-pub fn tone_look(tone: ChipTone) -> Look {
-    match tone {
-        ChipTone::Orange => Look::Alert,
-        ChipTone::Red => Look::Red,
-        ChipTone::Pink => Look::Apart,
-        ChipTone::Grey => Look::Grey,
-    }
-}
-
-/// Look of a frame: grey for unparsed, other traffic and the capturing host's frames, then the
-/// strongest of `warned` (from the warnings that name it, [`warned_looks`]), too far from its
-/// copy (as the model's `CopySkew` warning) and late (above `allowed_ns`, as its `Late` warning).
-#[must_use]
-pub fn frame_look(f: &Frame, allowed_ns: Option<i64>, warned: Look) -> Look {
-    let own = if !matches!(f.kind, FrameKind::Data) || f.from_host {
-        Look::Grey
-    } else if f.is_apart() {
-        Look::Apart
-    } else if f.is_late(allowed_ns) {
-        Look::Alert
-    } else {
-        Look::Normal
+/// The look of each frame per channel, by the reasons of `results`: a fault wins over a check not made.
+fn looks(run: &Run, results: &Results) -> Vec<Vec<Look>> {
+    let own = |f: &Frame| {
+        if matches!(f.kind, FrameKind::Data) && !f.from_host {
+            Look::Normal
+        } else {
+            Look::Grey
+        }
     };
-    own.max(warned)
+    let channels = run.channels.iter();
+    let mut looks: Vec<Vec<Look>> = channels
+        .map(|c| c.frames.iter().map(own).collect())
+        .collect();
+    for (channel, frame, reason) in results.frames() {
+        let Some(look) = (looks.get_mut(channel)).and_then(|c| c.get_mut(frame as usize)) else {
+            continue;
+        };
+        match reason.kind {
+            Kind::Failure => *look = Look::Red,
+            Kind::NotJudged if *look != Look::Red => *look = Look::Grey,
+            Kind::NotJudged | Kind::InputError => {}
+        }
+    }
+    looks
 }
 
-/// Outline of a frame's box, if any: unparsed frames (red-orange, label `?`) win over the host
-/// mark (`from_host`, the capturing host's own frames).
+/// Outline of a frame's box: that of the frames the capturing host sent (`from_host`), none for others.
 #[must_use]
 pub fn outline_of(f: &Frame) -> Option<egui::Color32> {
-    if matches!(f.kind, FrameKind::Unparsed(_)) {
-        Some(pal::TEXT_ERROR)
-    } else if f.from_host {
-        Some(pal::HOST_MARK)
-    } else {
-        None
-    }
+    f.from_host.then_some(pal::HOST_MARK)
 }
 
 // ---------------------------------------------------------------- box geometry
@@ -309,12 +294,12 @@ pub fn box_geom(x0: f32, px_per_ns: f32, wire_ns: Option<i64>, captured: u16) ->
 // ---------------------------------------------------------------- labels
 
 /// Label candidates of a frame, longest first: `VL:SN` then `SN` in a channel row (several VLs
-/// share it), `SN<n>` then `<n>` in a VL row. Other traffic is labelled by its protocol; an
-/// unparsed frame by `?`.
+/// share it), `SN<n>` then `<n>` in a VL row. Other traffic is labelled by its protocol, an
+/// unparsed frame by `not parsed`.
 #[must_use]
 pub fn frame_labels(f: &Frame, channel_row: bool) -> [Option<String>; 2] {
     match f.kind {
-        FrameKind::Unparsed(_) => return [Some("?".to_owned()), None],
+        FrameKind::Unparsed(_) => return [Some("not parsed".to_owned()), None],
         FrameKind::Other(p) => return [Some(p.name()), None],
         FrameKind::Data => {}
     }
@@ -351,14 +336,11 @@ pub fn fmt_bag(bag_ns: i64) -> String {
     format!("{s} ms")
 }
 
-/// Subtitle of a VL row.
+/// Subtitle of the row of `vl`: what the table says of it; `None` without a word there.
 #[must_use]
-pub fn vl_subtitle(bag_ns: i64, lmax: u16) -> String {
-    if bag_ns <= 0 {
-        "not in the table".to_owned()
-    } else {
-        format!("BAG {} · Lmax {lmax}", fmt_bag(bag_ns))
-    }
+pub fn vl_subtitle(vl: &VlRow) -> Option<String> {
+    let (bag_ns, lmax) = vl.bag_ns.zip(vl.lmax)?;
+    Some(format!("BAG {} · Lmax {lmax}", fmt_bag(bag_ns)))
 }
 
 // ---------------------------------------------------------------- index
@@ -372,9 +354,6 @@ pub struct RowIndex {
     /// Start + time on the wire (+1 ns when unknown, so the frame has an extent).
     pub ends: Vec<i64>,
     pub max_wire: i64,
-    at_end: LookCount,
-    alert: LookCount,
-    apart: LookCount,
     red: LookCount,
     grey: LookCount,
 }
@@ -412,17 +391,13 @@ impl RowIndex {
             ix.max_wire = ix.max_wire.max(wire);
             row_looks.push(looks[i as usize]);
         }
-        ix.at_end = LookCount::new(&row_looks, Look::AtEnd);
-        ix.alert = LookCount::new(&row_looks, Look::Alert);
-        ix.apart = LookCount::new(&row_looks, Look::Apart);
         ix.red = LookCount::new(&row_looks, Look::Red);
         ix.grey = LookCount::new(&row_looks, Look::Grey);
         ix
     }
 
-    /// Look of a bar standing for the frames `k` of this row: red when any is, else apart when
-    /// any is, else alert when any is, grey when all are grey, at an end when the others are, else
-    /// normal.
+    /// Look of a bar standing for the frames `k` of this row: red when any is, grey when all are
+    /// grey, else normal.
     #[must_use]
     pub fn look_of(&self, k: Range<usize>) -> Look {
         if k.is_empty() {
@@ -431,14 +406,8 @@ impl RowIndex {
         let n = u32::try_from(k.len()).unwrap_or(u32::MAX);
         if self.red.of(&k) > 0 {
             Look::Red
-        } else if self.apart.of(&k) > 0 {
-            Look::Apart
-        } else if self.alert.of(&k) > 0 {
-            Look::Alert
         } else if self.grey.of(&k) == n {
             Look::Grey
-        } else if self.grey.of(&k) + self.at_end.of(&k) == n {
-            Look::AtEnd
         } else {
             Look::Normal
         }
@@ -451,140 +420,77 @@ pub struct ChannelIndex {
     pub looks: Vec<Look>,
     pub all: RowIndex,
     pub vls: Vec<RowIndex>,
-    /// The allowed jitter of its network ([`Run::allowed_jitter_ns`]).
-    pub allowed_ns: Option<i64>,
-    /// Where its rows have an area without frames.
-    pub borders: Borders,
+    /// The schedule over it, as its result tells it.
+    pub layer: Option<Arc<Layer>>,
+    /// The entries without a frame of each VL row; empty without a layer.
+    pub empty: Vec<Empty>,
+    /// Where its link was lost.
+    pub losses: Vec<Loss>,
+    /// The capture host sent some of its frames.
+    pub from_host: bool,
 }
 
-/// Everything the timeline needs beyond the run, computed once at load.
+impl ChannelIndex {
+    /// The entries of the schedule in the VL row `row`; none without a layer.
+    #[must_use]
+    pub fn slots(&self, row: usize) -> &[Due] {
+        self.layer.as_ref().map_or(&[], |layer| layer.row(row))
+    }
+
+    /// `bounds` with the times of the schedule in them.
+    fn bounds(&self, bounds: (i64, i64)) -> (i64, i64) {
+        let rows = (0..self.vls.len()).map(|row| self.slots(row));
+        let times = rows.filter_map(|row| Some((row.first()?.t_ns, row.last()?.t_ns)));
+        let ends = self.empty.iter().filter_map(Empty::end);
+        let times = times.chain(ends.map(|end| (end, end)));
+        times.fold(bounds, |(lo, hi), (first, last)| {
+            (lo.min(first), hi.max(last))
+        })
+    }
+}
+
+/// Everything the timeline needs beyond the run, computed at load and when a result comes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineIndex {
     pub channels: Vec<ChannelIndex>,
-    /// First and last time of the run (frames, their wire time, slots and their windows), ns.
+    /// First and last time of the run (frames and their wire time, the schedule over them), ns.
     pub bounds: (i64, i64),
-    /// First and last time of the VL traffic (VL frames and the slots shown), ns: what
-    /// "Fit all" and the first window show; the run's `bounds` when there is none.
+    /// First and last time of the VL frames, ns: what "Fit all" and the first window show; the
+    /// run's `bounds` when there is none.
     pub traffic: (i64, i64),
-    /// What of the ends of the capture is drawn, for the legend.
-    pub ends: Shown,
 }
 
 impl TimelineIndex {
+    /// The index of `run` with what `results` say of its frames.
     #[must_use]
-    pub fn new(run: &Run) -> Self {
-        let mut warned = warned_looks(run);
-        ends::mark_at_end(run, &mut warned);
-        let bounds = run_bounds(run);
-        let borders = ends::borders(run, bounds);
-        let channels: Vec<ChannelIndex> = run
-            .channels
-            .iter()
-            .enumerate()
-            .map(|(c, ch)| {
-                let allowed = run.allowed_jitter_ns(ch.net);
-                let looks: Vec<Look> = ch
-                    .frames
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| frame_look(f, allowed, warned[c][i]))
-                    .collect();
-                let all = RowIndex::new(0..idx32(ch.frames.len()), ch, &looks);
-                let vls = ch
-                    .vls
-                    .iter()
+    pub fn new(run: &Run, results: &Results) -> Self {
+        let speed_mbps = run.speed_mbps().unwrap_or(0);
+        let channels = run.channels.iter().zip(looks(run, results)).enumerate();
+        let channels = channels.map(|(c, (ch, looks))| {
+            let layer = results.layer(c).cloned();
+            let empty = layer.iter().flat_map(|layer| {
+                let vls = ch.vls.iter().enumerate();
+                vls.map(|(row, v)| Empty::new(layer.row(row), v.lmax.unwrap_or(0), speed_mbps))
+            });
+            ChannelIndex {
+                all: RowIndex::new(0..idx32(ch.frames.len()), ch, &looks),
+                vls: (ch.vls.iter())
                     .map(|v| RowIndex::new(v.frames.iter().copied(), ch, &looks))
-                    .collect();
-                ChannelIndex {
-                    looks,
-                    all,
-                    vls,
-                    allowed_ns: allowed,
-                    borders: borders[c],
-                }
-            })
-            .collect();
-        let at_end = |c: &ChannelIndex| c.looks.contains(&Look::AtEnd);
-        let ends = Shown {
-            areas: borders.iter().any(|&b| b != Borders::default()),
-            frames: channels.iter().any(at_end),
-        };
+                    .collect(),
+                looks,
+                empty: empty.collect(),
+                layer,
+                losses: losses::losses(ch),
+                from_host: ch.host_frames() > 0,
+            }
+        });
+        let channels: Vec<_> = channels.collect();
+        let bounds = channels.iter().fold(run_bounds(run), |b, c| c.bounds(b));
         Self {
             channels,
             bounds,
             traffic: traffic_bounds(run).unwrap_or(bounds),
-            ends,
         }
-    }
-}
-
-/// What time 0 of the axis is, for the axis base label: the reference channel's first slot
-/// ([`Run::origin_channel`]), else the first frame.
-#[must_use]
-pub fn origin_label(run: &Run) -> &'static str {
-    if run.origin_channel.is_some() {
-        "from first slot"
-    } else {
-        "from first frame"
-    }
-}
-
-/// Per channel and frame, the strongest look the warnings that name the frame give it
-/// ([`tone_look`] of their chip): the frame a warning names, its `other` (the other copy, or the
-/// frame whose copy is missing), and the frames a warning once per port or run stands for
-/// ([`stands_for`]).
-#[must_use]
-pub fn warned_looks(run: &Run) -> Vec<Vec<Look>> {
-    let mut looks: Vec<Vec<Look>> = run
-        .channels
-        .iter()
-        .map(|ch| vec![Look::Normal; ch.frames.len()])
-        .collect();
-    for w in run.warnings.iter().filter(|w| w.kind.names_target()) {
-        let look = tone_look(chip_tone(w.kind));
-        for (c, i) in w.channel.zip(w.frame).into_iter().chain(w.other) {
-            if let Some(l) = looks.get_mut(c).and_then(|ch| ch.get_mut(i as usize)) {
-                *l = (*l).max(look);
-            }
-        }
-        let Some((pick, ports)) = stands_for(w.kind) else {
-            continue;
-        };
-        for (c, ch) in run.channels.iter().enumerate() {
-            if ports == Ports::Own && w.channel != Some(c) {
-                continue;
-            }
-            for (l, f) in looks[c].iter_mut().zip(&ch.frames) {
-                if pick(f, ch.net) {
-                    *l = (*l).max(look);
-                }
-            }
-        }
-    }
-    looks
-}
-
-/// Whether a frame on a port of the given network is one a warning stands for.
-type FramePick = fn(&Frame, Net) -> bool;
-
-/// The ports whose frames a warning stands for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ports {
-    /// The port of the warning.
-    Own,
-    /// Every port: a warning once per run.
-    Every,
-}
-
-/// Which frames a warning of `kind` stands for beyond the one it names, as the model counts
-/// them, and on which ports: the frames of the other network on the port, the host's frames,
-/// those whose network came from the interface.
-fn stands_for(kind: WarningKind) -> Option<(FramePick, Ports)> {
-    match kind {
-        WarningKind::NetworksMixed { .. } => Some((Frame::names_other_net, Ports::Own)),
-        WarningKind::HostFrame => Some((|f, _| f.from_host, Ports::Own)),
-        WarningKind::NetworkFromInterface => Some((|f, _| f.net_from_iface, Ports::Every)),
-        _ => None,
     }
 }
 
@@ -592,13 +498,12 @@ fn stands_for(kind: WarningKind) -> Option<(FramePick, Ports)> {
 /// an earlier, longer one.
 const LAST_FRAMES_FOR_END: usize = 64;
 
-/// First and last time of the run, ns; `(0, 2 us)` for a run without frames or slots.
+/// First and last time of the run, ns; `(0, 2 us)` for a run without frames.
 #[must_use]
 pub fn run_bounds(run: &Run) -> (i64, i64) {
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
     for ch in &run.channels {
-        let allowed = run.allowed_jitter_ns(ch.net).unwrap_or(0);
         if let (Some(first), Some(last)) = (ch.frames.first(), ch.frames.last()) {
             lo = lo.min(first.t_ns);
             let end = ch
@@ -611,7 +516,6 @@ pub fn run_bounds(run: &Run) -> (i64, i64) {
                 .unwrap_or(last.t_ns);
             hi = hi.max(end);
         }
-        slot_span(ch, allowed, &mut lo, &mut hi);
     }
     if lo > hi {
         (0, view::MIN_SPAN_NS)
@@ -620,23 +524,8 @@ pub fn run_bounds(run: &Run) -> (i64, i64) {
     }
 }
 
-/// Widens `lo..hi` by the channel's shown slots (not `outside`) and the window of `allowed`
-/// ns after them.
-fn slot_span(ch: &Channel, allowed: i64, lo: &mut i64, hi: &mut i64) {
-    for v in &ch.vls {
-        let shown = |s: &&Slot| !s.outside;
-        if let (Some(first), Some(last)) =
-            (v.slots.iter().find(shown), v.slots.iter().rev().find(shown))
-        {
-            *lo = (*lo).min(first.t_ns);
-            *hi = (*hi).max(last.t_ns.saturating_add(allowed));
-        }
-    }
-}
-
-/// First and last time of the VL traffic: VL frames (with their wire time) and the shown
-/// slots with their windows; `None` without a VL frame. Other traffic and unparsed frames before or
-/// after it (a table load by TFTP, the next case) are left out.
+/// First and last time of the VL frames with their wire time; `None` without one. Other traffic and
+/// unparsed frames before or after them (a table load by TFTP, the next case) are left out.
 #[must_use]
 pub fn traffic_bounds(run: &Run) -> Option<(i64, i64)> {
     let mut lo = i64::MAX;
@@ -649,8 +538,6 @@ pub fn traffic_bounds(run: &Run) -> Option<(i64, i64)> {
         for f in vl {
             hi = hi.max(f.t_ns.saturating_add(f.wire_ns.unwrap_or(1)));
         }
-        let allowed = run.allowed_jitter_ns(ch.net).unwrap_or(0);
-        slot_span(ch, allowed, &mut lo, &mut hi);
     }
     (lo <= hi).then_some((lo, hi))
 }
@@ -797,7 +684,7 @@ pub fn minimap_seek(frac: f32, bounds: (i64, i64), view: ViewWindow) -> ViewWind
     .clamped(bounds)
 }
 
-/// A 1 ms window centred on `t_ns`, kept within the run (a warning chip's jump).
+/// A 1 ms window centred on `t_ns`, kept within the run.
 #[must_use]
 pub fn jump_window(t_ns: i64, bounds: (i64, i64)) -> ViewWindow {
     const SPAN: i64 = 1_000_000;

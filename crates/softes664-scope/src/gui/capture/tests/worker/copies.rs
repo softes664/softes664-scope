@@ -21,13 +21,13 @@ fn stopped_here() -> Script {
 
 /// Up to `files` after a Connect that finds the capture ended.
 fn found_ended() -> Script {
-    let last = Some((FILE, done(4)));
-    coming_back(over(), vec![status(None, last), files(&[FILE])])
+    let last = Some(done(4));
+    coming_back(over(), vec![status(None, last)])
 }
 
-/// The answer to a `fetch` whose bytes do not match their sum.
-fn damaged() -> (&'static str, Vec<u8>) {
-    sent(b"file", "0".repeat(64))
+/// The answers to a copy whose recording does not match its sum.
+fn damaged() -> Script {
+    copying(sent(b"file", "0".repeat(64)))
 }
 
 /// Connects to the agent in `dir`, captures and presses Stop; until the session has ended.
@@ -45,14 +45,14 @@ fn come_back(dir: &Path, m: &mut Machine) -> Vec<Report> {
     until_ended(&w, m)
 }
 
-/// The capture has not come: `lines` say so, nothing of it is in the folder here, and the next
+/// The capture has not come: `lines` say so, nothing but its table is in its folder here, and the next
 /// Connect asks for it again when it is `kept`.
 #[track_caller]
 fn assert_not_copied(dir: &Path, m: &mut Machine, lines: &[&str], kept: bool) {
     assert_eq!((told(m), &m.phase), (texts(lines), &Phase::Idle));
     assert_eq!(m.take_opened(), None);
     assert_eq!(m.back().own.is_some(), kept, "{lines:?}");
-    assert_eq!(copies(dir), [0; 0], "{lines:?}");
+    assert_eq!(here(dir), KEPT, "{lines:?}");
 }
 
 fn texts(lines: &[&str]) -> Vec<String> {
@@ -60,24 +60,28 @@ fn texts(lines: &[&str]) -> Vec<String> {
 }
 
 /// Wherever the connection is lost, as often as it is: the next Connect fetches the file, and says
-/// only that the capture has ended, which the user knows.
+/// only that the capture has ended, which the user knows. The files come into the folder of the table.
 #[test]
 fn a_copy_that_a_lost_connection_ended_is_tried_again() {
-    let whole = fetched(b"file").remove(0).1;
+    let all = whole(&recorded()).1;
     let cut = |bytes: &[u8]| ("fetch", bytes.to_vec());
-    for last in [
-        cut(b""),
-        cut(b"{\"ev\":\"da"),
-        half(),
-        cut(&whole[..whole.len() - 1]),
-    ] {
-        let shown = String::from_utf8_lossy(&last.1).into_owned();
+    for (n, last) in [
+        // the note does not come
+        vec![cut(b"")],
+        copying(cut(b"")),
+        copying(cut(b"{\"ev\":\"da")),
+        copying(half()),
+        copying(cut(&all[..all.len() - 1])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let tmp = tempfile::tempdir().unwrap();
-        let lost = || vec![last.clone(), CLOSE];
+        let lost = || [last.clone(), vec![CLOSE]].concat();
         let scripts = vec![
             [stopped_here(), lost()].concat(),
             [found_ended(), lost()].concat(),
-            [found_ended(), fetched(b"file")].concat(),
+            [found_ended(), fetched()].concat(),
         ];
         let expected: Vec<_> = scripts.iter().map(|s| names(s)).collect();
         let peer = scripted_each(tmp.path(), scripts);
@@ -95,10 +99,9 @@ fn a_copy_that_a_lost_connection_ended_is_tried_again() {
             } => Some(line.clone()),
             _ => None,
         });
-        assert_eq!(sentence, Some(Line::good(words::ENDED)), "{shown:?}");
-        let dest = tmp.path().join("mac").join(FILE);
-        assert_copied(&mut m, &dest);
-        assert_eq!(fs::read(dest).unwrap(), b"file");
+        assert_eq!(sentence, Some(Line::good(words::ENDED)), "{n}");
+        assert_here(tmp.path(), &mut m);
+        assert_eq!(here(tmp.path()), WHOLE);
         assert_eq!(
             m.back(),
             Back {
@@ -106,7 +109,7 @@ fn a_copy_that_a_lost_connection_ended_is_tried_again() {
                 ..Back::default()
             }
         );
-        assert_eq!(peer.join().unwrap(), expected, "{shown:?}");
+        assert_eq!(peer.join().unwrap(), expected, "{n}");
     }
 }
 
@@ -128,8 +131,7 @@ fn a_connection_lost_before_the_copy_begins_keeps_the_capture() {
     let lines = [NOT_COPIED, OVER, "The connection was lost."];
     assert_not_copied(tmp.path(), &mut m, &lines, true);
     come_back(tmp.path(), &mut m);
-    let closed = "Cannot connect: the capture machine closed the connection.";
-    assert_not_copied(tmp.path(), &mut m, &[closed, OVER], true);
+    assert_not_copied(tmp.path(), &mut m, &lines, true);
     assert!(!m.back().copy_failed);
     peer.join().unwrap();
 }
@@ -140,8 +142,8 @@ fn a_connection_lost_before_the_copy_begins_keeps_the_capture() {
 fn a_damaged_copy_deletes_nothing_and_does_not_hold_up_the_next_capture() {
     let tmp = tempfile::tempdir().unwrap();
     let scripts = vec![
-        [stopped_here(), vec![damaged()]].concat(),
-        [found_ended(), vec![damaged()]].concat(),
+        [stopped_here(), damaged()].concat(),
+        [found_ended(), damaged()].concat(),
         [greeting(None), started()].concat(),
     ];
     let expected: Vec<_> = scripts.iter().map(|s| names(s)).collect();
@@ -166,9 +168,9 @@ fn a_damaged_copy_deletes_nothing_and_does_not_hold_up_the_next_capture() {
 fn a_damaged_copy_is_tried_once_more_over_a_lost_connection() {
     let tmp = tempfile::tempdir().unwrap();
     let scripts = vec![
-        [stopped_here(), vec![damaged()]].concat(),
-        [found_ended(), vec![half(), CLOSE]].concat(),
-        [found_ended(), vec![damaged()]].concat(),
+        [stopped_here(), damaged()].concat(),
+        [found_ended(), copying(half()), vec![CLOSE]].concat(),
+        [found_ended(), damaged()].concat(),
     ];
     let peer = scripted_each(tmp.path(), scripts);
     let mut m = stop_a_capture(tmp.path());
@@ -181,11 +183,12 @@ fn a_damaged_copy_is_tried_once_more_over_a_lost_connection() {
     peer.join().unwrap();
 }
 
-/// The folder of the captures cannot be made; once it can, the next Connect brings the file.
+/// The folder of the captures cannot be made, not at the start either; once it can, the next Connect
+/// brings the files and writes the table.
 #[test]
 fn a_fault_of_this_computer_can_be_put_right() {
     let tmp = tempfile::tempdir().unwrap();
-    let scripts = vec![stopped_here(), [found_ended(), fetched(b"file")].concat()];
+    let scripts = vec![stopped_here(), [found_ended(), fetched()].concat()];
     let expected: Vec<_> = scripts.iter().map(|s| names(s)).collect();
     let peer = scripted_each(tmp.path(), scripts);
     let mac = tmp.path().join("mac");
@@ -198,43 +201,28 @@ fn a_fault_of_this_computer_can_be_put_right() {
 
     fs::remove_file(&mac).unwrap();
     come_back(tmp.path(), &mut m);
-    assert_copied(&mut m, &mac.join(FILE));
+    assert_here(tmp.path(), &mut m);
+    assert_eq!(here(tmp.path()), WHOLE);
     assert_eq!(peer.join().unwrap(), expected);
 }
 
-/// The copy after the minute: only a Cancel and a file that is gone end it for good.
+/// The copy after the minute: only a Cancel ends it for good.
 #[test]
 fn the_copy_of_a_capture_that_ended_away() {
-    let no_file = proto::no_such_file(FILE);
-    let gone = ("fetch", line(&Event::error("fetch", &no_file)));
     let lost = "The connection was lost.";
     for (what, fetch, cancels, lines) in [
         (
             "lost",
-            vec![half(), CLOSE],
+            [copying(half()), vec![CLOSE]].concat(),
             false,
             &[NOT_COPIED, OVER, lost][..],
         ),
-        (
-            "damaged",
-            vec![damaged()],
-            false,
-            &[NOT_COPIED, OVER, DAMAGED],
-        ),
+        ("damaged", damaged(), false, &[NOT_COPIED, OVER, DAMAGED]),
         (
             "cancelled",
-            vec![half()],
+            copying(half()),
             true,
             &[words::ENDED_AWAY, words::COPY_CANCELLED],
-        ),
-        (
-            "gone",
-            vec![gone],
-            false,
-            &[
-                words::ENDED_AWAY,
-                "The file is no longer on the capture machine.",
-            ],
         ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -270,63 +258,58 @@ fn refused(cmd: &'static str, why: &str) -> (&'static str, Vec<u8>) {
     (cmd, line(&Event::error(cmd, why)))
 }
 
-/// The agent leaves a file out of its list that it cannot open now. Only the refusal of the fetch
-/// says why; the file is not said to be gone, and it comes once the agent can read it.
+/// The agent cannot open the recording now: it is not said to be gone, and it comes once the agent can.
 #[test]
 fn a_file_that_the_agent_cannot_read_now_is_not_gone() {
     let tmp = tempfile::tempdir().unwrap();
-    let unlisted = |last| coming_back(over(), vec![status(None, last), files(&[])]);
-    let unreadable = || {
-        let why = format!("{FILE}: Permission denied (os error 13)");
-        vec![refused("fetch", &why)]
-    };
+    let why = format!("{RECORDING}: Permission denied (os error 13)");
     let scripts = vec![
-        [greeting(None), started(), vec![CLOSE]].concat(),
-        [unlisted(Some((FILE, done(4)))), unreadable()].concat(),
-        [found_ended(), fetched(b"file")].concat(),
+        [stopped_here(), copying(refused("fetch", &why))].concat(),
+        [found_ended(), fetched()].concat(),
     ];
     let expected: Vec<_> = scripts.iter().map(|s| names(s)).collect();
     let peer = scripted_each(tmp.path(), scripts);
-    let (w, mut m) = connect(tmp.path());
-    start(&w, &mut m);
-    until_ended(&w, &mut m);
-    come_back(tmp.path(), &mut m);
-    let why = format!("{FILE}: Permission denied (os error 13).");
+    let mut m = stop_a_capture(tmp.path());
+    let why = format!("{why}.");
     assert_not_copied(tmp.path(), &mut m, &[NOT_COPIED, OVER, &why], true);
     come_back(tmp.path(), &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(FILE));
-    let got = peer.join().unwrap();
-    assert_eq!(got[1..], expected[1..]);
-
-    // the same right after the capture, whose size the agent does not say
-    let tmp = tempfile::tempdir().unwrap();
-    let end = vec![status(None, None), released(), files(&[])];
-    let script = [greeting(None), started(), end, unreadable()].concat();
-    let peer = scripted(tmp.path(), script);
-    let (w, mut m) = connect(tmp.path());
-    start(&w, &mut m);
-    until_ended(&w, &mut m);
-    assert_not_copied(tmp.path(), &mut m, &[NOT_COPIED, OVER, &why], true);
-    peer.join().unwrap();
+    assert_here(tmp.path(), &mut m);
+    assert_eq!(peer.join().unwrap(), expected);
 }
 
-/// A file that is not in the list, but there when it is asked for by name.
+/// Nobody knows how the capture ended, and the agent leaves out of its list what it cannot open now: that
+/// proves nothing, so the next Connect looks once more, and nobody says where the file is.
 #[test]
-fn a_file_that_is_not_listed_is_fetched_by_its_name() {
-    let tmp = tempfile::tempdir().unwrap();
-    let found = vec![status(None, Some((FILE, done(4)))), files(&[])];
-    let scripts = vec![
-        [greeting(None), started(), vec![CLOSE]].concat(),
-        [coming_back(over(), found), fetched(b"file")].concat(),
-    ];
-    let expected = names(&scripts[1]);
-    let peer = scripted_each(tmp.path(), scripts);
-    let (w, mut m) = connect(tmp.path());
-    start(&w, &mut m);
-    until_ended(&w, &mut m);
-    come_back(tmp.path(), &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(FILE));
-    assert_eq!(peer.join().unwrap()[1], expected);
+fn a_list_without_the_recording_proves_nothing() {
+    let unlisted = || vec![status(None, None), files(&["other-A.pcapng"])];
+    let nobody_knows = || coming_back(over(), unlisted());
+    let end = vec![status(None, None), released(), files(&[])];
+    let first = [greeting(None), started(), end].concat();
+    let why = "The capture machine lists no recording of it.";
+    for listed in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let second = if listed {
+            let found = vec![status(None, None), files(&[RECORDING])];
+            [coming_back(over(), found), fetched()].concat()
+        } else {
+            nobody_knows()
+        };
+        let scripts = vec![first.clone(), second];
+        let expected: Vec<_> = scripts.iter().map(|s| names(s)).collect();
+        let peer = scripted_each(tmp.path(), scripts);
+        let (w, mut m) = connect(tmp.path());
+        start(&w, &mut m);
+        until_ended(&w, &mut m);
+        assert_not_copied(tmp.path(), &mut m, &[NOT_COPIED, OVER, why], true);
+        come_back(tmp.path(), &mut m);
+        if listed {
+            assert_here(tmp.path(), &mut m);
+        } else {
+            let lines = [words::ENDED, NOT_COPIED, why];
+            assert_not_copied(tmp.path(), &mut m, &lines, false);
+        }
+        assert_eq!(peer.join().unwrap(), expected);
+    }
 }
 
 /// The agent cannot list its files, or answers the question with something else: that counts as a
@@ -334,13 +317,12 @@ fn a_file_that_is_not_listed_is_fetched_by_its_name() {
 #[test]
 fn a_list_of_files_that_always_fails_does_not_hold_up_the_next_capture() {
     let why = "/data/captures: Permission denied (os error 13)";
-    let no_file = format!("{FILE}: Permission denied (os error 13)");
-    let refused_both = vec![refused("files", why), refused("fetch", &no_file)];
+    let refused = vec![refused("files", why)];
     let other_answer = vec![("files", line(&Event::Released { id: "r-1".into() }))];
-    for fails in [refused_both, other_answer] {
+    for fails in [refused, other_answer] {
         let tmp = tempfile::tempdir().unwrap();
         let found = || {
-            let found = coming_back(over(), vec![status(None, Some((FILE, done(4))))]);
+            let found = coming_back(over(), vec![status(None, None)]);
             [found, fails.clone()].concat()
         };
         let scripts = vec![

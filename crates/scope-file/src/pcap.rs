@@ -6,9 +6,9 @@
 //!
 //! Magic `0xA1B2C3D4` (us stamps) and `0xA1B23C4D` (ns stamps), either byte order; link type
 //! Ethernet (1) only. A record cut by the end of the file gives the records before it and a
-//! `FileTruncated` warning (the Python reference raises instead).
+//! `FileTruncated` fact (the Python reference raises instead).
 
-use scope_core::model::{RawChannel, Warning, WarningKind};
+use scope_core::model::{Fact, FactKind, RawChannel};
 
 mod decode;
 mod write;
@@ -28,7 +28,7 @@ pub struct Pcap {
     /// All records as one interface (`IFACE`, network unknown); stamps in ns.
     pub channel: RawChannel,
     /// `FileTruncated` when the file ends inside a record.
-    pub warnings: Vec<Warning>,
+    pub facts: Vec<Fact>,
 }
 
 /// Reads a classic pcap from its bytes.
@@ -39,12 +39,12 @@ pub fn read(data: &[u8]) -> Result<Pcap, PcapError> {
     let capture = decode(data)?;
     let mut channel = RawChannel::new(IFACE, None);
     for r in &capture.records {
-        channel.push(r.stamp_ns, r.data);
+        channel.push_cut(r.stamp_ns, r.data, r.origlen);
     }
-    let mut warnings = Vec::new();
+    let mut facts = Vec::new();
     if capture.truncated {
         let frames = capture.records.len() as u64;
-        warnings.push(Warning::run(WarningKind::FileTruncated { frames }));
+        facts.push(Fact::of_run(FactKind::FileTruncated { frames }));
     }
-    Ok(Pcap { channel, warnings })
+    Ok(Pcap { channel, facts })
 }

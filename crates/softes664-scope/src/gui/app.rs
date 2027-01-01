@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The viewer window: top bar, summary block, warning chips, marker bar, the timeline with its
+//! The viewer window: top bar, summary block, the row of verdicts, marker bar, the timeline with its
 //! axis and rows, minimap, legend and the details panel of the selected frame.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,25 +15,35 @@ use egui::{
 use scope_core::model::Run;
 use scope_core::query::Target;
 use scope_core::view::ViewWindow;
+use scope_file::capture::capture_path;
 use scope_file::open::OpenError;
+use scope_file::results::{self, Results};
 
 use super::capture;
 use super::chooser::{Chooser, What};
+use super::judge::{self, Chip, Stages};
 use super::markers::{self, Markers, Which};
 use super::palette as pal;
+#[cfg(target_os = "macos")]
+use super::quit_item::QuitItem;
 use super::search::Search;
 use super::start::Start;
-use super::summary::{self, Group, Item};
+use super::summary::{self, Item};
 use super::timeline::{self as tl, RowKind, RowLayout, TimelineIndex};
 
+mod analyzing;
 mod draw;
+mod judge_row;
 mod keys;
 mod legend;
 mod panel;
+mod reasons_panel;
 mod reveal;
 mod search_bar;
 mod top_bar;
 
+use analyzing::Analysis;
+use reasons_panel::ReasonsPanel;
 use reveal::{Reveal, Tween};
 
 /// Space right of the timeline, px.
@@ -47,15 +58,17 @@ const MINIMAP_TOP: i8 = 10;
 const MINIMAP_PANEL_H: f32 = MINIMAP_H + MINIMAP_TOP as f32 + PANEL_LINE_H;
 /// Narrowest drawn view window on the minimap, px.
 const MINIMAP_MIN_PX: f32 = 3.0;
+/// Space between two chips, px.
+const CHIP_GAP: f32 = 8.0;
 /// Space between the key and the value of a summary item, px.
 const KEY_GAP: f32 = 2.0;
 
-/// Title of the window: the program, and the path of the open run.
+/// Title of the window: the program, and the path of the open run ([`capture_path`]).
 #[must_use]
 pub fn window_title(path: Option<&Path>) -> String {
     path.map_or_else(
         || "softes664-scope".to_owned(),
-        |p| format!("softes664-scope: {}", p.display()),
+        |p| format!("softes664-scope: {}", capture_path(p).display()),
     )
 }
 
@@ -64,26 +77,37 @@ struct Doc {
     name: String,
     title: String,
     run: Run,
+    /// The results of the analyzer beside it.
+    results: Results,
+    /// The chips of the results.
+    chips: Vec<Chip>,
+    /// The runs of the analyzer on it.
+    analysis: Analysis,
+    reasons: ReasonsPanel,
     index: TimelineIndex,
     summary: Vec<Item>,
-    groups: Vec<Group>,
+    /// What the recording itself says of what it lacks.
+    facts: Vec<String>,
 }
 
 impl Doc {
     fn new(path: &Path, run: Run) -> Self {
-        let index = TimelineIndex::new(&run);
-        let summary = summary::summary(&run);
-        let groups = summary::groups(&run);
+        let results = results::find(&run);
+        let shown = capture_path(path);
         Self {
-            name: path.file_name().map_or_else(
-                || path.display().to_string(),
+            name: shown.file_name().map_or_else(
+                || shown.display().to_string(),
                 |n| n.to_string_lossy().into(),
             ),
             title: window_title(Some(path)),
+            reasons: ReasonsPanel::new(&run, &results),
+            analysis: Analysis::new(&run),
+            chips: judge::chips(&results, &Stages::default()),
+            index: TimelineIndex::new(&run, &results),
+            summary: summary::summary(&run),
+            facts: run.shown_facts().iter().map(ToString::to_string).collect(),
             run,
-            index,
-            summary,
-            groups,
+            results,
         }
     }
 }
@@ -114,6 +138,8 @@ pub struct App {
     /// The frame whose fields the details column last showed: a newly shown frame scrolls the
     /// column to its first red field, which may lie below the panel's height.
     fields_shown: Option<(usize, u32)>,
+    /// The frame whose columns still scroll to its red field, and the time of the first pass that did, s.
+    fields_scroll: Option<((usize, u32), f64)>,
     /// The search bar: its text, the matches and the one shown.
     search: Search,
     /// Give the search field the keyboard on its next draw.
@@ -124,6 +150,9 @@ pub struct App {
     capture: capture::Dialog,
     /// The system's file chooser, for "Open…" and for the capture dialog.
     chooser: Chooser,
+    /// While a command of a capture is at work: Cmd+Q asks as the button of the window does.
+    #[cfg(target_os = "macos")]
+    quit_item: Option<QuitItem>,
     /// Global keys taken from the input of this pass, applied at its start.
     pending_keys: Vec<keys::GlobalKey>,
     /// A text field had the keyboard at the end of the last pass: the keys stay with egui.
@@ -165,6 +194,11 @@ impl App {
         app
     }
 
+    /// From now on a signal that ends the viewer ends the commands of a capture first.
+    pub fn quit_on_signals(&self) -> io::Result<()> {
+        self.capture.commands.quit_on_signals()
+    }
+
     /// Starts on `start` of the open run (from [`super::start::resolve`]): a frame target is
     /// selected with its details shown; the target is revealed with [`Reveal::Start`], the 1 ms
     /// window centred on it, at once. A query opens the search bar with its matches, the target
@@ -199,6 +233,10 @@ impl App {
         self.field_sel = None;
         self.field_reveal = None;
         self.details_open = true;
+        if let Some(doc) = &mut self.doc {
+            let frame = (channel, frame);
+            doc.reasons.frame_selected(&doc.run, &doc.results, frame);
+        }
     }
 
     /// Sets the view window at once, stopping an animated move.
@@ -235,11 +273,14 @@ impl App {
             field_sel: None,
             field_reveal: None,
             fields_shown: None,
+            fields_scroll: None,
             search: Search::default(),
             focus_search: false,
             title: None,
             capture: capture::Dialog::new(),
             chooser: Chooser::new(),
+            #[cfg(target_os = "macos")]
+            quit_item: None,
             pending_keys: Vec::new(),
             text_input_last_frame: false,
             esc_held: false,
@@ -274,12 +315,13 @@ impl App {
         self.focus_search = false;
         self.title = Some(doc.title.clone());
         self.doc = Some(doc);
+        self.show_first_fault();
     }
 
     /// Opens `path` (from the file chooser or a drop); an error shows in the top bar and keeps the
     /// run that was open.
     fn open_path(&mut self, path: &Path) {
-        match scope_file::open::open(path) {
+        match scope_file::open(path) {
             Ok(run) => self.show(Doc::new(path, run)),
             Err(e) => self.error = Some(e),
         }
@@ -297,8 +339,9 @@ impl App {
         if let Some((what, file)) = self.chooser.answer() {
             match (what, file) {
                 (What::Capture, Some(path)) => self.open_path(&path),
-                (What::Capture, None) => {}
+                (What::Capture | What::TableOfCapture, None) => {}
                 (What::Table, file) => self.capture.table_chosen(file.as_deref()),
+                (What::TableOfCapture, Some(path)) => self.table_chosen(&path),
             }
             // this pass is drawn without it
             ctx.request_repaint();
@@ -355,44 +398,6 @@ impl App {
         });
         if closed.inner {
             self.summary_open = false;
-        }
-    }
-
-    /// One chip per kind of warning and network; a click searches for its warnings with the
-    /// chip's query and shows the first at or after the view centre.
-    fn warnings_bar(&mut self, ui: &mut egui::Ui) {
-        let Some(doc) = &self.doc else { return };
-        let mut go = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            ui.label(RichText::new("Warnings").color(pal::TEXT_DIM));
-            if doc.groups.is_empty() {
-                ui.label(RichText::new("none").color(pal::TEXT_DIM));
-            }
-            for group in &doc.groups {
-                let (bg, text) = summary::chip_tone(group.kind).colours();
-                let chip = egui::Button::new(
-                    RichText::new(summary::chip_text(&doc.run, group)).color(text),
-                )
-                .fill(bg)
-                // edged in its ground: without a stroke the button takes the style's border
-                .stroke(Stroke::new(1.0, bg))
-                .corner_radius(12);
-                let resp = ui.add(chip);
-                match summary::chip_query(group.kind, group.net) {
-                    None => {
-                        resp.on_hover_text("about the whole run or channel");
-                    }
-                    Some(q) => {
-                        if resp.on_hover_text(format!("click: find \"{q}\"")).clicked() {
-                            go = Some(q);
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(q) = go {
-            self.search_chip(&q);
         }
     }
 
@@ -495,13 +500,42 @@ enum FieldReveal {
 }
 
 impl eframe::App for App {
-    /// Takes the global keys out of the input unless a text field had the keyboard or the capture
-    /// dialog has the keys.
+    /// Takes the global keys out of the input unless a text field had the keyboard.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         keys::drop_held_escape(raw_input, &mut self.esc_held);
-        if self.doc.is_some() && !self.text_input_last_frame && !self.capture.takes_keys() {
+        if self.doc.is_some() && !self.text_input_last_frame {
             keys::take_keys(raw_input, &mut self.pending_keys);
         }
+    }
+
+    /// Refuses to close the window while a command of a capture is at work. Runs also while the window is
+    /// not painted.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let at_work = self.capture.renew(ctx);
+        #[cfg(target_os = "macos")]
+        if !at_work {
+            self.quit_item = None;
+        } else if self.quit_item.is_none() {
+            self.quit_item = QuitItem::closes_window();
+        }
+        let (closes, minimized) = ctx.input(|i| {
+            let window = i.viewport();
+            (window.close_requested(), window.minimized == Some(true))
+        });
+        if closes && at_work {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            self.capture.refuse_close();
+        }
+    }
+
+    /// Ends the commands of a capture and the analyzer: at Cmd-Q on macOS the program ends without
+    /// dropping the app.
+    fn on_exit(&mut self) {
+        self.capture.commands.quit();
+        self.doc = None;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -512,6 +546,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t));
         }
         self.drop_files(&ctx);
+        self.analyze(&ctx);
         let bar = |fill| {
             egui::Frame::new()
                 .fill(fill)
@@ -528,9 +563,7 @@ impl eframe::App for App {
                     .frame(bar(pal::BG).inner_margin(Margin::symmetric(16, 12)))
                     .show(ui, |ui| self.summary_bar(ui));
             }
-            egui::Panel::top("warnings")
-                .frame(bar(pal::BG).inner_margin(Margin::symmetric(16, 8)))
-                .show(ui, |ui| self.warnings_bar(ui));
+            self.judge_row(ui, bar(pal::BG).inner_margin(Margin::symmetric(16, 8)));
             egui::Panel::top("markers")
                 .exact_size(36.0)
                 .frame(bar(pal::BG))
@@ -557,6 +590,7 @@ impl eframe::App for App {
                     .show(ui, |ui| self.details_panel(ui));
             }
         }
+        self.reasons_beside(ui);
         let on_legend = egui::Panel::bottom("legend")
             .exact_size(legend::PANEL_H)
             .frame(
@@ -600,6 +634,17 @@ impl eframe::App for App {
         self.apply_marker_keys(&ctx);
         self.text_input_last_frame = ctx.text_edit_focused();
     }
+}
+
+/// A chip with `text` in the colours (ground, text), without a ground plain text.
+fn chip(text: &str, colours: (Option<Color32>, Color32)) -> egui::Button<'static> {
+    let (ground, colour) = colours;
+    let ground = ground.unwrap_or(Color32::TRANSPARENT);
+    egui::Button::new(RichText::new(text).color(colour))
+        .fill(ground)
+        // edged in its ground: without a stroke the button takes the style's border
+        .stroke(Stroke::new(1.0, ground))
+        .corner_radius(12)
 }
 
 /// `items` beside each other, each whole, in as many lines as they need.

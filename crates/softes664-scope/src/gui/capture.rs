@@ -3,8 +3,8 @@
 // softes664-scope: capture and visualization tool of softes664
 //! The capture dialog of `view`: the capture machine's address, an End System and its channels,
 //! the configuration table, then Start; while the capture runs its time and frames, and Stop.
-//! The finished file is copied to this computer and opens in the main view. Nothing is stored
-//! between runs.
+//! The finished capture is copied to a folder of its own on this computer, with the table and the note,
+//! and opens in the main view. Nothing else is stored between runs.
 //!
 //! Who starts a capture owns it. The dialog reserves the End System before the start, so nobody
 //! else stops its capture, and it neither shows nor stops one that is not its own. Closing the
@@ -20,20 +20,22 @@
 
 use std::time::Duration;
 
+mod commands;
 mod dialog;
 mod form;
 mod machine;
 mod own;
+mod popup;
 mod steady;
 mod table;
-mod table_search;
+mod terminal;
 mod widgets;
 mod words;
 mod worker;
 
 pub use dialog::Dialog;
 pub use machine::{Job, Machine, Phase, Report};
-pub use table::{ChosenTable, Origin, TableState};
+pub use table::ChosenTable;
 pub use worker::Worker;
 
 /// The two forms of an address, shown in the empty address field.
@@ -61,15 +63,19 @@ pub fn fmt_size(n: u64) -> String {
     }
 }
 
-/// A frame count: `1 frame`, `500 frames`.
-pub fn fmt_frames(n: u64) -> String {
-    format!("{n} {}", if n == 1 { "frame" } else { "frames" })
+/// A frame count: `1 frame`, `500 frames`, `frames unknown`.
+pub fn fmt_frames(n: Option<u64>) -> String {
+    match n {
+        Some(1) => "1 frame".into(),
+        Some(n) => format!("{n} frames"),
+        None => "frames unknown".into(),
+    }
 }
 
-/// Fraction of a copy done, 0..=1.
+/// Fraction of a copy done, 0..=1; 0 while its `size` is not known.
 pub fn progress(done: u64, size: u64) -> f32 {
     if size == 0 {
-        return 1.0;
+        return 0.0;
     }
     // display only
     (done.min(size) as f64 / size as f64) as f32

@@ -11,6 +11,9 @@ use scope_file::synth;
 
 use super::*;
 
+/// Nothing says how the clocks of two interfaces of another program are apart.
+const APART: FactKind = FactKind::ClocksApart;
+
 /// `file`, a pcapng, without our blocks: as another program writes it.
 fn without_ours(file: &[u8]) -> Vec<u8> {
     let word = |p: usize| u32::from_le_bytes(file[p..p + 4].try_into().unwrap());
@@ -47,9 +50,13 @@ fn frames(channel: &RawChannel) -> Vec<(i64, &[u8])> {
     channel.stamps.iter().copied().zip(bytes).collect()
 }
 
-/// The slot of each frame of channel `i`.
-fn slots(run: &Run, i: usize) -> Vec<Option<(u16, u32)>> {
-    run.channels[i].frames.iter().map(|f| f.slot).collect()
+/// The VL and the SN of each frame of channel `i`.
+fn sent(run: &Run, i: usize) -> Vec<(u16, u8)> {
+    run.channels[i]
+        .frames
+        .iter()
+        .map(|f| (f.vl, f.sn))
+        .collect()
 }
 
 /// Packs `capture` with `table` and no console log, and opens the packed file.
@@ -95,31 +102,51 @@ fn a_pcapng_of_two_interfaces_gives_both_networks() {
     assert_eq!(frames(&src.channels[0]), frames(&a));
     assert_eq!(frames(&src.channels[1]), frames(&b));
     let run = packed(&pcapng, &table);
-    let reference = slots(&open(&data().join("tx_100.pcap")).unwrap(), 0);
-    assert_eq!(slots(&run, 0), reference);
-    assert_eq!(slots(&run, 1), reference);
-    assert_eq!(
-        run_warnings(&run),
-        [
-            WarningKind::NoConsole,
-            NO_COUNTS,
-            WarningKind::CopySkewUnchecked
-        ]
-    );
+    let reference = sent(&open(&data().join("tx_100.pcap")).unwrap(), 0);
+    assert_eq!(sent(&run, 0), reference);
+    assert_eq!(sent(&run, 1), reference);
+    assert_eq!(run_facts(&run), [FactKind::NoConsole, NO_COUNTS, APART]);
 }
 
 #[test]
-fn a_cut_pcapng_is_read_up_to_the_cut_with_a_warning() {
+fn a_port_is_on_the_network_that_most_of_its_frames_name() {
+    // the first frame of each port came from the other network; a third port has no VL frame
+    let mut a = sample();
+    a.data[a.ranges[0].start + SRC_NET_AT] = SRC_NET_B;
+    let mut b = RawChannel::new("port2", None);
+    let mut idle = RawChannel::new("port3", None);
+    for (i, (stamp, bytes)) in frames(&sample()).into_iter().enumerate() {
+        let mut copy = bytes.to_vec();
+        copy[SRC_NET_AT] = if i == 0 { copy[SRC_NET_AT] } else { SRC_NET_B };
+        b.push(stamp, &copy);
+    }
+    idle.push(sample().stamps[0], &[0xff; 60]);
+    let pcapng = pcapng_of("plain_most", vec![idle, b, a]);
+    let run = open(&pcapng).unwrap();
+    let nets = |run: &Run| -> Vec<Option<Net>> { run.channels.iter().map(|c| c.net).collect() };
+    let want = [Some(Net::A), Some(Net::B), None];
+    assert_eq!(nets(&run), want);
+    let of_ports: Vec<_> = (run.stats.as_ref().unwrap().ifaces.iter())
+        .map(|i| i.net)
+        .collect();
+    assert_eq!(of_ports, [None, Some(Net::B), Some(Net::A)]);
+    // the packed file keeps them
+    let table = data().join("tx_100.table.bin");
+    assert_eq!(nets(&packed(&pcapng, &table)), want);
+}
+
+#[test]
+fn a_cut_pcapng_is_read_up_to_the_cut_and_says_so() {
     let pcapng = pcapng_of("plain_cut", vec![sample()]);
     let whole = fs::read(&pcapng).unwrap();
     fs::write(&pcapng, &whole[..whole.len() - 10]).unwrap();
     let table = data().join("tx_100.table.bin");
     let src = trio::read(&pcapng, Some(&table), None).unwrap();
     assert_eq!(frames(&src.channels[0]), frames(&sample())[..2239]);
-    let cut = WarningKind::FileTruncated { frames: 2239 };
+    let cut = FactKind::FileTruncated { frames: 2239 };
     assert_eq!(
-        run_warnings(&src.into_run()),
-        [WarningKind::NoConsole, cut, NO_COUNTS]
+        run_facts(&src.into_run()),
+        [FactKind::NoConsole, cut, NO_COUNTS]
     );
 }
 
@@ -137,16 +164,30 @@ fn file_without_meta_block_has_unknown_console_values() {
     fs::copy(data().join("tx_100.console.log"), trio::console_path(&out)).unwrap();
     let run = open(&out).unwrap();
     assert_eq!(
-        run_warnings(&run),
-        [
-            WarningKind::NoTable,
-            WarningKind::NoConsole,
-            NO_COUNTS,
-            WarningKind::SpeedUnknown
-        ]
+        run_facts(&run),
+        [FactKind::NoTable, FactKind::NoConsole, NO_COUNTS]
     );
-    assert_eq!(run.channels[0].net, Net::A);
+    assert_eq!(run.channels[0].net, Some(Net::A));
     assert_eq!(run.channels[0].frames.len(), 2240);
+}
+
+#[test]
+fn pack_keeps_the_original_length_of_a_frame_that_its_capture_cut() {
+    let dir = scratch("cut_frames");
+    let mut cut = fs::read(data().join("tx_100.pcap")).unwrap();
+    // the original length of the first record, behind the file header, its stamp and its captured length
+    cut[36..40].copy_from_slice(&1514_u32.to_le_bytes());
+    let decoded = scope_file::pcap::decode(&cut).unwrap();
+    assert_eq!(decoded.records[0].origlen, 1514);
+    let pcap = dir.join("run.pcap");
+    fs::write(&pcap, &cut).unwrap();
+    let source = trio::read(&pcap, None, None).unwrap();
+    assert_eq!(source.channels[0].cut, [(0, 1514)].into());
+    let packed = scope_file::pcapng::read(&source.write_to(Vec::new()).unwrap()).unwrap();
+    assert_eq!(packed.channels[0].cut, source.channels[0].cut);
+    assert_eq!(frames(&packed.channels[0]), frames(&source.channels[0]));
+    // the frames of the sample are whole
+    assert!(sample().cut.is_empty());
 }
 
 /// The block `kind` of a pcapng: `fixed`, then the options `(code, value)`.
@@ -217,14 +258,14 @@ fn foreign(interfaces: &[Interface]) -> Vec<u8> {
 /// The stamps of each unit an interface may give, two interfaces a file: B has its copies 2 us
 /// before A, so the capture starts with B.
 #[test]
-fn a_pcapng_of_another_writer_gives_the_stamps_and_slots_of_the_pcap() {
+fn a_pcapng_of_another_writer_gives_the_stamps_and_frames_of_the_pcap() {
     let (a, mut b) = (sample(), RawChannel::new("port2", None));
     for (stamp, bytes) in frames(&a) {
         let mut copy = bytes.to_vec();
         copy[SRC_NET_AT] = SRC_NET_B;
         b.push(stamp - 2_000, &copy);
     }
-    let reference = slots(&open(&data().join("tx_100.pcap")).unwrap(), 0);
+    let reference = sent(&open(&data().join("tx_100.pcap")).unwrap(), 0);
     let name = (2, &b"port2"[..]);
     let none: Interface = (&[], |s| s / 1_000, &a);
     let micros: Interface = (&[name, (9, &[6])], |s| s / 1_000, &b);
@@ -249,23 +290,17 @@ fn a_pcapng_of_another_writer_gives_the_stamps_and_slots_of_the_pcap() {
             "{case}"
         );
         for (got, sent) in src.channels.iter().zip([&a, &b]) {
-            let sent: Vec<_> = frames(sent)
-                .into_iter()
-                .map(|(s, bytes)| (kept(s), bytes))
-                .collect();
+            let sent = frames(sent).into_iter();
+            let sent: Vec<_> = sent.map(|(s, bytes)| (kept(s), bytes)).collect();
             assert!(frames(got) == sent, "{case}: {}", got.iface);
         }
         assert_eq!(src.meta.start_utc_ns, Some(kept(b.stamps[0])), "{case}");
         let run = src.into_run();
-        assert_eq!(slots(&run, 0), reference, "{case}");
-        assert_eq!(slots(&run, 1), reference, "{case}");
+        assert_eq!(sent(&run, 0), reference, "{case}");
+        assert_eq!(sent(&run, 1), reference, "{case}");
         assert_eq!(
-            run_warnings(&run),
-            [
-                WarningKind::NoConsole,
-                NO_COUNTS,
-                WarningKind::CopySkewUnchecked
-            ],
+            run_facts(&run),
+            [FactKind::NoConsole, NO_COUNTS, APART],
             "{case}"
         );
     }
@@ -286,13 +321,13 @@ fn a_table_and_log_beside_a_pcapng_are_found_as_beside_a_pcap() {
 }
 
 #[test]
-fn a_pcap_without_a_console_log_has_the_slots_of_the_reference() {
+fn a_pcap_without_a_console_log_has_the_frames_of_the_reference() {
     let table = data().join("tx_100.table.bin");
     let pcap = scratch("plain_pcap").join("run.pcap");
     fs::copy(data().join("tx_100.pcap"), &pcap).unwrap();
     let run = packed(&pcap, &table);
-    let kinds: Vec<_> = run.warnings.iter().map(|w| w.kind).collect();
-    assert_eq!(kinds, [WarningKind::NoConsole, NO_COUNTS]);
+    let kinds: Vec<_> = run.facts.iter().map(|w| w.kind).collect();
+    assert_eq!(kinds, [FactKind::NoConsole, NO_COUNTS]);
     let reference = open(&data().join("tx_100.pcap")).unwrap();
     assert_eq!(run.channels[0].frames, reference.channels[0].frames);
     // the table beside the pcap: the same run without `pack`
@@ -319,5 +354,5 @@ fn a_pcap_with_us_stamps_opens() {
     assert_eq!(src.channels[0].stamps, us);
     let run = src.into_run();
     let reference = open(&data().join("tx_100.pcap")).unwrap();
-    assert_eq!(slots(&run, 0), slots(&reference, 0));
+    assert_eq!(sent(&run, 0), sent(&reference, 0));
 }

@@ -97,7 +97,8 @@ impl LossWindows {
         })
     }
 
-    /// Takes the read of a pass; `raised` says that it found a loss.
+    /// Takes the read of a pass, the first where a loss made it look twice; `raised` says that it
+    /// found a loss.
     ///
     /// Implements: TOR-CAPAG-028
     pub fn pass(&mut self, read: &LinkRead, raised: bool) {
@@ -108,7 +109,7 @@ impl LossWindows {
             };
         }
         // The kernel takes the carrier away before it raises the count, so a carrier present in
-        // the read that found the loss is there again.
+        // the read that found the loss, which only the end read may be, is there again.
         if let Place::Inside { present_ns, .. } = &mut self.place
             && read.carrier
             && present_ns.is_none()

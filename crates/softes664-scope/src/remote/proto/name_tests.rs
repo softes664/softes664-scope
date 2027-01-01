@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! The names an agent gives and takes: End Systems, capture files and the files beside them.
+//! The names an agent gives and takes: End Systems, captures and the files of a capture.
 
 use super::*;
 
@@ -15,116 +15,103 @@ fn end_system_names() {
     }
 }
 
+/// The names of the files of a capture, from its own.
 #[test]
-fn file_names() {
-    for ok in [
-        "20261211T101500Z-es-1.scope.pcapng",
-        "20261211T101500Z-es-1-2.scope.pcapng",
-        "x.scope.pcapng",
-    ] {
-        assert!(valid_file_name(ok), "{ok}");
-    }
-    let long = format!("{}{CAPTURE_SUFFIX}", "a".repeat(256 - CAPTURE_SUFFIX.len()));
-    for bad in [
-        "",
-        "..",
-        ".",
-        ".scope.pcapng",
-        "../x.scope.pcapng",
-        "/etc/passwd",
-        "a/b.scope.pcapng",
-        "x.pcapng",
-        "x.scope.pcapng.tmp",
-        "x.pcap",
-        "a b.scope.pcapng",
-        "a\\b.scope.pcapng",
-        "a\0.scope.pcapng",
-        long.as_str(),
-    ] {
-        assert!(!valid_file_name(bad), "{bad:?}");
-    }
-}
-
-/// The names of the files beside a capture file, by kind and network.
-#[test]
-fn names_beside_a_capture_file() {
+fn the_names_of_a_capture() {
     use Network::{A, B};
-    let first = "20261211T101500Z-es-1.scope.pcapng";
-    let second = "20261211T101500Z-es-1-2.scope.pcapng";
-    for (kind, file, net, name) in [
-        (Beside::Pcap, first, A, "20261211T101500Z-es-1-A.pcap"),
-        (Beside::Pcap, second, B, "20261211T101500Z-es-1-2-B.pcap"),
+    let first = "20261211T101500Z-es-1";
+    let second = "20261211T101500Z-es-1-2";
+    for (name, expected) in [
         (
-            Beside::Recording,
-            first,
-            B,
+            recording_name(first, B, true),
             "20261211T101500Z-es-1-B.pcapng",
         ),
         (
-            Beside::Recording,
-            second,
-            A,
-            "20261211T101500Z-es-1-2-A.pcapng",
+            recording_name(second, A, false),
+            "20261211T101500Z-es-1-2-A.pcapng.failed",
         ),
     ] {
-        assert_eq!(kind.name(file, net), name);
-        assert!(kind.is_name(name) && valid_stored_name(name), "{name}");
-        assert!(!valid_file_name(name), "{name}");
-        let other = match kind {
-            Beside::Pcap => Beside::Recording,
-            Beside::Recording => Beside::Pcap,
-        };
-        assert!(!other.is_name(name), "{name}");
+        assert_eq!(name, expected);
+        assert!(valid_recording(&name) && valid_stored_name(&name), "{name}");
+    }
+    let note = note_name(first);
+    assert_eq!(note, "20261211T101500Z-es-1.capture.json");
+    assert!(valid_stored_name(&note) && !valid_recording(&note));
+    // an End System may be called `x-A`
+    assert_eq!(recording_name("x-A", B, true), "x-A-B.pcapng");
+}
+
+/// The name of a capture is good when every file of it has a good name.
+#[test]
+fn the_name_of_a_capture() {
+    let longest = 255 - "-A.pcapng.failed".len();
+    for ok in ["20261211T101500Z-es-1", "x", "x-A", &"a".repeat(longest)] {
+        assert!(valid_capture(ok), "{ok}");
+        for name in [
+            recording_name(ok, Network::A, true),
+            recording_name(ok, Network::B, false),
+            note_name(ok),
+        ] {
+            assert!(valid_stored_name(&name), "{name}");
+        }
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        ".x",
+        "../x",
+        "/etc/passwd",
+        "a/b",
+        "a b",
+        "a\\b",
+        "a\0",
+        &"a".repeat(longest + 1),
+    ] {
+        assert!(!valid_capture(bad), "{bad:?}");
     }
 }
 
-/// A recording that did not end well can be fetched; a capture file or a pcap that was set aside
-/// cannot.
+/// Only a recording may be a failed one, and the files of the viewer and the classic pcaps, which an
+/// older agent made, are no files of this one.
 #[test]
-fn only_a_failed_recording_keeps_a_valid_name() {
-    for name in ["x-A.pcapng.failed", "x-B.pcapng.failed"] {
-        assert!(Beside::Recording.is_name(name), "{name}");
-        assert!(valid_stored_name(name), "{name}");
-        assert!(!valid_file_name(name), "{name}");
-    }
+fn other_files_are_refused() {
     for name in [
-        "x.scope.pcapng.failed",
-        "x-A.scope.pcapng.failed",
-        "x-A.pcap.failed",
-        "x-A.pcapng.failed.failed",
+        "",
+        "x.pcapng",
         "x.pcapng.failed",
+        "x-A.pcapng.failed.failed",
+        "x-A.pcapng.tmp",
+        "x.capture.json.new",
+        "x.capture.json.failed",
+        "x.json",
+        "x.scope.pcapng",
+        "x-A.scope.pcapng",
+        "x.scope.pcapng.failed",
+        "x-A.pcap",
+        "x-A.pcap.failed",
     ] {
         assert!(!valid_stored_name(name), "{name}");
     }
 }
 
-/// The longer suffix counts: an End System may be called `x-A`.
 #[test]
-fn a_capture_file_whose_stem_ends_like_a_network_stays_one() {
-    let name = "x-A.scope.pcapng";
-    assert!(valid_file_name(name) && valid_stored_name(name));
-    assert!(!Beside::Pcap.is_name(name) && !Beside::Recording.is_name(name));
-    assert_eq!(Beside::Recording.name(name, Network::B), "x-A-B.pcapng");
-}
-
-#[test]
-fn names_beside_a_capture_file_that_are_refused() {
+fn names_of_files_that_are_refused() {
     let long = |suffix: &str| format!("{}{suffix}", "a".repeat(256 - suffix.len()));
-    for suffix in ["-A.pcap", "-A.pcapng", "-A.pcapng.failed"] {
+    for suffix in ["-A.pcapng", "-A.pcapng.failed", ".capture.json"] {
         for bad in [
             suffix.to_owned(),
             format!(".x{suffix}"),
             format!("../x{suffix}"),
             format!("a/x{suffix}"),
             format!("a b{suffix}"),
-            format!("x{}", suffix.replace('A', "C")),
-            format!("x{}", suffix.replace('A', "a")),
-            format!("x{}", suffix.replace("-A", "")),
             long(suffix),
         ] {
             assert!(!valid_stored_name(&bad), "{bad:?}");
         }
         assert!(valid_stored_name(&long(suffix)[1..]), "{suffix}");
     }
-    assert!(!valid_stored_name(""));
+    for net in ["C", "a", ""] {
+        assert!(!valid_stored_name(&format!("x-{net}.pcapng")), "{net}");
+    }
 }

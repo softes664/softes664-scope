@@ -5,19 +5,28 @@
 //! [`Job`]s it sends the session thread and the [`Report`]s it applies.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use scope_file::capture::User;
+
+use super::ChosenTable;
+use super::commands;
 use super::own::{Back, Found, Own, Remembered, Taken};
 use super::steady::Steady;
 use super::words::{self, Connect};
-use super::{ChosenTable, Origin};
 use crate::remote::address::Address;
-use crate::remote::client::{self, CaptureTable, Request};
-use crate::remote::proto::{Network, PortInfo, RefusedPort, Running, TableInfo, Totals};
+use crate::remote::client::{self, CaptureTable, Place};
+use crate::remote::proto::{Finished, Network, PortInfo, RefusedPort, Running, Start};
+
+mod table;
 
 /// How often the links and who uses the End Systems are read again while the dialog shows them.
 const LINKS_EVERY: Duration = Duration::from_secs(1);
+
+/// The most digits of a maximum size, so that every one is a number the agent takes.
+const MAX_SIZE_DIGITS: usize = 7;
 
 /// Where the dialog is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +45,11 @@ pub enum Phase {
         /// The time it ran, as last told.
         elapsed: Duration,
     },
-    /// The finished file is copied to `dest`.
+    /// The recordings of the finished capture are copied to `files`; `size` is that of all, 0 when it
+    /// is not known yet.
     Fetching {
         size: u64,
-        dest: PathBuf,
+        files: Vec<PathBuf>,
     },
 }
 
@@ -48,13 +58,9 @@ pub enum Phase {
 pub enum Job {
     /// Read the ports, their links and who uses the End Systems again.
     Links,
-    /// Read the table at `path` of the capture machine.
-    Table {
-        path: String,
-    },
-    /// Reserve the End System, start, follow the capture and, however it ends, fetch its file.
+    /// Reserve the End System, start, follow the capture and, however it ends, fetch its files.
     Start(Box<Asked>),
-    /// Stop the own capture, let go of its End System, fetch its file, delete the agent's copy,
+    /// Stop the own capture, let go of its End System, fetch its files, delete the agent's copies,
     /// close.
     Stop,
     Disconnect,
@@ -64,21 +70,36 @@ pub enum Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub end_system: String,
-    pub request: Request,
-    pub table: CaptureTable,
-    /// Where the file goes, under a free name.
-    pub dir: PathBuf,
+    /// In no reservation yet.
+    pub start: Start,
+    /// Where the files go; it holds the table and the note, which are written there after the start.
+    pub place: Place,
+    /// The command whose end the capture waits for.
+    pub before: Option<String>,
+    /// The command that runs when the capture has ended.
+    pub after: Option<String>,
+}
+
+/// A Start that the agent refused because of a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub port: RefusedPort,
+    /// The agent's reason.
+    pub why: String,
+    /// On the cards that were not put back.
+    pub cards: Vec<Line>,
 }
 
 /// News from the session's thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
-    /// Connected: what the agent lists, who uses its End Systems and what became of the own
+    /// Connected: what the agent lists, who uses its End Systems, the maximum size in MB of a capture
+    /// that asks for none, which stays the same as long as the agent runs, and what became of the own
     /// capture.
     Connected {
         ports: Vec<PortInfo>,
-        tables: Vec<TableInfo>,
         taken: Vec<Taken>,
+        max_capture_mb: u32,
         found: Found,
     },
     /// The ports and who uses the End Systems, read again.
@@ -89,61 +110,52 @@ pub enum Report {
     /// Who uses the End Systems, read again. After a refused start this comes before the refusal,
     /// which goes with the last word on who uses the chosen one.
     Taken(Vec<Taken>),
-    /// The table at `path` of the capture machine, or why no capture can run with it.
-    Table {
-        path: String,
-        read: Result<Box<CaptureTable>, Vec<Line>>,
-    },
-    /// The End System of `own` is reserved, asked for at `heard`, and the start is under way.
+    /// The End System of `own` is reserved, asked for at `heard`, and the start is under way; its files
+    /// will go to `place`.
     Reserved {
         own: Own,
         heard: Steady,
+        place: Place,
     },
+    /// The place of the own capture as it is now.
+    Kept(Place),
     /// The agent has answered a command sent at this moment, which kept the own capture.
     Heard(Steady),
-    /// The capture runs; `file` is its name on the capture machine.
-    Started {
-        file: String,
-    },
-    /// The agent refused the start, and why; nothing is reserved and the session is usable.
+    /// The capture runs; the capture machine calls it `capture`.
+    Started { capture: String },
+    /// There is no capture: the agent refused the start, and why, or the first command failed or was
+    /// cancelled. Nothing is reserved and the session is usable.
     Refused(Vec<Line>),
-    /// As [`Self::Refused`], because of the port `refused`; `why` is the agent's reason.
-    PortRefused {
-        refused: RefusedPort,
-        why: String,
-    },
+    /// As [`Self::Refused`], because of a port.
+    PortRefused(Refused),
     /// The agent refused the stop, and why; the capture runs on.
     StopRefused(Vec<Line>),
     /// How the capture stands.
     Status(Running),
-    /// The own capture has ended, by the agent's word; its file may be there.
+    /// The own capture has ended, by the agent's word; its files may be there.
     Ended,
-    /// The own capture needs no coming back any more: there is none, or no file of it to fetch.
+    /// The own capture needs no coming back any more: there is none, or nothing of it to fetch.
     Over,
-    /// What the file of the finished capture holds, and which ports failed.
-    Stopped(Totals),
-    Fetching {
-        size: u64,
-        dest: PathBuf,
-    },
-    /// The file is here, at `path`, and the session over; `card` says which card was not put back,
-    /// if any.
-    Fetched {
-        path: PathBuf,
-        card: Vec<Line>,
-    },
-    /// The session is over, as after [`Self::Failed`], and the file of the own capture is not here
+    /// How the own capture ended; without a word of any port when nobody knows.
+    Stopped(Box<Finished>),
+    /// See [`Phase::Fetching`].
+    Fetching { size: u64, files: Vec<PathBuf> },
+    /// The capture is here, its first recording at `path`, and the session over; `beside` is what there
+    /// is to tell of it, if anything.
+    Fetched { path: PathBuf, beside: Vec<Line> },
+    /// The session is over, as after [`Self::Failed`], and the own capture is not here
     /// although the connection held.
     NotCopied(Vec<Line>),
     /// The session is over: why, for under the address; nothing when the user ended it. The
-    /// connection was lost if a capture is under way and has not been said to be [`Self::Over`].
+    /// connection was lost, or a recorder still runs, if a capture is under way and has not been said to
+    /// be [`Self::Over`].
     Failed(Vec<Line>),
 }
 
 /// The colour of a [`Line`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// Weak: a technical reason. What becomes of the own capture stands before it
+    /// Weak: a technical reason, or what to do another time. What becomes of the own capture stands before it
     /// ([`Machine::lines`]).
     Note,
     /// The normal colour of a text.
@@ -210,35 +222,57 @@ pub struct Channel {
 
 /// The dialog's state, without I/O.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts; where the dialog is stands in `phase`"
+)]
 pub struct Machine {
     /// The agent's address as typed.
     pub address: String,
-    pub tables: Vec<TableInfo>,
     /// The chosen End System.
     pub end_system: Option<String>,
     pub table: Option<ChosenTable>,
+    /// What stands in the field of the table when it was typed and its file is not read yet.
+    table_typed: Option<String>,
     pub note: String,
+    /// The maximum size of a capture in MB as typed; empty for that of the capture machine.
+    pub max_size: String,
+    /// The command that runs before a capture, as typed.
+    pub before: String,
+    /// The command that runs when a capture has ended, as typed.
+    pub after: String,
+    /// The last Start has a command, whatever the fields say by now.
+    with_command: bool,
+    /// A command of the last capture is still to run or to end, renewed by [`Self::renew`].
+    pub work: bool,
+    /// The viewer was to be closed while a command was at work, and one still is.
+    pub stays_open: bool,
+    /// The maximum size in MB that the connected capture machine sets when none is typed.
+    pub default_max_mb: Option<u32>,
     pub phase: Phase,
-    /// Frames per port of the capture.
-    pub frames: BTreeMap<String, u64>,
-    pub bytes: u64,
+    /// Frames per port of the capture; `None`: they are not counted.
+    pub frames: BTreeMap<String, Option<u64>>,
+    pub size: u64,
+    /// The maximum size in MB that the capture runs with, once a status has told it.
+    pub max_mb: Option<u32>,
     /// Under the address, but for the line on an own capture ([`Self::lines`]).
     pub address_lines: Vec<Line>,
     /// Under the channels.
     pub channel_lines: Vec<Line>,
     /// Why the last Start or Stop was refused, for under the button ([`Self::under_button`]).
     pub refusal: Vec<Line>,
-    /// The ports because of which a Start was refused in this session, each with the agent's reason:
-    /// no Start while the choice holds one.
-    refused: Vec<(RefusedPort, String)>,
-    /// The channels of the finished capture that failed, until the copy of its file has ended.
-    failed: Vec<Line>,
+    /// The ports because of which a Start was refused in this session, no Start while the
+    /// choice holds one.
+    refused: Vec<Refused>,
+    /// What there is to tell of the finished capture until its copy has ended: that it reached its maximum
+    /// size, and its channels that failed.
+    ended: Vec<Line>,
     ports: Vec<PortInfo>,
     /// The End Systems that somebody else uses.
     taken: Vec<Taken>,
     /// The address of the session, in one spelling.
     here: String,
-    /// The own captures that run or whose file is still to be fetched, by the address of their
+    /// The own captures that run or whose files are still to be fetched, by the address of their
     /// agent: at most one for each, and each once. Kept as long as the program runs.
     own: BTreeMap<String, Remembered>,
     /// The channel that is not captured. At most one: the last ticked one stays.
@@ -252,29 +286,37 @@ pub struct Machine {
     /// Where finished captures go, or why there is no such place (`HOME` not set): then Start is
     /// refused, as `capture` without `-o` refuses, and no capture is taken up.
     out_dir: Result<PathBuf, String>,
-    /// A copied file for the main view, taken once.
+    /// A copied recording for the main view, taken once.
     opened: Option<PathBuf>,
-    /// The connection was lost while a capture was under way or its file was copied, and the window
-    /// has not shown it yet.
-    pub lost: bool,
+    /// The session ended while a capture was under way or its files were copied, with something to say
+    /// that the window has not shown yet.
+    pub untold: bool,
 }
 
 impl Machine {
     pub fn new(out_dir: Result<PathBuf, String>) -> Self {
         Self {
             address: String::new(),
-            tables: Vec::new(),
             end_system: None,
             table: None,
+            table_typed: None,
             note: String::new(),
+            max_size: String::new(),
+            before: String::new(),
+            after: String::new(),
+            with_command: false,
+            work: false,
+            stays_open: false,
+            default_max_mb: None,
             phase: Phase::Idle,
             frames: BTreeMap::new(),
-            bytes: 0,
+            size: 0,
+            max_mb: None,
             address_lines: Vec::new(),
             channel_lines: Vec::new(),
             refusal: Vec::new(),
             refused: Vec::new(),
-            failed: Vec::new(),
+            ended: Vec::new(),
             ports: Vec::new(),
             taken: Vec::new(),
             here: String::new(),
@@ -285,7 +327,7 @@ impl Machine {
             links_at: None,
             out_dir,
             opened: None,
-            lost: false,
+            untold: false,
         }
     }
 
@@ -299,7 +341,23 @@ impl Machine {
         !matches!(self.phase, Phase::Idle | Phase::Connecting)
     }
 
+    /// A command of a capture is still to run or to end, from the press of Start on.
+    pub fn at_work(&self) -> bool {
+        self.work || (self.phase == Phase::Starting && self.with_command)
+    }
+
+    /// Takes whether a command is at work now.
+    pub fn renew(&mut self, work: bool) {
+        self.work = work;
+        self.stays_open &= self.at_work();
+    }
+
     // --- the session ---
+
+    /// The address cannot be changed now.
+    pub fn address_locked(&self) -> bool {
+        self.phase != Phase::Idle || self.at_work()
+    }
 
     /// Why the typed text is no address; `None` for an empty field too.
     pub fn address_error(&self) -> Option<String> {
@@ -333,11 +391,15 @@ impl Machine {
     pub fn back(&self) -> Back {
         let own = self.own.get(&self.here);
         let stopping = self.own.values().filter(|r| r.stopping);
+        let places = self.own.values();
         Back {
             own: own.map(|r| r.own.clone()),
             end_expected: own.is_some_and(Remembered::end_expected),
             copy_failed: own.is_some_and(|r| r.copy_failed),
             stopping: stopping.map(|r| r.own.id.clone()).collect(),
+            places: places
+                .map(|r| (r.own.id.clone(), r.place.clone()))
+                .collect(),
             dir: self.out_dir.clone().ok(),
         }
     }
@@ -396,23 +458,19 @@ impl Machine {
         Some(Duration::from_nanos(left.subsec_nanos().into()) + Duration::from_millis(1))
     }
 
-    /// The session is over. The End System, its channels and a table of this computer are kept
-    /// for the next one; a table of the capture machine goes.
+    /// The session is over. The End System, its channels and the table are kept for the next one.
     fn end_session(&mut self) {
         self.phase = Phase::Idle;
         self.ports.clear();
         self.taken.clear();
-        self.tables.clear();
+        self.default_max_mb = None;
         self.channel_lines.clear();
         self.refusal.clear();
         self.refused.clear();
-        self.failed.clear();
+        self.ended.clear();
         self.forget_table_here();
         self.links_asked = false;
         self.links_at = None;
-        if matches!(&self.table, Some(t) if t.origin != Origin::Here) {
-            self.table = None;
-        }
     }
 
     /// The links and who uses the End Systems are to be read again, as the dialog shows them: the
@@ -450,7 +508,7 @@ impl Machine {
         }
         self.end_system = Some(name.to_owned());
         self.unticked = None;
-        self.table = None;
+        self.put_table(None);
         self.forget_table_here();
         self.channel_lines.clear();
         self.refusal.clear();
@@ -497,67 +555,19 @@ impl Machine {
         }
     }
 
-    // --- the configuration table ---
-
-    /// A table of the capture machine is chosen: the job that reads it.
-    pub fn choose_table(&mut self, path: &str) -> Job {
-        self.set_table(ChosenTable::on_machine(path));
-        Job::Table { path: path.into() }
-    }
-
-    /// The table of the capture.
-    pub fn set_table(&mut self, table: ChosenTable) {
-        self.table = Some(table);
-        self.refusal.clear();
-    }
-
-    /// The file chooser opens for a table of this computer.
-    pub fn ask_table_here(&mut self) {
-        self.table_here = true;
-    }
-
-    /// The table asked for has no place any more: [`Self::table_here`] will drop it.
-    pub fn forget_table_here(&mut self) {
-        self.table_here = false;
-    }
-
-    /// The file chooser's answer, `None` for a cancel, which changes nothing.
-    pub fn table_here(&mut self, file: Option<&Path>) {
-        if std::mem::take(&mut self.table_here)
-            && let Some(path) = file
-        {
-            self.set_table(ChosenTable::here(path));
-        }
-    }
-
-    /// The speed of the chosen table in Mb/s, once it is read.
-    pub fn speed_mbps(&self) -> Option<u32> {
-        Some(self.table.as_ref()?.good()?.speed_mbps())
-    }
-
     // --- the capture ---
 
-    /// The table of a Start; `None` while the form is not complete or somebody else uses the End
-    /// System. A channel without link does not matter: a capture is normally started before the
-    /// board is powered.
-    fn complete(&self) -> Option<&CaptureTable> {
-        let table = self.table.as_ref()?.good()?;
-        let ticked = self.channels().iter().any(|c| c.ticked);
-        let free = self.taken().is_none() && !self.holds_refused();
-        (self.phase == Phase::Ready && ticked && free).then_some(table)
-    }
-
     /// The ticked channels on ports of [`Self::refused`], A before B.
-    fn refused_channels(&self) -> Vec<(Network, &(RefusedPort, String))> {
+    fn refused_channels(&self) -> Vec<(Network, &Refused)> {
         let ticked = self.channels().into_iter().filter(|c| c.ticked);
-        let refused = |port: &str| self.refused.iter().find(|(r, _)| r.port == port);
+        let refused = |port: &str| self.refused.iter().find(|r| r.port.port == port);
         ticked
             .filter_map(|c| Some((c.network, refused(&c.port)?)))
             .collect()
     }
 
     /// The choice holds a port because of which a Start was refused.
-    pub fn holds_refused(&self) -> bool {
+    fn holds_refused(&self) -> bool {
         !self.refused_channels().is_empty()
     }
 
@@ -570,7 +580,10 @@ impl Machine {
         };
         let causes = refused.iter();
         let mut lines: Vec<Line> = causes
-            .flat_map(|(network, (port, why))| words::port_refused(*network, port, why))
+            .flat_map(|(network, r)| {
+                let lines = words::port_refused(*network, &r.port, &r.why);
+                [lines, r.cards.clone()].concat()
+            })
             .collect();
         let ticked = self.channels().iter().filter(|c| c.ticked).count();
         let others = ticked > refused.len();
@@ -578,46 +591,84 @@ impl Machine {
         lines
     }
 
-    /// Start is possible now.
+    /// Start is possible now: the form is complete, nobody else uses the End System and no command of the
+    /// capture before is at work. A channel without link does not matter: a capture is normally started before
+    /// the board is powered. Nor does a typed table whose file is not read yet: Start reads it.
     pub fn can_start(&self) -> bool {
-        self.complete().is_some()
+        let table = self.speed_mbps().is_some() || self.typed_file().is_some();
+        let ticked = self.channels().iter().any(|c| c.ticked);
+        let free = self.taken().is_none() && !self.holds_refused();
+        let relative = [&self.before, &self.after].map(|line| commands::is_relative(line));
+        let commands = !self.at_work() && relative == [false; 2];
+        self.phase == Phase::Ready && table && ticked && free && commands
     }
 
-    /// What a Start asks for, the table aside.
-    fn request(&self) -> Request {
-        let note = self.note.trim();
+    /// Of what was typed as the maximum size only digits stay, at most [`MAX_SIZE_DIGITS`].
+    pub fn tidy_max_size(&mut self) {
+        self.max_size.retain(|c| c.is_ascii_digit());
+        self.max_size.truncate(MAX_SIZE_DIGITS);
+    }
+
+    /// The ticked ports.
+    fn ticked(&self) -> Vec<String> {
         let ticked = self.channels().into_iter().filter(|c| c.ticked);
-        Request {
-            ports: ticked.map(|c| c.port).collect(),
-            note: Some(note.to_owned()).filter(|n| !n.is_empty()),
-            ..Request::default()
-        }
+        ticked.map(|c| c.port).collect()
     }
 
-    /// Start pressed: the job for the worker.
+    /// A new place in `captures` for the files of a capture with `table`: it holds the table and the note
+    /// of the form.
+    fn new_place(&self, captures: &Path, table: &CaptureTable) -> Place {
+        let note = self.note.trim();
+        let user = User {
+            note: Some(note.to_owned()).filter(|n| !n.is_empty()),
+            ..User::default()
+        };
+        let mut place = Place::under(captures.into());
+        place.hold(Some(table.bytes()), &user);
+        place
+    }
+
+    /// Start pressed: the job for the worker. The file of the table is read again; when no capture can run
+    /// with it any more, nothing starts and the table says why.
     pub fn start(&mut self) -> Option<Job> {
-        let table = self.complete()?.clone();
+        if !self.can_start() {
+            return None;
+        }
+        self.read_table();
+        let table = self.table.clone()?;
+        let table = table.good()?;
         let end_system = self.end_system.clone()?;
-        let request = self.request();
+        let start = Start {
+            ports: self.ticked(),
+            speed_mbps: table.speed_mbps(),
+            reservation: None,
+            // 0 asks for none, as an empty field does
+            max_mb: self.max_size.parse::<NonZeroU32>().ok(),
+        };
         self.address_lines.clear();
         self.channel_lines.clear();
         self.refusal.clear();
-        let dir = match &self.out_dir {
-            Ok(dir) => dir.clone(),
+        let place = match &self.out_dir {
+            Ok(captures) => self.new_place(captures, table),
             Err(why) => {
                 self.refusal = vec![Line::error(words::sentence(why))];
                 return None;
             }
         };
         self.forget_table_here();
-        self.frames = request.ports.iter().map(|p| (p.clone(), 0)).collect();
-        self.bytes = 0;
+        self.frames = start.ports.iter().map(|p| (p.clone(), Some(0))).collect();
+        self.size = 0;
+        self.max_mb = None;
         self.phase = Phase::Starting;
+        let typed = |line: &String| Some(line.clone()).filter(|l| !l.trim().is_empty());
+        let (before, after) = (typed(&self.before), typed(&self.after));
+        self.with_command = before.is_some() || after.is_some();
         Some(Job::Start(Box::new(Asked {
             end_system,
-            request,
-            table,
-            dir,
+            start,
+            place,
+            before,
+            after,
         })))
     }
 
@@ -631,7 +682,7 @@ impl Machine {
         Some(Job::Stop)
     }
 
-    /// The copied file for the main view, once.
+    /// The copied recording for the main view, once.
     pub fn take_opened(&mut self) -> Option<PathBuf> {
         self.opened.take()
     }
@@ -643,13 +694,13 @@ impl Machine {
         match r {
             Report::Connected {
                 ports,
-                tables,
                 taken,
+                max_capture_mb,
                 found,
             } => {
                 self.ports = ports;
-                self.tables = tables;
                 self.taken = taken;
+                self.default_max_mb = Some(max_capture_mb);
                 self.on_connected(found);
             }
             Report::Links { ports, taken } => {
@@ -658,14 +709,12 @@ impl Machine {
                 self.set_taken(taken);
             }
             Report::Taken(taken) => self.set_taken(taken),
-            Report::Table { path, read } => {
-                if let Some(t) = &mut self.table
-                    && t.origin == Origin::Machine(path)
-                {
-                    t.state = read.into();
+            Report::Reserved { own, heard, place } => self.remember(own, place, heard),
+            Report::Kept(place) => {
+                if let Some(r) = self.own_here() {
+                    r.place = place;
                 }
             }
-            Report::Reserved { own, heard } => self.remember(own, heard),
             Report::Heard(sent) => {
                 if let Some(r) = self.own_here() {
                     r.heard(sent);
@@ -678,9 +727,9 @@ impl Machine {
                     r.ended();
                 }
             }
-            Report::Started { file } => {
+            Report::Started { capture } => {
                 if let Some(r) = self.own_here() {
-                    r.own.file = Some(file);
+                    r.own.capture = Some(capture);
                 }
                 self.begin_running();
             }
@@ -688,9 +737,9 @@ impl Machine {
                 self.refusal = why;
                 self.phase = Phase::Ready;
             }
-            Report::PortRefused { refused, why } => {
-                self.refused.retain(|(r, _)| r.port != refused.port);
-                self.refused.push((refused, why));
+            Report::PortRefused(refused) => {
+                self.refused.retain(|r| r.port.port != refused.port.port);
+                self.refused.push(refused);
                 self.phase = Phase::Ready;
             }
             Report::StopRefused(why) => {
@@ -701,18 +750,19 @@ impl Machine {
             }
             Report::Status(r) => self.on_status(r),
             Report::Over => self.forget(),
-            Report::Stopped(totals) => self.on_totals(totals),
-            Report::Fetching { size, dest } => self.phase = Phase::Fetching { size, dest },
-            Report::Fetched { path, card } => {
+            Report::Stopped(finished) => self.on_finished(*finished),
+            Report::Fetching { size, files } => self.phase = Phase::Fetching { size, files },
+            Report::Fetched { path, beside } => {
                 self.opened = Some(path);
                 self.forget();
-                let mut lines = std::mem::take(&mut self.failed);
-                lines.extend(card);
+                let mut lines = std::mem::take(&mut self.ended);
+                lines.extend(beside);
                 self.end_session();
                 if !lines.is_empty() {
                     lines.push(Line::good(words::SAVED));
                 }
                 self.address_lines = lines;
+                self.untold |= !self.address_lines.is_empty();
             }
             Report::NotCopied(why) => {
                 if let Some(r) = self.own_here() {
@@ -720,22 +770,13 @@ impl Machine {
                 }
                 self.session_failed(why);
             }
-            Report::Failed(why) => {
-                self.lost |= match self.phase {
-                    Phase::Idle | Phase::Connecting | Phase::Ready => false,
-                    // its reservation may have had no answer yet
-                    Phase::Starting => true,
-                    Phase::Running { .. } | Phase::Stopping { .. } | Phase::Fetching { .. } => {
-                        self.own.contains_key(&self.here)
-                    }
-                };
-                self.session_failed(why);
-            }
+            Report::Failed(why) => self.session_failed(why),
         }
     }
 
     /// The session is over because of `why`.
     fn session_failed(&mut self, why: Vec<Line>) {
+        let captures = !matches!(self.phase, Phase::Idle | Phase::Connecting | Phase::Ready);
         // how the capture ended while nobody was connected stays readable, unless its own line
         // says so
         let copying = matches!(self.phase, Phase::Fetching { .. });
@@ -747,38 +788,47 @@ impl Machine {
         {
             r.stopping = true;
         }
-        let failed = std::mem::take(&mut self.failed);
+        let ended = std::mem::take(&mut self.ended);
         self.end_session();
-        self.address_lines.extend(failed);
+        self.address_lines.extend(ended);
         self.address_lines.extend(why);
+        self.untold |= captures && !self.address_lines.is_empty();
     }
 
-    /// The own capture has ended with `totals`. The channels that failed are told when the copy of
-    /// its file has ended; their names are known only while the session is up.
-    fn on_totals(&mut self, totals: Totals) {
-        self.frames = totals.frames;
+    /// The own capture has ended as `finished` says. That it reached its maximum size, and the channels that
+    /// failed, whose lost frames are not known or that have no recording, are told when its copy has ended;
+    /// their names are known only while the session is up.
+    fn on_finished(&mut self, finished: Finished) {
         let channel = |port: &str| {
             let port = self.ports.iter().find(|p| p.name == port)?;
             Some(port.network)
         };
-        let failed = totals.failed.iter();
-        let mut failed: Vec<_> = failed
-            .map(|(port, why)| (channel(port), port, why))
+        let mut ports: Vec<_> = finished
+            .drops
+            .iter()
+            .map(|(p, d)| (channel(p), p, d))
             .collect();
-        failed.sort_by_key(|(channel, ..)| match channel {
+        ports.sort_by_key(|(channel, ..)| match channel {
             Some(Network::A) => 0,
             Some(Network::B) => 1,
             None => 2,
         });
-        let told = failed.into_iter();
-        let told = told.flat_map(|(channel, port, why)| {
-            if totals.failed_at_stop.contains(port) {
-                words::losses_unknown(channel, port, why)
-            } else {
-                words::stopped_early(channel, port, why)
-            }
-        });
-        self.failed = told.collect();
+        let told =
+            ports
+                .into_iter()
+                .flat_map(|(channel, port, drops)| match finished.failed.get(port) {
+                    Some(why) if finished.failed_at_stop.contains(port) => {
+                        words::losses_unknown(channel, port, why)
+                    }
+                    Some(why) => words::stopped_early(channel, port, why),
+                    None if drops.is_none() => vec![words::not_counted(channel, port)],
+                    None => Vec::new(),
+                });
+        let full = finished.reached_max_mb.map(words::at_maximum);
+        self.ended = full.into_iter().flatten().chain(told).collect();
+        let none = words::not_recorded(&finished, &self.ports);
+        self.ended.extend(none);
+        self.frames = finished.frames;
     }
 
     fn on_connected(&mut self, found: Found) {
@@ -794,34 +844,33 @@ impl Machine {
                 running,
                 heard,
                 stopping,
+                place,
             } => {
                 let own = Own {
                     id,
                     end_system: running.end_system.clone(),
-                    file: Some(running.file.clone()),
+                    capture: Some(running.capture.clone()),
                 };
-                self.take_up(own, &running.ports, heard);
+                self.take_up(own, &running.ports, place, heard);
                 self.begin_running();
-                self.on_status(running);
+                self.on_status(*running);
                 if stopping {
                     // the thread has its job already
                     let _ = self.stop();
                 }
             }
-            Found::Ended {
-                line,
-                size,
-                dest,
-                totals,
-            } => {
+            Found::Ended { line, size } => {
                 if let Some(r) = self.own.get(&self.here) {
                     self.end_system = Some(r.own.end_system.clone());
                     self.unticked = r.unticked;
-                    self.table = r.table.clone();
+                    let table = r.table.clone();
+                    self.put_table(table);
                 }
                 self.address_lines = vec![line];
-                self.on_totals(totals.unwrap_or_default());
-                self.phase = Phase::Fetching { size, dest };
+                // the numbers of another capture are none of its own
+                self.frames.clear();
+                let files = Vec::new();
+                self.phase = Phase::Fetching { size, files };
             }
         }
     }
@@ -833,7 +882,7 @@ impl Machine {
             Some(chosen) if all.iter().any(|es| &es.name == chosen) => {}
             _ => {
                 self.end_system = None;
-                self.table = None;
+                self.put_table(None);
                 if let [only] = all.as_slice() {
                     self.choose_end_system(&only.name);
                 }
@@ -847,23 +896,23 @@ impl Machine {
 
     /// Chooses what the own capture on `ports` was started with. The table is known only when this
     /// run of the program started it.
-    fn take_up(&mut self, own: Own, ports: &[String], heard: Steady) {
+    fn take_up(&mut self, own: Own, ports: &[String], place: Place, heard: Steady) {
         let known = self.own.values().find(|r| r.own.id == own.id);
-        self.table = known.and_then(|r| r.table.clone());
+        self.put_table(known.and_then(|r| r.table.clone()));
         self.end_system = Some(own.end_system.clone());
         self.unticked = None;
         let channels = self.channels();
         let left_out = channels.iter().find(|c| !ports.contains(&c.port));
         self.unticked = left_out.map(|c| c.network);
-        self.remember(own, heard);
+        self.remember(own, place, heard);
     }
 
-    /// Remembers the capture `own` of the address of the session, with what is chosen now; the
-    /// agent has answered a command sent at `heard`. Another spelling of the address no longer has
+    /// Remembers the capture `own` of the address of the session, with what is chosen now
+    /// and the `place` of its files; the agent has answered a command sent at `heard`. Another spelling of the address no longer has
     /// it.
-    fn remember(&mut self, own: Own, heard: Steady) {
+    fn remember(&mut self, own: Own, place: Place, heard: Steady) {
         self.own.retain(|_, r| r.own.id != own.id);
-        let remembered = Remembered::new(own, self.unticked, self.table.clone(), heard);
+        let remembered = Remembered::new(own, self.unticked, self.table.clone(), place, heard);
         self.own.insert(self.here.clone(), remembered);
     }
 
@@ -891,7 +940,8 @@ impl Machine {
             .map(|e| Line::error(words::sentence(e)))
             .collect();
         self.frames = r.frames;
-        self.bytes = r.bytes;
+        self.size = r.size;
+        self.max_mb = Some(r.max_mb);
         if let Phase::Running { elapsed } | Phase::Stopping { elapsed } = &mut self.phase {
             *elapsed = Duration::from_millis(r.elapsed_ms);
         }

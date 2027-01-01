@@ -20,6 +20,19 @@ fn failure(what: &str) -> ! {
     );
 }
 
+/// The clock `clock` of the system, in ns.
+pub fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut time = mem::MaybeUninit::uninit();
+    // SAFETY: the call writes a whole time to the place, which lives through it.
+    if unsafe { libc::clock_gettime(clock, time.as_mut_ptr()) } != 0 {
+        failure("clock_gettime");
+    }
+    // SAFETY: the call has done so, else the line above has ended the test.
+    let time: libc::timespec = unsafe { time.assume_init() };
+    let [seconds, ns] = [time.tv_sec, time.tv_nsec].map(|part| u64::try_from(part).unwrap());
+    seconds * 1_000_000_000 + ns
+}
+
 /// Sends frames as they are on one interface.
 pub struct Sender {
     socket: OwnedFd,

@@ -41,10 +41,10 @@ fn reservations_on_the_wire() {
         ),
         (
             Command::Stop {
-                file: "x.scope.pcapng".into(),
+                capture: "x".into(),
                 reservation: held("5f3a91c2-1"),
             },
-            r#"{"cmd":"stop","file":"x.scope.pcapng","reservation":"5f3a91c2-1"}"#,
+            r#"{"cmd":"stop","capture":"x","reservation":"5f3a91c2-1"}"#,
         ),
     ] {
         let mut buf = Vec::new();
@@ -52,7 +52,7 @@ fn reservations_on_the_wire() {
         assert_eq!(String::from_utf8(buf).unwrap().trim_end(), line);
         assert_eq!(parse_command(line), Ok(cmd), "{line}");
     }
-    let line = r#"{"cmd":"start","ports":["p"],"table_b64":"","speed_mbps":10,"reservation":"5f3a91c2-1"}"#;
+    let line = r#"{"cmd":"start","ports":["p"],"speed_mbps":10,"reservation":"5f3a91c2-1"}"#;
     let Ok(Command::Start(s)) = parse_command(line) else {
         panic!("not a start")
     };

@@ -32,12 +32,23 @@ mod cli {
     pub mod info;
     pub mod pack;
     pub mod reserve;
+    pub mod send;
     pub mod status;
 }
+#[cfg(feature = "gui")]
+mod analyzer;
 #[cfg(feature = "gui")]
 mod gui;
 
 mod agent;
+
+mod command;
+
+mod order;
+
+mod private_folder;
+
+mod process;
 
 mod remote;
 
@@ -45,6 +56,8 @@ mod signals;
 
 #[cfg(test)]
 mod test_data;
+
+mod verdict;
 
 /// Exit code of a usage error: a bad argument, a subcommand that is not available, a `view`
 /// start that finds no frame, a query that does not parse or names what the run lacks, an agent
@@ -55,7 +68,7 @@ const EXIT_USAGE: u8 = 2;
 #[command(
     name = "softes664-scope",
     version,
-    about = "View a capture of the softes664 End System channel against its schedule",
+    about = "Records, checks, displays and generates network traffic of an ARINC 664 Part 7 End System",
     after_help = "With no subcommand, `view` starts without a file."
 )]
 struct Cli {
@@ -76,21 +89,22 @@ enum Command {
     /// Pack a capture (`.pcap` or `.pcapng`), its table and its console log into one
     /// `.scope.pcapng` file.
     Pack(cli::pack::Args),
-    /// Print a summary of a capture.
+    /// Print what a capture holds and the verdicts of the analyzer's results beside it; it judges
+    /// nothing itself. The exit status does not tell the verdict.
     Info {
-        /// A `.scope.pcapng` file, the `.pcap` of a trio or of a board run's folder, or
-        /// another pcap or pcapng file.
+        /// A recording (`NAME-A.pcapng`, for the whole capture), a `.scope.pcapng` file, the
+        /// `.pcap` of a trio or of a board run's folder, or another pcap or pcapng file.
         path: PathBuf,
         /// Print the summary as JSON (schema in `docs/info-json.md`).
         #[arg(long)]
         json: bool,
-        /// List the matches of this query (e.g. "vl 17 warn") instead of the summary.
+        /// List the matches of this query (e.g. "vl 17 sn 5") instead of the summary.
         #[arg(long, value_name = "QUERY")]
         find: Option<String>,
     },
-    /// Capture through the agent at an address: start, stop (after --seconds or Ctrl-C), fetch.
-    /// Reserves the End System until the capture has ended; exit status 1 when somebody else holds
-    /// it. Inside `reserve` (`SCOPE_RESERVATION` set) it captures in that reservation instead.
+    /// Capture through the agent at an address: start, stop (at Ctrl-C or after --seconds), fetch.
+    /// Reserves the End System until the capture has ended; exit status 1 when somebody else holds it.
+    /// Inside `reserve` (`SCOPE_RESERVATION` set) it captures in that reservation instead.
     Capture(cli::capture::Args),
     /// Run COMMAND while End Systems of the agent are reserved for it, the id in
     /// `SCOPE_RESERVATION`; exit status: COMMAND's (128 + n after signal n), 125 when they cannot
@@ -100,6 +114,12 @@ enum Command {
     /// Say whether the agent captures anything or holds a reservation; exit status: 0 free, 3
     /// something is captured or reserved, 1 the agent was not reached.
     Status(cli::status::Args),
+    /// Have the traffic sender of this machine send prepared traffic files. Says `ready`, waits for the
+    /// line `begin` on its input, says `begun` and what was `sent`, waits for `end`, says `ended`; the
+    /// end of the input ends it at any time. Exit status: 0 every frame was sent and everything is put
+    /// back, 1 frames were sent and something was not right, or the connection was lost after `begin`, 2
+    /// no frame was sent, 3 all was sent, but something is not put back.
+    Send(cli::send::Args),
     /// Run the capture agent, a server on the unix socket of its configuration file
     /// (`docs/agent-protocol.md`).
     Agent {
@@ -134,6 +154,7 @@ fn main() -> ExitCode {
         Some(Command::Capture(args)) => cli::capture::run(&args),
         Some(Command::Reserve(args)) => cli::reserve::run(&args),
         Some(Command::Status(args)) => cli::status::run(&args),
+        Some(Command::Send(args)) => cli::send::run(&args),
         Some(Command::Agent {
             config,
             check,
@@ -144,9 +165,10 @@ fn main() -> ExitCode {
 }
 
 /// Prints a parse error; an unknown first argument also gets a hint to use `view <PATH>`. A usage
-/// error of `reserve` exits with its own failure, 125, which a COMMAND does not give.
+/// error of `reserve` exits with 125, the status of its own failures; COMMAND can end with it too.
 fn parse_error(err: &clap::Error) -> ExitCode {
-    if err.use_stderr() && std::env::args_os().nth(1).is_some_and(|a| a == "reserve") {
+    let is_reserve = std::env::args_os().nth(1).is_some_and(|a| a == "reserve");
+    if err.use_stderr() && is_reserve {
         let _ = err.print();
         return ExitCode::from(cli::reserve::OWN_FAILURE);
     }
@@ -175,7 +197,7 @@ pub struct ViewFlags {
     /// Only frames of this network: the term `net A|B` of the query.
     #[arg(long, value_name = "A|B", requires = "path")]
     pub net: Option<Net>,
-    /// Start on the first match of this query (e.g. "vl 17 warn"), with the search bar
+    /// Start on the first match of this query (e.g. "vl 17 sn 5"), with the search bar
     /// open.
     #[arg(long, value_name = "QUERY", requires = "path")]
     pub find: Option<String>,

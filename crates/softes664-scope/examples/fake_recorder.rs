@@ -7,7 +7,9 @@
 //! --output FILE [--mode adapter|host]`), and reads it, the configuration file and writes the
 //! recording with the recorder's own code, so neither the command line nor the form of the file can
 //! differ. The frames are those of `tests/data/tx_100.pcap`, at 10 times their speed, then none
-//! until it is stopped. SIGINT and SIGTERM stop it: it ends the file with its totals and exits 0. Its
+//! until it is stopped. In mode adapter there are readings of the clock of its card among them, one
+//! at the begin, one after every 100 frames, one at the end. SIGINT and SIGTERM stop it: it ends the
+//! file with its totals and exits 0. Its
 //! card is that of the first line of the configuration file with the mode asked for (`adapter`
 //! without `--mode`); no such line is refused, exit status 2.
 //!
@@ -43,6 +45,7 @@
 //!   fragment is not in the file;
 //! - `cut_writes`: every block is written in two pieces, now and then 60 ms apart;
 //! - `bad_block:N`: after N frames comes a block that nobody can read, and the frames go on;
+//! - `bad_start`: its file begins with that block;
 //! - `tee:PATH`: writes all that it writes to its file to the file PATH too.
 //!
 //! From the stop on:
@@ -69,15 +72,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use scope_core::fit::PERIOD_NS;
 use scope_core::model::RawChannel;
+use scope_core::table::PERIOD_NS;
 use scope_file::pcap;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use softes664_capture_agent::clock::Reading;
 use softes664_capture_agent::config::Config;
 use softes664_capture_agent::ends::{Abort, End, OsError, PROGRAM, Refusal, VERSION};
+use softes664_capture_agent::environment::BootId;
 use softes664_capture_agent::output::{self, Output, OutputFile};
 use softes664_capture_agent::pcapng::{
-    Packet, Section, Totals, enhanced_packet, first_blocks, statistics,
+    ClockBlock, Packet, Section, Totals, clock_block, enhanced_packet, first_blocks, statistics,
 };
 use softes664_capture_agent::request::{self, Mode, Request};
 use softes664_capture_agent::setup_line;
@@ -103,6 +108,10 @@ const TOTALS_FOR: Duration = Duration::from_millis(200);
 /// With `cut_writes`, the time between the two pieces of every so manyth block.
 const CUT_FOR: Duration = Duration::from_millis(60);
 const CUT_EVERY: u64 = 200;
+
+/// The frames between two readings of the clock of the card, and the boot of its host.
+const CLOCK_EVERY: u64 = 100;
+const BOOT_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 /// The card when no line of the configuration file has the mode.
 const CARD: &str = "8086:1521";
@@ -142,6 +151,7 @@ struct Modes {
     miss_ms: Option<i64>,
     cut_writes: bool,
     bad_block: Option<u64>,
+    bad_start: bool,
     tee: Option<PathBuf>,
     burst: u64,
     go_on: Duration,
@@ -215,7 +225,8 @@ fn main() -> ExitCode {
         Err(e) => Refusal::Request(e).into(),
     };
     if let Some(line) = ended.line {
-        eprintln!("{line}");
+        // in one write, as the recorder does: the guard writes to the same pipe
+        let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
     }
     if let Some(signal) = ended.status.checked_sub(128) {
         let _ = signal_hook::low_level::emulate_default_handler(signal.into());
@@ -272,6 +283,7 @@ impl Modes {
             ("miss_ms", n) => self.miss_ms = Some(number(mode, n)?),
             ("cut_writes", "") => self.cut_writes = true,
             ("bad_block", n) => self.bad_block = Some(number(mode, n)?),
+            ("bad_start", "") => self.bad_start = true,
             ("tee", path) => self.tee = Some(path.into()),
             ("burst", n) => self.burst = number(mode, n)?,
             ("go_on_ms", n) => self.go_on = ms(n)?,
@@ -352,7 +364,11 @@ fn run(request: &Request, modes: &Modes) -> Result<Ended, Ended> {
     if let Some(cause) = &modes.abort_first {
         return Err(Ended::aborted(cause));
     }
+    if modes.bad_start {
+        file.write(&BAD_BLOCK).map_err(|e| written(&e))?;
+    }
     file.write(&first).map_err(|e| written(&e))?;
+    file.clock()?;
     record(&mut file, modes, &stop)?;
     file.finish(modes)?;
     Ok(End::Recorded.into())
@@ -509,6 +525,8 @@ struct Recorded {
     /// The frames in it, and the stamp of the last.
     frames: u64,
     stamp_ns: u64,
+    /// The time of the last reading of the clock of the card; none in mode host.
+    clock_ns: Option<u64>,
 }
 
 impl Recorded {
@@ -532,6 +550,7 @@ impl Recorded {
             is_bad: false,
             frames: 0,
             stamp_ns: 0,
+            clock_ns: (request.mode != Some(Mode::Host)).then_some(0),
         })
     }
 
@@ -575,11 +594,37 @@ impl Recorded {
             },
             &mut block,
         )?;
+        self.write(&block).map_err(|e| written(&e))?;
+        if self.frames.is_multiple_of(CLOCK_EVERY) {
+            self.clock()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a reading of the clock of the card, made just after the last frame, in mode adapter.
+    fn clock(&mut self) -> Result<(), Abort> {
+        let Some(last_ns) = self.clock_ns else {
+            return Ok(());
+        };
+        // The clock of the host shows the same time.
+        let card_ns = self.stamp_ns.max(last_ns + 1);
+        self.clock_ns = Some(card_ns);
+        let block = clock_block(&ClockBlock {
+            reading: Reading {
+                card_ns,
+                read_ns: card_ns + 8,
+                before_ns: card_ns,
+                after_ns: card_ns + 2000,
+            },
+            link_down: false,
+            boot: &BootId::decode(BOOT_ID).expect("a boot id"),
+        })?;
         self.write(&block).map_err(|e| written(&e))
     }
 
     /// Ends the file, with its totals unless a mode says otherwise.
     fn finish(&mut self, modes: &Modes) -> Result<(), Abort> {
+        self.clock()?;
         let mut end = statistics(&Totals {
             stamp_ns: self.stamp_ns,
             card_drops: modes.ifdrops,

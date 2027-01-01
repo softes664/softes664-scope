@@ -4,17 +4,16 @@
 //! A `start` of the agent: its checks, the cards set to its speed and switched on, and the capture
 //! started then.
 
-use base64::Engine as _;
-use scope_core::model::Meta;
-use scope_core::table;
+use scope_file::capture::{FORMAT, Note};
+use softes664_traffic_sender::locks::RunFolder;
 
 use super::Agent;
 use super::capture::{Capture, NotStarted, Plan, now_ns};
-use super::owed::Owed;
+use super::owed::{self, Owed};
 use super::port_lock::{self, Watch};
 use super::ports::{self, Port};
 use super::speed::Changed;
-use crate::remote::proto::{Event, Recorded, RefusedPort, Start, utc_time};
+use crate::remote::proto::{Event, Finished, RefusedPort, Start, utc_time};
 
 /// A running capture and the cards it has changed. They are put back when this is dropped, after
 /// the capture.
@@ -25,9 +24,9 @@ pub(super) struct Run {
     pub reservation: Option<String>,
 }
 
-/// The refusal of a `start` or `reserve` of `end_system`, which the capture `file` captures.
-pub(super) fn being_captured(end_system: &str, file: &str) -> String {
-    format!("End System {end_system} is being captured ({file}); stop it first")
+/// The refusal of a `start` or `reserve` of `end_system`, which the capture `name` captures.
+pub(super) fn being_captured(end_system: &str, name: &str) -> String {
+    format!("End System {end_system} is being captured ({name}); stop it first")
 }
 
 impl NotStarted {
@@ -40,23 +39,23 @@ impl NotStarted {
 }
 
 impl Agent {
-    /// Runs a `start` and gives its answer. An End System that is reserved by another client or
-    /// being captured is refused before its cards are looked at, and so is a port on which a
-    /// recorder may still run.
+    /// Runs a `start` and gives its answer. An End System that is reserved by another client,
+    /// being captured, or whose cards are still to be put back is refused before its cards are
+    /// looked at.
     pub(super) fn start(&mut self, s: &Start) -> Result<Event, NotStarted> {
         let ports = self.chosen_ports(&s.ports)?;
         let end_system = &ports[0].end_system;
         self.may_start(end_system, s.reservation.as_deref())?;
         if let Some(c) = self.captures.of(end_system) {
-            return Err(being_captured(end_system, &c.file).into());
+            return Err(being_captured(end_system, &c.name).into());
         }
+        // also on a free channel: the result of that capture would lose its place in `last`
+        owed::not_owed(&self.owed, end_system)?;
         let mut plan = self.plan(s, ports)?;
         let cards = self.cfg.cards.set(&plan.ports, s.speed_mbps)?;
-        if let Some(r) = &mut plan.recorded {
-            r.steps.cards_set = utc_time(now_ns());
-        }
+        plan.note.cards_set = utc_time(now_ns());
         self.run_id += 1;
-        let end_system = plan.end_system.clone();
+        let end_system = plan.note.end_system.clone();
         let started = Capture::start(
             plan,
             self.run_id,
@@ -68,35 +67,31 @@ impl Agent {
         );
         let capture = match started {
             Ok(capture) => capture,
-            Err(NotStarted { why, refused, left }) => {
-                let why = match left {
-                    Some(left) => self.owe(Owed {
+            Err(failed) => {
+                let Finished { cards, waits, .. } = self.settle_or_owe(Owed {
+                    finished: Finished {
                         end_system,
-                        file: None,
-                        why,
-                        left: *left,
-                        cards,
-                    }),
-                    None => match cards.put_back() {
-                        Ok(()) => why,
-                        Err(cards) => format!("{why}; {cards}"),
+                        ..Finished::default()
                     },
-                };
+                    left: *failed.left,
+                    cards,
+                });
                 return Err(NotStarted {
-                    why,
-                    refused,
-                    left: None,
+                    why: waits.map_or(failed.why.clone(), |w| format!("{}; {w}", failed.why)),
+                    refused: failed.refused,
+                    cards,
+                    ..NotStarted::default()
                 });
             }
         };
-        let file = capture.file.clone();
-        self.given.insert(file.clone());
+        let name = capture.name.clone();
+        self.given.insert(name.clone());
         self.captures.add(Run {
             capture,
             cards,
             reservation: s.reservation.clone(),
         });
-        Ok(Event::Started { file })
+        Ok(Event::Started { capture: name })
     }
 
     /// The ports `names`: known, each once, and of one End System; at least one.
@@ -135,59 +130,36 @@ impl Agent {
                     port: gone.name.clone(),
                     gone: true,
                 }),
-                left: None,
+                ..NotStarted::default()
             });
         }
         self.cfg.cards.check(&ports, s.speed_mbps)?;
-        for p in &ports {
-            self.port_not_owed(&p.name)?;
-        }
-        // no MAC (unreadable or malformed `address`): the interface block has none
-        let macs = ports.iter().map(|p| ports::mac(sysfs, &p.name)).collect();
-        let end_system = ports[0].end_system.clone();
-        if s.periods == Some(0) {
-            return Err("periods must be at least 1".into());
-        }
-        let table = table_bytes(s)?;
         let data_dir = &self.cfg.file.data_dir;
+        let sender = RunFolder::new(self.cfg.file.sender_run.clone());
         let locks = ports.iter().map(|p| {
             let lock = port_lock::take(data_dir, &p.name)?;
+            // The traffic sender marks a port and then looks at this lock: of two that begin at once
+            // one refuses.
+            port_lock::not_sent_on(&sender, &p.name)?;
             Ok((lock, Watch::open(data_dir, &p.name)?))
         });
         let locks = locks.collect::<Result<Vec<_>, String>>()?;
-        let meta = Meta {
-            board: Some(end_system.clone()),
-            note: s.note.clone(),
-            speed_mbps: Some(s.speed_mbps),
-            periods: s.periods,
-            ..Meta::default()
-        };
         Ok(Plan {
-            ports,
-            macs,
-            end_system,
-            meta,
-            table,
-            pcap: s.pcap,
-            recorded: s.recording.then(|| {
-                Box::new(Recorded {
-                    agent_toml_sha256: self.cfg.file_sha256.clone(),
-                    ..Recorded::default()
-                })
+            note: Box::new(Note {
+                format: FORMAT,
+                agent: env!("CARGO_PKG_VERSION").into(),
+                end_system: ports[0].end_system.clone(),
+                speed_mbps: s.speed_mbps,
+                ports: Vec::new(),
+                clocks: None,
+                cards_set: String::new(),
+                cards_back: None,
+                reached_max_mb: None,
+                agent_toml_sha256: self.cfg.file_sha256.clone(),
             }),
+            ports,
+            max_mb: s.max_mb.unwrap_or(self.cfg.file.max_capture_mb).get(),
             locks,
         })
     }
-}
-
-/// The table of a `start`, which must be one of format version 5; `None` without one.
-fn table_bytes(s: &Start) -> Result<Option<Vec<u8>>, String> {
-    let Some(b64) = &s.table_b64 else {
-        return Ok(None);
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("table: bad base64: {e}"))?;
-    table::parse(&bytes).map_err(|e| format!("table: {e}"))?;
-    Ok(Some(bytes))
 }

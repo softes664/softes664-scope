@@ -50,6 +50,8 @@ fn tor_txcap_004_a_capture_of_the_agent_is_read_in_either_byte_order() {
             ],
             losses: 1,
             damaged: 0,
+            readings: vec![],
+            boot: None,
         };
         assert_eq!(decode(&c.bytes()), Ok(expected), "{order:?}");
     }
@@ -349,9 +351,21 @@ fn tor_txcap_004_the_blocks_stand_in_their_order() {
                 offset: start,
                 record: None,
                 kind: PcapngErrorKind::BlockType(found),
+                code: misplaced(place, found),
             };
             assert_eq!(e, expected, "{what}, {order:?}");
         }
+    }
+}
+
+/// The code of a block of the type `kind` that cannot be the one of index `place`.
+fn misplaced(place: usize, kind: u32) -> Code {
+    match (place, kind) {
+        (0, _) => Code::Cap001,
+        (1, _) => Code::Cap006,
+        (_, 0x0A0D_0D0A) => Code::Cap002,
+        (_, 1) => Code::Cap007,
+        _ => Code::Cap013,
     }
 }
 
@@ -369,6 +383,7 @@ fn tor_txcap_004_a_block_of_another_type_is_refused() {
                     offset: start,
                     record: None,
                     kind: PcapngErrorKind::BlockType(kind),
+                    code: misplaced(place, kind),
                 };
                 assert_eq!(e, expected, "type {kind:#x} at {place}, {order:?}");
             }
@@ -380,13 +395,13 @@ fn tor_txcap_004_a_block_of_another_type_is_refused() {
 fn tor_txcap_004_the_statistics_end_the_file() {
     for order in Order::BOTH {
         let blocks = blocks_of(&sample(order));
-        let end = blocks.concat().len();
+        // With bytes behind it the block is a clock block, whose comment is another one. The
+        // comment is its first option.
+        let comment = blocks[..ISB].concat().len() + 24;
+        let kind = PcapngErrorKind::CommentField("softes664-clock/1");
         let after = |more: &[u8]| {
             let e = refused(&[blocks.concat().as_slice(), more].concat(), "bytes after");
-            assert_eq!(
-                (e.offset, e.record, e.kind),
-                (end, None, PcapngErrorKind::AfterStatistics)
-            );
+            assert_eq!((e.offset, e.record, e.kind), (comment, None, kind));
         };
         // A packet, a second statistics block, a section, zeros.
         for more in [&blocks[EPB], &blocks[ISB], &blocks[SHB]] {

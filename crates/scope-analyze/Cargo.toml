@@ -9,7 +9,7 @@
 name = "scope-analyze"
 description = "The capture analyzer of softes664-scope"
 # The analyzer's own version: a released version is frozen, a change needs a new one.
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"

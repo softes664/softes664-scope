@@ -95,6 +95,14 @@ pub fn run_args(table: &str, capture: &str) -> Vec<OsString> {
         .collect()
 }
 
+/// The arguments of a comparison of the captures at `a` and `b` with the table at `table`.
+pub fn compare_args(table: &str, a: &str, b: &str) -> Vec<OsString> {
+    ["--table", table, "--capture-a", a, "--capture-b", b]
+        .iter()
+        .map(OsString::from)
+        .collect()
+}
+
 /// Why `out` with exit status `status` is not of the tool's output form, or `None`: UTF-8 lines,
 /// each ended with a line feed and without a carriage return; the `tool` line first; then either
 /// option and input lines and one `ERROR` line (status 2), or no `ERROR` line and a last line

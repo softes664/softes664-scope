@@ -7,10 +7,10 @@ use std::fmt;
 
 use super::{Query, Time, Traffic};
 use crate::frame::{Frame, FrameKind, Net, Proto};
-use crate::model::{Channel, Run, Slot, VlRow, WarningKind, idx32};
+use crate::model::{Channel, Run, idx32};
 use crate::pick::{write_unknown_net, write_unknown_vl};
 
-/// A match: a frame, or an empty slot (`warn missing`, `warn copy_missing`).
+/// A place to go to: a frame, which is all that a query matches, or an entry of the schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// Frame `frame` of channel `channel`, starting at `t_ns`.
@@ -22,15 +22,15 @@ pub enum Target {
         /// Start of the frame (preamble), ns on the viewer's axis.
         t_ns: i64,
     },
-    /// Slot `slot` of VL row `vl_row` of channel `channel`, at `t_ns`.
+    /// Entry `slot` of VL row `vl_row` of channel `channel`, at `t_ns`.
     Slot {
         /// Index of the channel in [`Run::channels`].
         channel: usize,
         /// Index of the VL row in the channel's `vls`.
         vl_row: u16,
-        /// Index of the slot in its row.
+        /// Index of the entry in its row ([`crate::layer::Layer::row`]).
         slot: u32,
-        /// Time of the slot, ns on the viewer's axis.
+        /// Time of the entry, ns on the viewer's axis.
         t_ns: i64,
     },
 }
@@ -79,7 +79,7 @@ impl Target {
         })
     }
 
-    /// Time of the target, ns on the viewer's axis: the frame's start or the slot's time.
+    /// Time of the target, ns on the viewer's axis: the frame's start or the entry's time.
     #[must_use]
     pub fn t_ns(&self) -> i64 {
         match *self {
@@ -94,30 +94,9 @@ impl Target {
             Self::Frame { channel, .. } | Self::Slot { channel, .. } => channel,
         }
     }
-
-    /// The sort key: time, channel, a frame before a slot, then the frame or the slot.
-    fn order(&self) -> (i64, usize, bool, u32, u32) {
-        match *self {
-            Self::Frame {
-                channel,
-                frame,
-                t_ns,
-            } => (t_ns, channel, false, frame, 0),
-            Self::Slot {
-                channel,
-                vl_row,
-                slot,
-                t_ns,
-            } => (t_ns, channel, true, u32::from(vl_row), slot),
-        }
-    }
 }
 
-/// The matches of `q` in `run`, sorted by time, channel, frame before slot, then index.
-///
-/// Without `warn`, every frame meeting the terms matches and no slot does. With `warn`, the
-/// frames and empty slots its warnings name (any frame or slot warning for a bare `warn`) that
-/// meet the other terms match, each once; `sn`, `len` and traffic words exclude slots.
+/// The frames of `run` that meet every term of `q`, sorted by time, channel, then index.
 ///
 /// # Errors
 ///
@@ -126,33 +105,28 @@ impl Target {
 pub fn find(run: &Run, q: &Query) -> Result<Vec<Target>, FindError> {
     check(run, q)?;
     let mut out = Vec::new();
-    match &q.warn {
-        Some(keys) => warned(run, q, keys, &mut out),
-        None => {
-            for (c, ch) in run.channels.iter().enumerate() {
-                for (i, f) in ch.frames.iter().enumerate() {
-                    if frame_matches(q, ch, f) {
-                        out.push(Target::Frame {
-                            channel: c,
-                            frame: idx32(i),
-                            t_ns: f.t_ns,
-                        });
-                    }
-                }
+    for (c, ch) in run.channels.iter().enumerate() {
+        for (i, f) in ch.frames.iter().enumerate() {
+            if frame_matches(q, ch, f) {
+                out.push(Target::Frame {
+                    channel: c,
+                    frame: idx32(i),
+                    t_ns: f.t_ns,
+                });
             }
         }
     }
-    out.sort_by_key(Target::order);
-    out.dedup();
+    // stable: by channel and index at one time
+    out.sort_by_key(Target::t_ns);
     Ok(out)
 }
 
 /// Fails when the query names a network or a VL the run does not have.
 fn check(run: &Run, q: &Query) -> Result<(), FindError> {
     if let Some(n) = q.net
-        && !run.channels.iter().any(|c| c.net == n)
+        && !run.channels.iter().any(|c| c.net == Some(n))
     {
-        let mut present: Vec<Net> = run.channels.iter().map(|c| c.net).collect();
+        let mut present: Vec<Net> = run.channels.iter().filter_map(|c| c.net).collect();
         present.sort_unstable();
         present.dedup();
         return Err(FindError::UnknownNet { net: n, present });
@@ -172,52 +146,10 @@ fn check(run: &Run, q: &Query) -> Result<(), FindError> {
     Ok(())
 }
 
-/// Pushes the frames and slots named by the warnings of `keys` (any frame or slot warning when
-/// empty) that meet the other terms; duplicates are left for the caller to drop. A warning is
-/// taken by its kind, whatever its payload ([`WarningKind::same_kind`]).
-fn warned(run: &Run, q: &Query, keys: &[WarningKind], out: &mut Vec<Target>) {
-    let wanted = |k: &WarningKind| {
-        if keys.is_empty() {
-            k.names_target()
-        } else {
-            keys.iter().any(|w| w.same_kind(*k))
-        }
-    };
-    for w in run.warnings.iter().filter(|w| wanted(&w.kind)) {
-        let Some((channel, ch)) = w.channel.and_then(|c| Some((c, run.channels.get(c)?))) else {
-            continue;
-        };
-        if let Some((vl_row, slot)) = w.slot {
-            let Some(row) = ch.vls.get(usize::from(vl_row)) else {
-                continue;
-            };
-            if let Some(s) = row.slots.get(slot as usize)
-                && slot_matches(q, ch, row, s)
-            {
-                out.push(Target::Slot {
-                    channel,
-                    vl_row,
-                    slot,
-                    t_ns: s.t_ns,
-                });
-            }
-        } else if let Some(frame) = w.frame
-            && let Some(f) = ch.frames.get(frame as usize)
-            && frame_matches(q, ch, f)
-        {
-            out.push(Target::Frame {
-                channel,
-                frame,
-                t_ns: f.t_ns,
-            });
-        }
-    }
-}
-
-/// Whether frame `f` of channel `ch` meets every term but `warn`.
+/// Whether frame `f` of channel `ch` meets every term.
 fn frame_matches(q: &Query, ch: &Channel, f: &Frame) -> bool {
     let vl_frame = f.kind == FrameKind::Data;
-    q.net.is_none_or(|n| n == ch.net)
+    q.net.is_none_or(|n| Some(n) == ch.net)
         && q.vl
             .as_ref()
             .is_none_or(|v| vl_frame && v.binary_search(&f.vl).is_ok())
@@ -246,21 +178,6 @@ fn traffic_matches(word: Traffic, f: &Frame) -> bool {
         Traffic::VlFrames => f.kind == FrameKind::Data,
         Traffic::Host => f.from_host,
     }
-}
-
-/// Whether slot `s` of VL row `row` of channel `ch` meets every term but `warn`.
-fn slot_matches(q: &Query, ch: &Channel, row: &VlRow, s: &Slot) -> bool {
-    q.sn.is_none()
-        && q.len.is_none()
-        && q.traffic.is_empty()
-        && q.net.is_none_or(|n| n == ch.net)
-        && q.vl
-            .as_ref()
-            .is_none_or(|v| v.binary_search(&row.vl_id).is_ok())
-        && q.t.is_none_or(|t| match t {
-            Time::At(t) => s.t_ns == t,
-            Time::Range(a, b) => (a..=b).contains(&s.t_ns),
-        })
 }
 
 /// The index of the first of `targets` (sorted by time, as [`find`] gives them) at or after

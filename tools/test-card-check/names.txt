@@ -84,6 +84,16 @@ shared-files	nobody else may write in what the check makes, whatever the umask
 shared-files	what the check makes is taken by its next command
 owner	the caller gets what the check made
 owner	no other file in the folder of the results gets another owner, and nothing by a link
++clean	a state that passed: its recordings are gone, figures and SHA-256 are there
++clean	a state that passed: its schedules are gone, their SHA-256 are there
++clean	the last line says how much the results take
++clean	a run that failed keeps its recording, and the state its schedules
++clean	a state that failed: what passed in it has no recording, nor has a result put aside
++clean	the state then passes: the run that failed still has its recording, no other
++clean	the state then passes: no schedule stays, nor that of a long run that has passed
++clean-keep	--keep: a state that passed has its recordings and schedules
++clean-keep	without --keep after it: what was made with it stays, the new probe has no recording
++clean-keep	agent --keep: recordings, pcaps and schedules stay
 +again-ended	--again without a reservation: the old results stay where they are
 +again-ended	--again, Ctrl-C in the probe: the old results are back, those of this try beside them
 +again-ended	--again, killed in the probe: restore brings the old results back
@@ -116,7 +126,9 @@ line-aside	the line: the largest figure of the card in all runs that passed, old
 +states	state 1: the free port was changed twenty times
 +states	state 1: the line of the card, one for both ports
 +states	state 1: the summary has every step and its result
++states	state 1: the logs of the sender stay, but for those of the long run
 +states	state 1 once more: only the probe is made, and its time said
++states	state 1 once more: the schedule of the long run is not made again
 +states	state 2: a repeat above the line raises it, the next is within
 +states	conf with a state missing: exit 1, says so
 +states	state 3: one cable, between two sending cards
@@ -317,17 +329,21 @@ agent	agent: it has the two rights and no more, its client none
 agent	agent: 100 and 10 Mb/s, then a stop with the link cut
 agent	agent: no clock is followed while the agent sets its cards
 agent	agent: both recordings compared, the times too
-agent	agent: recording, viewer file and pcap hold the same frames
+agent	agent: recording and pcap hold the same frames
+agent	agent: the viewer counts them, and no drops where a recorder gave up
 agent	agent: the rights of the recorder and the times are noted
 agent	agent: the clock that is followed is watched, also with the link cut
 agent	agent: the stop with the link cut: its cause named, the frames kept
 agent	agent: the summary has every step and its result
+agent	agent: passed: no recording, pcap or schedule stays, their SHA-256 do
 agent	agent: the results of the earlier pack are untouched
 agent	conf with a new pack: the lines of the states of the earlier one
-agent	agent: a frame that the viewer file lacks: failed, named, put back
-agent-statistics	agent: a viewer file without its statistics: failed, named
-agent-statistics	agent: a viewer file with drops: failed, the numbers named
-agent-statistics	agent: the link cut, and no word that drops are not known: failed
+agent	agent: a frame that the pcap lacks: failed, named, put back
+agent	agent: the steps that failed keep their files, the probe and agent.1 have none
+agent-counts	agent: no note: failed, named
+agent-counts	agent: the viewer counts a frame less: failed, the numbers named
+agent-counts	agent: the viewer counts drops: failed, the numbers named
+agent-counts	agent: the link cut, and no word that drops are not known: failed
 agent-rights	agent: a recorder with a right more: failed, the rights named
 agent-rights	agent: a recorder that is not found among the processes: failed, counted
 agent-fails	agent: one that does not start: its words, put back
@@ -349,9 +365,4 @@ agent-files	agent: a file that is cut (-A.pcap, 3 bytes): refused, the reason sa
 agent-files	agent: a file that is cut (-A.pcapng, 4 bytes): refused, the reason said
 agent-files	agent: a file that is cut (-B.pcap, 25 bytes): refused, the reason said
 agent-files	agent: the recording of a recorder that gave up may end within a block
-agent-files	agent: the statistics of a viewer file (0 0)
-agent-files	agent: the statistics of a viewer file (3 0)
-agent-files	agent: the statistics of a viewer file (drops not known)
-agent-files	agent: the statistics of a viewer file (none)
-agent-files	agent: a pcap has no statistics
-agent-files	agent: three files that cannot be read do not hold the same frames
+agent-files	agent: files that cannot be read do not hold the same frames

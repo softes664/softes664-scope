@@ -7,11 +7,11 @@
 
 [crate]
 name = "scope-analyze"
-version = "0.1.0"
+version = "0.6.0"
 
 [library]
 name = "scope-decode"
-version = "0.1.0"
+version = "0.2.0"
 
 [rust-toolchain.toml]
 # SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
@@ -30,8 +30,8 @@ workspace.package.rust-version = "1.100.1"
 none
 
 [cargo tree -e normal,build --target x86_64-unknown-linux-musl]
-scope-analyze v0.1.0 (./crates/scope-analyze)
-scope-decode v0.1.0 (./crates/scope-decode)
+scope-analyze v0.6.0 (./crates/scope-analyze)
+scope-decode v0.2.0 (./crates/scope-decode)
 
 [build script]
 none

@@ -15,7 +15,7 @@ use crate::checks::testkit::{self, HOUR_NS, Rec, marked_file, recs, run, sample}
 
 /// The placement of `frames` with the tolerances of a bench run, which must have a frame.
 fn placed(schedule: &Schedule, frames: &[Seen]) -> Pauses {
-    match place(schedule.clone(), frames, &bench()).unwrap() {
+    match place(schedule.clone(), frames, &bench(), None).unwrap() {
         Placement::Placed(pauses) => pauses,
         _ => panic!("no placement of {} frames", frames.len()),
     }
@@ -23,7 +23,7 @@ fn placed(schedule: &Schedule, frames: &[Seen]) -> Pauses {
 
 /// The input error of `frames`.
 fn error(schedule: &Schedule, frames: &[Seen]) -> Option<PlacementError> {
-    place(schedule.clone(), frames, &bench()).err()
+    place(schedule.clone(), frames, &bench(), None).err()
 }
 
 /// A pause of a capture: the ES frames before and after it, its losses and its size.
@@ -81,7 +81,7 @@ fn tor_txcap_093_the_pauses_come_from_the_losses_between_two_frames() {
 #[test]
 fn a_capture_without_a_frame_has_no_placement_and_no_error() {
     for schedule in [seven(), Schedule::new(Vec::new())] {
-        let of_none = place(schedule, &[], &bench());
+        let of_none = place(schedule, &[], &bench(), None);
         assert!(matches!(of_none, Ok(Placement::NoFrame)));
     }
 }
@@ -246,7 +246,8 @@ fn tor_txcap_050_a_placement_has_a_size_for_each_pause() {
         let segments = Segment::all(&cut, &s).unwrap();
         let (opening, sizes) = (0, sizes.to_vec());
         let pauses = pauses_between(&cut);
-        Pauses::new(s.clone(), &segments, pauses, Chosen { opening, sizes })
+        let chosen = Chosen { opening, sizes };
+        Pauses::new(s.clone(), &segments, pauses, chosen, true)
     };
     assert_eq!(of_sizes(&[5, 3]).unwrap().frames.len(), frames.len());
     for sizes in [&[][..], &[5], &[5, 3, 0]] {
@@ -290,8 +291,9 @@ fn random_captures_have_the_placement_of_the_text() {
             segments: &cut,
             tolerances,
             drops: false,
+            left_out: &[],
         };
-        let found = place(schedule.clone(), &frames, tolerances);
+        let found = place(schedule.clone(), &frames, tolerances, None);
         let Ok(fitting) = text.placement() else {
             seen_kinds[0] += 1;
             assert_eq!(found.err(), Some(PlacementError::NotUnique), "{seed}");

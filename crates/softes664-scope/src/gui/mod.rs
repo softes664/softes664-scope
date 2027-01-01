@@ -11,8 +11,12 @@ mod axis;
 mod capture;
 mod chooser;
 mod details;
+pub(crate) mod judge;
 mod markers;
 mod palette;
+#[cfg(target_os = "macos")]
+mod quit_item;
+mod reasons;
 mod search;
 mod start;
 mod summary;
@@ -30,7 +34,7 @@ const EXIT_NO_WINDOW: u8 = 3;
 /// `SCOPE_NO_WINDOW` set, a start that would open the window exits 3 instead.
 pub fn view(path: Option<PathBuf>, args: &crate::ViewFlags) -> ExitCode {
     let opened = match path {
-        Some(p) => match scope_file::open::open(&p) {
+        Some(p) => match scope_file::open(&p) {
             Ok(run) => Some((p, run)),
             Err(e) => {
                 eprintln!("softes664-scope: {e}");
@@ -66,7 +70,11 @@ pub fn view(path: Option<PathBuf>, args: &crate::ViewFlags) -> ExitCode {
     match eframe::run_native(
         "softes664-scope",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, opened, &start)))),
+        Box::new(|cc| {
+            let app = app::App::new(cc, opened, &start);
+            app.quit_on_signals()?;
+            Ok(Box::new(app))
+        }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

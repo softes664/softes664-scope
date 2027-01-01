@@ -3,13 +3,13 @@
 // softes664-scope: capture and visualization tool of softes664
 //! The recorder of each port: how it is started, refuses, gives up and ends, and its file.
 
-use softes664_capture_agent::ends::Refusal;
+use softes664_capture_agent::ends::{Abort, Refusal};
 
 use super::*;
 
-/// The hidden name of the recorder's file of the capture `file` on the network `net`.
-pub(super) fn hidden(file: &str, net: &str) -> String {
-    format!(".{}-{net}.rec", file.strip_suffix(".scope.pcapng").unwrap())
+/// The hidden name of the recording of the capture `capture` on the network `net`.
+pub(super) fn hidden(capture: &str, net: &str) -> String {
+    format!(".{capture}-{net}.rec")
 }
 
 /// Ports `pa` and `pb`, whose cards negotiate their speed, with recorders in the modes `fake`.
@@ -33,7 +33,7 @@ fn assert_given_up(env: &Env, what: &str) {
 fn it_is_started_with_every_argument() {
     let env = Env::new("pa=idle;pb=idle,net:B");
     let (_server, mut c) = env.client();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     let lines: Vec<String> = env.recorders().into_iter().map(|(_, line)| line).collect();
     assert_eq!(lines.len(), 4, "a guard and a recorder each: {lines:?}");
     for (port, net) in [("pa", "A"), ("pb", "B")] {
@@ -41,13 +41,13 @@ fn it_is_started_with_every_argument() {
             "{} --interface {port} --config {} --output {} --mode adapter",
             env.recorder_path().display(),
             env.dir.path().join("recorder.conf").display(),
-            env.captures().join(hidden(&file, net)).display()
+            env.captures().join(hidden(&capture, net)).display()
         );
         let with = lines.iter().filter(|l| l.ends_with(&args));
         assert_eq!(with.count(), 2, "{args}: {lines:?}");
     }
-    c.stop(&file);
-    assert_eq!(env.files(), [file], "the recorders' files are gone");
+    c.stop(&capture);
+    assert_eq!(env.files(), files_of(&capture, &["A", "B"]));
 }
 
 /// The cause word for word, also when the recorder had made its empty file, which the agent had
@@ -125,61 +125,60 @@ fn every_end_has_its_words() {
         // while it does
         let env = Env::new(&format!("pa=nopace,exit_after:3,{line}"));
         let (_server, mut c) = env.client();
-        let file = started_file(c.cmd(&start_line(&["pa"])));
+        let capture = started(c.cmd(&start_line(&["pa"])));
         assert_eq!(c.error(), format!("port pa: {said}"));
-        let totals = c.stop(&file).totals;
-        // exit status 0 without an end of the file: the recorder's own file is kept
-        let name = file.replace(".scope.pcapng", "-A.pcapng");
-        let kept = format!("; the recorder's own file is kept as captures/{name}");
-        let kept = if line == "line:0:odd" { &kept } else { "" };
-        assert_eq!(totals.failed["pa"], format!("{said}{kept}"));
-        assert_eq!(totals.failed_at_stop, [""; 0], "it ended before");
-        assert_eq!((totals.frames["pa"], totals.drops["pa"]), (3, None));
+        let finished = c.stop(&capture);
+        assert_eq!(finished.failed["pa"], said);
+        assert_eq!(finished.failed_at_stop, [""; 0], "it ended before");
+        assert_eq!(
+            (finished.frames["pa"], finished.drops["pa"]),
+            (Some(3), None)
+        );
     }
 }
 
 /// Two End Systems at once. While they are recorded a finished capture is listed, fetched and
-/// deleted; the recorders' files stay under their hidden names until the recorders have ended, who
+/// deleted; the recordings of the others stay under their hidden names until the recorders have ended, who
 /// would end with an error otherwise.
 #[test]
 fn the_recorders_files_are_hidden_until_they_have_ended() {
     let env = Env::new("cap0=nopace,stop_ms:300;pa=nopace,stop_ms:300;pb=nopace,net:B");
     let (_server, mut c) = env.client();
-    let old = started_file(c.cmd(&start_line(&["cap0"])));
+    let old = started(c.cmd(&start_line(&["cap0"])));
     c.stop(&old);
-    let one = started_file(c.cmd(&start_line(&["cap0"])));
-    let two = started_file(c.cmd(&start_line(&["pa", "pb"])));
-    let mut all = vec![
-        hidden(&one, "A"),
-        hidden(&two, "A"),
-        hidden(&two, "B"),
-        old.clone(),
-        one.clone(),
-        two.clone(),
-    ];
+    let one = started(c.cmd(&start_line(&["cap0"])));
+    let two = started(c.cmd(&start_line(&["pa", "pb"])));
+    let ended = files_of(&old, &["A"]);
+    let mut all = vec![hidden(&one, "A"), hidden(&two, "A"), hidden(&two, "B")];
     all.sort();
+    all.extend(ended.clone());
     assert_eq!(env.files(), all);
     let Event::Files { files } = c.cmd(r#"{"cmd":"files"}"#) else {
         panic!("no files")
     };
     let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, [old.as_str()]);
+    assert_eq!(names, ended);
     for cmd in ["fetch", "delete"] {
         let line = format!(r#"{{"cmd":"{cmd}","file":"{}"}}"#, hidden(&one, "A"));
         let msg = error_msg(c.cmd(&line), cmd);
         assert!(msg.contains("bad file name"), "{cmd}: {msg}");
     }
-    let bytes = fs::read(env.captures().join(&old)).unwrap();
-    assert!(c.fetch(&old) == bytes, "not the file");
-    assert_eq!(c.cmd(&delete_line(&old)), Event::Deleted { file: old });
-    for file in [&one, &two] {
-        let totals = c.stop(file).totals;
-        assert!(totals.failed.is_empty(), "{totals:?}");
-        for port in totals.frames.keys() {
-            assert_eq!((totals.frames[port], totals.drops[port]), (2240, Some(0)));
+    for file in ended {
+        let bytes = fs::read(env.captures().join(&file)).unwrap();
+        assert!(c.fetch(&file) == bytes, "not {file}");
+        assert_eq!(c.cmd(&delete_line(&file)), Event::Deleted { file });
+    }
+    for capture in [&one, &two] {
+        let finished = c.stop(capture);
+        assert!(finished.failed.is_empty(), "{finished:?}");
+        for port in finished.frames.keys() {
+            assert_eq!(
+                (finished.frames[port], finished.drops[port]),
+                (Some(2240), Some(0))
+            );
         }
     }
-    let mut left = vec![one, two];
+    let mut left = [files_of(&one, &["A"]), files_of(&two, &["A", "B"])].concat();
     left.sort();
     assert_eq!(env.files(), left);
 }
@@ -190,30 +189,30 @@ fn the_recorders_files_are_hidden_until_they_have_ended() {
 fn a_file_that_cannot_be_read_is_an_error_at_once() {
     let env = Env::new("pa=speed:1,bad_block:5,stop_ms:700;pb=nopace,net:B,drops:2");
     let (_server, mut c) = env.client();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     let msg = c.error();
     assert!(
         msg.starts_with("port pa: the recorder's file cannot be read any more"),
         "{msg}"
     );
     assert_eq!(env.recorders().len(), 4, "all of them run");
-    c.frames_reach(&[("pa", 5), ("pb", 2240)]);
+    c.frames_reach(&[("pb", 2240)]);
+    assert_eq!(c.running().frames["pa"], None, "not all are counted");
     let t0 = Instant::now();
-    let totals = c.stop(&file).totals;
+    let finished = c.stop(&capture);
     let took = t0.elapsed();
     assert!(took >= Duration::from_millis(700), "{took:?}");
-    assert_eq!((totals.frames["pa"], totals.frames["pb"]), (5, 2240));
-    assert_eq!((totals.drops["pa"], totals.drops["pb"]), (None, Some(2)));
-    let failed: Vec<&String> = totals.failed.keys().collect();
-    assert_eq!(failed, ["pa"]);
-    assert_eq!(totals.failed_at_stop, [""; 0], "later frames are missing");
-    let why = totals.failed["pa"]
-        .split("; the recorder's own file")
-        .next();
-    assert!(msg.ends_with(why.unwrap()), "{totals:?}");
-    let stats = env.capture(&file).stats.unwrap();
-    assert_eq!((stats.frames, stats.drops), (vec![5, 2240], vec![]));
-    assert_eq!(env.shown_files().len(), 2, "the recorder's file is kept");
+    assert_eq!(
+        (finished.frames["pa"], finished.frames["pb"]),
+        (None, Some(2240))
+    );
+    assert_eq!(
+        (finished.drops["pa"], finished.drops["pb"]),
+        (None, Some(2))
+    );
+    // the recorder ended well: only its numbers are not known
+    assert_eq!(finished.failed, [].into());
+    assert_eq!(env.files(), files_of(&capture, &["A", "B"]));
 }
 
 /// The ends that come at the stop, with every frame before them kept. The drops count only when the
@@ -230,28 +229,65 @@ fn what_comes_at_the_stop_is_kept_and_judged() {
     ] {
         let env = Env::new(&format!("cap0={modes},drops:3,ifdrops:1"));
         let (_server, mut c) = env.client();
-        let file = started_file(c.cmd(&start_line(&["cap0"])));
+        let capture = started(c.cmd(&start_line(&["cap0"])));
         if frames > 0 {
             c.frames_reach(&[("cap0", 2240)]);
         }
-        let totals = c.stop(&file).totals;
-        assert_eq!(totals.frames["cap0"], frames, "{modes}");
-        assert_eq!(totals.drops["cap0"], ends_well.then_some(4), "{modes}");
-        let failed: Vec<&str> = totals.failed.keys().map(String::as_str).collect();
+        let finished = c.stop(&capture);
+        assert_eq!(finished.frames["cap0"], Some(frames), "{modes}");
+        assert_eq!(finished.drops["cap0"], ends_well.then_some(4), "{modes}");
+        let failed: Vec<&str> = finished.failed.keys().map(String::as_str).collect();
         let at_stop: &[&str] = if ends_well { &[] } else { &["cap0"] };
-        assert_eq!(failed, at_stop, "{modes}: {totals:?}");
-        assert_eq!(totals.failed_at_stop, at_stop, "{modes}: {totals:?}");
-        let capture = env.capture(&file);
-        assert_eq!(capture.channels[0].stamps.len() as u64, frames, "{modes}");
-        let drops = if ends_well { vec![4] } else { vec![] };
-        assert_eq!(capture.stats.unwrap().drops, drops, "{modes}");
-        let mut files = vec![file.clone()];
-        if modes == "nopace,cut_end" {
-            // exit status 0, but nobody knows what is missing
-            files.insert(0, file.replace(".scope.pcapng", "-A.pcapng"));
-        }
-        assert_eq!(env.files(), files, "{modes}");
+        assert_eq!(failed, at_stop, "{modes}: {finished:?}");
+        assert_eq!(finished.failed_at_stop, at_stop, "{modes}: {finished:?}");
+        assert_eq!(env.frames(&capture, "A").0.len() as u64, frames, "{modes}");
+        // the exit status gives the name, not the end of the file
+        let well = ends_well || modes == "nopace,cut_end";
+        let name = name_of(&capture, "A", if well { "" } else { ".failed" });
+        assert_eq!(env.files(), [name, proto::note_name(&capture)], "{modes}");
     }
+}
+
+/// A recorder that ends well, its file without an end: the frames before are there and counted, and the
+/// port has failed at the stop.
+#[test]
+fn a_recording_without_its_end_names_the_port() {
+    let env = Env::new("cap0=nopace,cut_end");
+    let (_server, mut c) = env.client();
+    let capture = started(c.cmd(&start_line(&["cap0"])));
+    c.frames_reach(&[("cap0", 2240)]);
+    let finished = c.stop(&capture);
+    assert_eq!(
+        (finished.frames["cap0"], finished.drops["cap0"]),
+        (Some(2240), None)
+    );
+    assert!(
+        finished.failed["cap0"].contains("has no end"),
+        "{finished:?}"
+    );
+    assert_eq!(finished.failed_at_stop, ["cap0"]);
+    assert_eq!(env.frames(&capture, "A"), tx_100_frames());
+    assert_eq!(
+        env.run(&capture, "A", &table()).channels[0].frames.len(),
+        2240
+    );
+}
+
+/// Recorders that end badly at the stop: the stop says so, with their causes and without drops.
+#[test]
+fn a_recorder_that_ends_badly_at_the_stop_is_a_failed_port() {
+    let env = Env::new("pa=idle,no_carrier;pb=idle,net:B,drops:2");
+    let (_server, mut c) = env.client();
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
+    let finished = c.stop(&capture);
+    assert_eq!(
+        (finished.drops["pa"], finished.drops["pb"]),
+        (None, Some(2))
+    );
+    let failed: Vec<&String> = finished.failed.keys().collect();
+    assert_eq!(failed, ["pa"]);
+    let why = format!("the recorder stopped: {}", Abort::NoCarrierAtEnd);
+    assert_eq!(finished.failed["pa"], why);
 }
 
 /// One port ends during the capture, the other fails at the stop: both have failed, and only the
@@ -260,14 +296,13 @@ fn what_comes_at_the_stop_is_kept_and_judged() {
 fn a_port_that_failed_only_at_the_stop_is_marked() {
     let env = Env::new("pa=nopace,exit_after:5;pb=idle,net:B,no_carrier");
     let (_server, mut c) = env.client();
-    let file = started_file(c.cmd(&start_line(&["pa", "pb"])));
+    let capture = started(c.cmd(&start_line(&["pa", "pb"])));
     c.error();
-    let totals = c.stop(&file).totals;
-    let failed: Vec<&String> = totals.failed.keys().collect();
+    let finished = c.stop(&capture);
+    let failed: Vec<&String> = finished.failed.keys().collect();
     assert_eq!(failed, ["pa", "pb"]);
-    assert_eq!(totals.failed_at_stop, ["pb"]);
-    let last = c.status().1.pop().unwrap();
-    assert_eq!(last.outcome, proto::Outcome::Done(totals));
+    assert_eq!(finished.failed_at_stop, ["pb"]);
+    assert_eq!(c.status().1, [finished]);
 }
 
 /// The recorder itself, not its stand-in: it refuses the interface, which is none of this computer

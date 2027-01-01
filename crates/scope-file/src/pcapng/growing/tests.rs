@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
+use softes664_capture_agent::clock::Reading;
 use softes664_capture_agent::ends::PROGRAM;
+use softes664_capture_agent::environment::BootId;
 use softes664_capture_agent::pcapng::{
-    Packet, Section, Totals, enhanced_packet, first_blocks, statistics,
+    ClockBlock, Packet, Section, Totals, clock_block, enhanced_packet, first_blocks, statistics,
 };
 
 use super::*;
@@ -51,6 +53,23 @@ fn end() -> Vec<u8> {
         socket_drops: 4,
         losses: 2,
         damaged: 5,
+    })
+    .unwrap()
+}
+
+/// The recorder's block of a reading of the clock of the card at `T0 + number`.
+fn clock(number: u64) -> Vec<u8> {
+    let boot = BootId::decode("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    let reading = Reading {
+        card_ns: T0 + number,
+        read_ns: number + 8,
+        before_ns: number,
+        after_ns: number + 2000,
+    };
+    clock_block(&ClockBlock {
+        reading,
+        link_down: number == 0,
+        boot: &boot,
     })
     .unwrap()
 }
@@ -233,6 +252,39 @@ fn a_comment_of_another_form_is_no_mark() {
             "{text}"
         );
     }
+}
+
+/// The recorder writes its readings of the clock among the frames: no reader here needs them.
+#[test]
+fn readings_of_the_clock_are_passed_over() {
+    let pieces = [frame(1, 60, 0), frame(2, 61, 2), frame(3, 62, 0)];
+    let without = [head(), pieces.concat(), end()].concat();
+    let [one, two, three] = pieces;
+    let with = [head(), clock(0), one, clock(1), two, clock(2), clock(3)];
+    let with = [with.concat(), three, clock(4), end()].concat();
+    let want = blocks(&without).unwrap().0;
+    for step in [1, 7, 100, usize::MAX] {
+        let (found, g) = blocks_by(&with, step).unwrap();
+        assert_eq!(found, want, "pieces of {step}");
+        assert!(g.is_whole());
+    }
+    let read = |file: &[u8]| {
+        let capture = pcapng::read(file).unwrap();
+        let channel = &capture.channels[0];
+        (channel.stamps.clone(), channel.data.clone())
+    };
+    assert_eq!(read(&with), read(&without));
+}
+
+/// A recorder that gave up can leave a reading as its last block. It holds no count.
+#[test]
+fn a_file_that_ends_with_a_reading_is_not_whole() {
+    let (found, mut g) = blocks(&[head(), frame(1, 60, 0), clock(1)].concat()).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(!g.is_whole());
+    g.push(&end());
+    assert!(matches!(g.next(), Ok(Some(Block::End { .. }))));
+    assert!(g.is_whole());
 }
 
 #[test]

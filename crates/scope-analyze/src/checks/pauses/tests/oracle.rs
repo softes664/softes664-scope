@@ -41,7 +41,7 @@ pub(super) fn wide(a: i128, b: i64) -> (i128, i128) {
 }
 
 /// The largest less the smallest s - a e of `frames`, each (e, s) in us and ns, for a = `slope`.
-fn spread_under(frames: &[(i64, i64)], slope: (i128, i64)) -> (i128, i64) {
+pub(super) fn spread_under(frames: &[(i64, i64)], slope: (i128, i64)) -> (i128, i64) {
     let (p, q) = slope;
     let delay = |&(e, s): &(i64, i64)| i128::from(s) * i128::from(q) - p * i128::from(e);
     let largest = frames.iter().map(delay).max().unwrap();
@@ -157,6 +157,47 @@ pub(super) struct Text<'a> {
     /// Whether a combination is dropped as soon as the spread of its first frames is above Ls, as
     /// TOR-TXCAP-093 allows: the spread of all is no smaller.
     pub drops: bool,
+    /// The frames whose stamps count in no spread (TOR-TXCAP-150), by index: they keep their entry.
+    pub left_out: &'a [usize],
+}
+
+/// The parts of `frames`, ES frames in file order, between the pauses by the text of
+/// TOR-TXCAP-093: a pause lies between frames i and i + 1 when losses are marked on the records
+/// after that of i up to that of i + 1.
+pub(super) fn parted(frames: &[Seen]) -> Vec<&[Seen]> {
+    let after_a_pause = (1..frames.len()).filter(|&i| frames[i].losses_before != 0);
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for to in after_a_pause.chain([frames.len()]) {
+        parts.push(&frames[from..to]);
+        from = to;
+    }
+    parts
+}
+
+/// The index of the first of `frames` with which no placement fits those up to it, the stamps of
+/// `left_out` aside, by the text of TOR-TXCAP-150: every beginning of the capture is asked by
+/// itself. `None` when one fits all.
+pub(in crate::checks) fn first_without_a_fit(
+    schedule: &Schedule,
+    frames: &[Seen],
+    tolerances: &Tolerances,
+    left_out: &[usize],
+) -> Option<usize> {
+    let has_fit = |last: usize| {
+        let text = Text {
+            schedule,
+            segments: &parted(&frames[..=last]),
+            tolerances,
+            drops: true,
+            left_out,
+        };
+        !text.fitting().is_empty()
+    };
+    let fits: Vec<bool> = (0..frames.len()).map(has_fit).collect();
+    let first = fits.iter().position(|fits| !fits)?;
+    assert!(fits[first..].iter().all(|fits| !fits), "{fits:?}");
+    Some(first)
 }
 
 impl Text<'_> {
@@ -180,6 +221,14 @@ impl Text<'_> {
         off.is_empty().then_some(frames)
     }
 
+    /// Those of `frames`, of which the first has the index `first` in the capture, whose stamps
+    /// count.
+    fn counted(&self, first: usize, frames: &[(i64, i64)]) -> Vec<(i64, i64)> {
+        let frames = (first..).zip(frames);
+        let counts = frames.filter(|(index, _)| !self.left_out.contains(index));
+        counts.map(|(_, &frame)| frame).collect()
+    }
+
     /// The frames of all segments in the placement `placed`, whatever their VLs, and the indexes of
     /// those on an entry of another VL.
     fn all_frames(&self, placed: &Placed) -> (Vec<(i64, i64)>, Vec<usize>) {
@@ -200,7 +249,7 @@ impl Text<'_> {
         for opening in 0..self.schedule.len() {
             let position = u64::try_from(opening).unwrap();
             if let Some(first) = self.frames(0, position) {
-                let slopes = narrowed(None, &[], &first, self.tolerances.ls_ns);
+                let slopes = narrowed(None, &[], &self.counted(0, &first), self.tolerances.ls_ns);
                 self.go_on(&(opening, Vec::new()), &first, slopes, &mut found);
             }
         }
@@ -236,7 +285,8 @@ impl Text<'_> {
             let Some(later) = self.frames(j, next + size) else {
                 continue;
             };
-            let slopes = narrowed(slopes, before, &later, self.tolerances.ls_ns);
+            let (counted, more) = (self.counted(0, before), self.counted(before.len(), &later));
+            let slopes = narrowed(slopes, &counted, &more, self.tolerances.ls_ns);
             let mut longer = placed.clone();
             longer.1.push(size);
             self.go_on(&longer, &[before, &later].concat(), slopes, found);
@@ -263,6 +313,29 @@ impl Text<'_> {
             position += size;
         }
         gone
+    }
+
+    /// The pauses in which two fitting placements give a VL another number of entries, the period
+    /// and the entry of each frame before the first of them under the earliest opening, and the
+    /// number of openings (TOR-TXCAP-099, 159); no pause when there is none.
+    pub(super) fn doubt(&self) -> (Vec<usize>, Vec<(u64, usize)>, usize) {
+        let found = self.fitting();
+        let numbers: Vec<_> = found.iter().map(|p| self.gone(p)).collect();
+        let differs = |&pause: &usize| numbers.iter().any(|n| n[pause] != numbers[0][pause]);
+        let pauses: Vec<usize> = (0..self.segments.len() - 1).filter(differs).collect();
+        let mut openings: Vec<usize> = found.iter().map(|p| p.0).collect();
+        openings.dedup();
+        let mut places = Vec::new();
+        let mut position = u64::try_from(found[0].0).unwrap();
+        for (j, segment) in self.segments.iter().enumerate().take(pauses[0] + 1) {
+            for _ in *segment {
+                let period = position / u64::try_from(self.schedule.len()).unwrap();
+                places.push((period, self.schedule.entry(position).unwrap().index));
+                position += 1;
+            }
+            position += found[0].1[j];
+        }
+        (pauses, places, openings.len())
     }
 
     /// The placement of the text: the fitting one of the smallest spread, then of the earliest

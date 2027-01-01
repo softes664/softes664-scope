@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 
 use super::super::address::Address;
 use super::*;
@@ -138,20 +138,6 @@ fn a_configuration_with_a_forward_is_found() {
     ] {
         assert_eq!(forward_in(&format!("{plain}{line}\n")), Some(line));
     }
-}
-
-#[test]
-fn the_private_folder_is_the_users_own_and_goes_away() {
-    let temp = tempfile::tempdir().unwrap();
-    let folder = PrivateFolder::make(temp.path()).unwrap();
-    let mode = fs::metadata(&folder.0).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
-    let path = folder.0.clone();
-    fs::write(path.join("s.sock"), b"").unwrap();
-    let other = PrivateFolder::make(temp.path()).unwrap();
-    assert_ne!(other.0, path);
-    drop(folder);
-    assert!(!path.exists() && other.0.exists());
 }
 
 #[test]

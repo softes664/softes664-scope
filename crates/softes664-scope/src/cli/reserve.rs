@@ -18,8 +18,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::process::ExitStatusExt as _;
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -29,12 +28,13 @@ use signal_hook::consts::SIGINT;
 use signal_hook::iterator::Signals;
 
 use super::status::DEFAULT_HOST;
+use crate::command::UserCommand;
 use crate::remote::address::Address;
 use crate::remote::client::{self, Error, RESERVATION_ENV, Session, Timeouts};
 use crate::signals;
 
 /// Exit status of a failure of `reserve` itself: no reservation, no agent, a bad answer, a wrong
-/// argument.
+/// argument; and of `capture` with a command when the capture failed.
 pub(crate) const OWN_FAILURE: u8 = 125;
 /// Exit status when COMMAND is there but cannot be run.
 const CANNOT_RUN: u8 = 126;
@@ -75,19 +75,19 @@ pub struct Args {
 }
 
 /// Where the run stands, as the signal handler needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Phase {
     /// COMMAND has not started: a signal aborts.
     Before,
-    /// COMMAND runs with this process id: SIGTERM and SIGHUP are passed on to it.
-    Running(u32),
+    /// COMMAND runs: SIGTERM and SIGHUP are passed on to it.
+    Running(UserCommand),
     /// COMMAND has ended: a signal other than the first Ctrl-C ends the wait for `released`.
     After,
 }
 
 /// What the threads share.
 struct Shared {
-    /// Changed under its lock while COMMAND is reaped, so no signal goes to a reused process id.
+    /// COMMAND is reaped and signalled under this lock, so no signal goes to a reused process id.
     phase: Mutex<Phase>,
     /// Ends a wait for the agent.
     abort: AtomicBool,
@@ -152,7 +152,12 @@ fn wanted(a: &Args, s: &mut Session, abort: &AtomicBool) -> Result<Vec<String>, 
 }
 
 /// Refuses to run in the reservation `id` unless it is held and holds every one of `wanted`.
-fn inside(s: &mut Session, id: &str, wanted: &[String], abort: &AtomicBool) -> Result<(), String> {
+pub(super) fn inside(
+    s: &mut Session,
+    id: &str,
+    wanted: &[String],
+    abort: &AtomicBool,
+) -> Result<(), String> {
     let status = s.status(Some(abort)).map_err(|e| e.to_string())?;
     let Some(held) = status.reservations.iter().find(|r| r.id == id) else {
         return Err(format!(
@@ -197,8 +202,8 @@ fn spawn_and_wait(a: &Args, id: Option<&str>, shared: &Shared) -> u8 {
         elog!("softes664-scope reserve: aborted before COMMAND started");
         return OWN_FAILURE;
     }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let command = match UserCommand::spawn(&mut cmd) {
+        Ok(command) => command,
         Err(e) => {
             elog!(
                 "softes664-scope reserve: {}: {e}",
@@ -207,17 +212,19 @@ fn spawn_and_wait(a: &Args, id: Option<&str>, shared: &Shared) -> u8 {
             return spawn_failure(&e);
         }
     };
-    *phase = Phase::Running(child.id());
+    *phase = Phase::Running(command);
     drop(phase);
     loop {
         thread::sleep(WAIT_STEP);
-        // Reaped under the lock: the signal handler never sees the id of a reaped COMMAND.
         let mut phase = lock(&shared.phase);
-        match child.try_wait() {
+        let Phase::Running(command) = &mut *phase else {
+            return OWN_FAILURE;
+        };
+        match command.ended() {
             Ok(None) => {}
-            Ok(Some(status)) => {
+            Ok(Some(code)) => {
                 *phase = Phase::After;
-                return exit_code(status);
+                return code;
             }
             Err(e) => {
                 elog!("softes664-scope reserve: waiting for COMMAND: {e}");
@@ -234,14 +241,6 @@ fn spawn_failure(e: &io::Error) -> u8 {
     } else {
         CANNOT_RUN
     }
-}
-
-/// COMMAND's exit status as `reserve`'s: its code, or 128 + n after signal n.
-fn exit_code(status: ExitStatus) -> u8 {
-    let code = status
-        .code()
-        .or_else(|| status.signal().and_then(|n| n.checked_add(128)));
-    code.and_then(|c| u8::try_from(c).ok()).unwrap_or(u8::MAX)
 }
 
 /// Gives signs of life for the reservation `id` until COMMAND is done, then releases it. Says once
@@ -296,8 +295,8 @@ fn watch_signals(shared: &Arc<Shared>) -> Result<(), String> {
             if sig == SIGINT {
                 ctrl_c = ctrl_c.saturating_add(1);
             }
-            match *lock(&shared.phase) {
-                Phase::Running(pid) if sig != SIGINT => pass_on(pid, sig),
+            match &mut *lock(&shared.phase) {
+                Phase::Running(command) if sig != SIGINT => command.signal(sig),
                 Phase::Running(_) => {}
                 Phase::After if sig == SIGINT && ctrl_c < 2 => {}
                 Phase::Before | Phase::After => shared.abort.store(true, Ordering::SeqCst),
@@ -305,15 +304,6 @@ fn watch_signals(shared: &Arc<Shared>) -> Result<(), String> {
         }
     });
     Ok(())
-}
-
-/// Sends `sig` to the process `pid`.
-#[expect(unsafe_code, reason = "libc FFI (kill), with its SAFETY comment")]
-fn pass_on(pid: u32, sig: libc::c_int) {
-    if let Ok(pid) = libc::pid_t::try_from(pid) {
-        // SAFETY: kill(2) takes any process id and signal number; a bad one only fails.
-        unsafe { libc::kill(pid, sig) };
-    }
 }
 
 fn lock(phase: &Mutex<Phase>) -> MutexGuard<'_, Phase> {
@@ -364,9 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_as_a_shell_gives_them() {
-        assert_eq!(exit_code(ExitStatus::from_raw(7 << 8)), 7);
-        assert_eq!(exit_code(ExitStatus::from_raw(libc::SIGTERM)), 143);
+    fn exit_codes_of_a_command_that_cannot_be_started() {
         let not_found = io::Error::from(io::ErrorKind::NotFound);
         assert_eq!(spawn_failure(&not_found), NOT_FOUND);
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);

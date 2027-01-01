@@ -5,6 +5,7 @@
 //! draft-ietf-opsawg-pcapng-06, not from the decoder's constants.
 
 mod blocks;
+mod clocks;
 mod marks;
 mod options;
 mod setup;
@@ -91,12 +92,15 @@ fn refuses(
         let mut c = sample(order);
         edit(&mut c);
         let start: usize = blocks_of(&c)[..block].iter().map(Vec::len).sum();
+        let got = refused(&c.bytes(), what);
         let expected = PcapngError {
             offset: start + at,
             record: (block == EPB).then_some(2),
             kind,
+            // The codes have their own tests, by runs.
+            code: got.code,
         };
-        assert_eq!(refused(&c.bytes(), what), expected, "{what}, {order:?}");
+        assert_eq!(got, expected, "{what}, {order:?}");
     }
 }
 

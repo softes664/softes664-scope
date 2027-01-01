@@ -13,7 +13,7 @@ const HOST: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 fn clock(offset_ns: i64) -> ClockOffset {
     ClockOffset {
         offset_ns,
-        error_ns: 0,
+        error_ns: Some(0),
     }
 }
 
@@ -21,8 +21,8 @@ fn clock(offset_ns: i64) -> ClockOffset {
 fn a_and_b(ahead: i64) -> Vec<RawChannel> {
     let t = two_vls(0x03);
     vec![
-        frames_of(&t, 4, SRC_NET_A, 0, 0.0, 1, all),
-        frames_of(&t, 4, SRC_NET_B, DELAY + ahead, 0.0, 1, all),
+        frames_of(&t, 4, SRC_NET_A, 0, all),
+        frames_of(&t, 4, SRC_NET_B, DELAY + ahead, all),
     ]
 }
 
@@ -30,13 +30,8 @@ fn build(raw: Vec<RawChannel>) -> Run {
     Run::build(meta(), Some(two_vls(0x03)), raw)
 }
 
-/// An ARP frame from `src`.
-fn arp(src: [u8; 6]) -> Vec<u8> {
-    let mut f = vec![0xff; 6];
-    f.extend_from_slice(&src);
-    f.extend_from_slice(&[0x08, 0x06]);
-    f.resize(60, 0);
-    f
+fn left_out(n: u64) -> Fact {
+    Fact::of_run(FactKind::StampsDropped { n })
 }
 
 /// Time of the only ARP frame on B, ns.
@@ -56,28 +51,16 @@ fn clock_offset_puts_both_channels_on_one_time_base() {
     let mut raw = a_and_b(AHEAD);
     raw[0].clock = Some(clock(0));
     raw[1].clock = Some(clock(AHEAD));
-    let mut run = build(raw);
-    // the skew of the copies is measured with the offsets only (`skew.rs`); all else is the same
-    for f in run.channels.iter_mut().flat_map(|c| &mut c.frames) {
-        assert_eq!(f.copy_skew_ns.take(), Some(DELAY));
-    }
+    let run = build(raw);
     assert_eq!(run.channels[0], same_clock.channels[0]);
     assert_eq!(run.channels[1].frames, same_clock.channels[1].frames);
     assert_eq!(run.channels[1].vls, same_clock.channels[1].vls);
     assert_eq!(run.channels[1].frames[0].t_ns, DELAY);
-    assert_eq!(run.warnings, same_clock.warnings);
-    assert_invariant(&run);
-}
-
-#[test]
-fn clock_offset_leaves_the_fit_on_the_ports_own_clock() {
-    let mut raw = a_and_b(AHEAD);
-    raw[0].clock = Some(clock(0));
-    raw[1].clock = Some(clock(AHEAD));
-    let run = build(raw);
-    let offset = |c: usize| run.channels[c].fit.expect("a fit").offset_ns;
-    assert_eq!(offset(0), 0);
-    assert_eq!(offset(1), DELAY + AHEAD);
+    let apart = FactKind::ClocksApart;
+    assert_eq!(same_clock.facts, [Fact::of_run(apart)]);
+    assert_eq!(run.facts, []);
+    assert_eq!(same_clock.aligned, None);
+    assert_eq!(run.aligned, Some(Aligned { error_ns: Some(0) }));
 }
 
 #[test]
@@ -119,25 +102,67 @@ fn clock_offset_does_not_wrap_a_corrupt_stamp_into_range() {
         raw[1].ranges.truncate(1);
         let run = build(raw);
         assert!(run.channels[1].frames.is_empty(), "{stamp} − {offset}");
-        assert_eq!(run.count(WarningKind::StampsDropped { n: 1 }), 1);
+        assert_eq!(run.facts, [left_out(1)]);
     }
 }
 
 #[test]
-fn clock_offset_out_of_range_drops_the_frames_without_wrapping() {
-    for offset in [i64::MAX, i64::MAX - 1, i64::MIN] {
-        // B's stamps on both sides of 0, so one of them would wrap with either sign
-        let mut raw = a_and_b(-200 * MS);
-        let n = raw[1].stamps.len() as u64;
-        raw[0].clock = Some(clock(0));
-        raw[1].clock = Some(clock(offset));
-        let run = build(raw);
-        assert_eq!(
-            run.count(WarningKind::StampsDropped { n }),
-            1,
-            "offset {offset}"
-        );
-        assert!(run.channels[1].frames.is_empty(), "offset {offset}");
-        assert!(!run.channels[0].frames.is_empty(), "offset {offset}");
+fn an_offset_that_moves_a_frame_to_an_impossible_time_is_none() {
+    // the stamps of a capture of 2026, and an offset by a note with a digit too many
+    let now = 1_798_280_100_000_000_000;
+    // B's stamps on both sides of 0, so one of them would wrap with either sign
+    for (ahead, offsets) in [
+        (-200 * MS, &[i64::MAX, i64::MAX - 1, i64::MIN][..]),
+        (now, &[4_500_000_000_000_000_000]),
+    ] {
+        let plain = build(a_and_b(ahead));
+        for &offset in offsets {
+            let mut raw = a_and_b(ahead);
+            raw[0].clock = Some(clock(0));
+            raw[1].clock = Some(clock(offset));
+            assert_eq!(build(raw), plain, "offset {offset}");
+        }
+        assert_eq!(plain.facts, [Fact::of_run(FactKind::ClocksApart)]);
+        assert_eq!(plain.aligned, None);
     }
+}
+
+#[test]
+fn an_offset_is_used_whatever_its_error_and_the_error_is_told() {
+    let with_errors = |errors: [Option<i64>; 2]| {
+        let mut raw = a_and_b(AHEAD);
+        for (r, (offset_ns, error_ns)) in raw.iter_mut().zip([0, AHEAD].into_iter().zip(errors)) {
+            r.clock = Some(ClockOffset {
+                offset_ns,
+                error_ns,
+            });
+        }
+        build(raw)
+    };
+    for (errors, largest, text) in [
+        ([Some(0), Some(120)], Some(120), "aligned ± 120 ns"),
+        ([Some(9), Some(7)], Some(9), "aligned ± 9 ns"),
+        (
+            [Some(0), Some(3 * PERIOD)],
+            Some(3 * PERIOD),
+            "aligned ± 384.000 000 ms",
+        ),
+        ([Some(0), None], None, "aligned, error unknown"),
+    ] {
+        let run = with_errors(errors);
+        assert_eq!(run.channels[1].frames[0].t_ns, DELAY, "{text}");
+        assert_eq!(run.facts, [], "{text}");
+        assert_eq!(run.aligned, Some(Aligned { error_ns: largest }));
+        assert_eq!(run.aligned.unwrap().to_string(), text);
+    }
+}
+
+#[test]
+fn clocks_are_told_only_where_a_and_b_have_frames() {
+    let mut raw = a_and_b(AHEAD);
+    raw[1] = RawChannel::new("eth1", Some(Net::B));
+    raw[0].clock = Some(clock(0));
+    raw[1].clock = Some(clock(AHEAD));
+    let run = build(raw);
+    assert_eq!((run.aligned, run.facts), (None, vec![]));
 }

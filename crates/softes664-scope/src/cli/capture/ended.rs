@@ -2,200 +2,146 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! How a capture ended: what is said of it before its files are fetched, and why `capture` then
-//! ends with status 1.
+//! does not end with status 0.
 
-use crate::remote::proto::{Beside, Network, Outcome, Recorded, Totals, fmt_drops};
+use scope_file::capture::Note;
 
-/// A capture that has ended, for its fetch.
-pub(super) struct Ended<'a> {
-    pub file: &'a str,
-    /// `None` when the agent no longer knows.
-    pub outcome: Option<&'a Outcome>,
-    /// The files asked for beside it.
-    pub beside: &'a [(Beside, Network)],
-}
+use crate::remote::proto::{Finished, fmt_counts};
 
-impl Ended<'_> {
-    /// Files of `kind` were asked for.
-    pub fn asked(&self, kind: Beside) -> bool {
-        self.beside.iter().any(|&(k, _)| k == kind)
-    }
-
-    /// What the capture file holds; `None` when that is not known or the file is not there.
-    pub fn totals(&self) -> Option<&Totals> {
-        self.outcome.and_then(Outcome::totals)
-    }
-
-    /// The error of the stop when the capture has no file for it; `None` also when it may have one.
-    pub fn without_file(&self) -> Option<&str> {
-        match self.outcome? {
-            Outcome::Failed {
-                error, kept: None, ..
-            } => Some(error),
-            _ => None,
+/// Says on stderr how a capture ended (`finished`: `None` when the agent no longer knows): that it reached
+/// its maximum size, what was counted, or that a recorder may still run, which ports failed, in the form in
+/// which the agent's errors were printed while the capture ran, and which cards were not put back. The
+/// maximum size and the failures in `said` are not printed again; those that are go into it.
+pub(super) fn say(finished: Option<&Finished>, said: &mut Vec<String>) {
+    let Some(f) = finished else { return };
+    let capture = &f.capture;
+    if let Some(mb) = f.reached_max_mb {
+        let full =
+            format!("{capture} reached the size limit set for it, {mb} MB: the agent stopped it");
+        if !said.contains(&full) {
+            elog!("{full}");
+            said.push(full);
         }
     }
-
-    /// Says on stderr what the file holds, which ports failed, in the form in which the agent's errors
-    /// `said` were printed while the capture ran and without those, and why the stop failed.
-    pub fn say(&self, said: &[String]) {
-        if let Some(totals) = self.totals() {
-            let frames: u64 = totals.frames.values().sum();
-            elog!(
-                "stopped {}: {frames} frames, {} bytes, drops: {}",
-                self.file,
-                totals.size,
-                fmt_drops(&totals.drops)
-            );
-            let failed = totals.failed.iter();
-            let failed = failed.map(|(port, why)| format!("port {port}: {why}"));
-            for failure in failed.filter(|f| !said.contains(f)) {
-                elog!("agent: {failure}");
-            }
-        }
-        if let Some(Outcome::Failed { error, .. }) = self.outcome {
-            elog!("stopped: {error}");
+    if f.waits.is_none() {
+        let frames: Option<u64> = f.frames.values().copied().sum();
+        elog!(
+            "stopped {capture}: {} frames, {} bytes, drops: {}",
+            frames.map_or("unknown".into(), |n| n.to_string()),
+            f.size(),
+            fmt_counts(&f.drops)
+        );
+    }
+    for (port, why) in &f.failed {
+        let failure = format!("port {port}: {why}");
+        if !said.contains(&failure) {
+            elog!("agent: {failure}");
+            said.push(failure);
         }
     }
-
-    /// For the record of a run, a line each: the sha256 of the agent's configuration file and when
-    /// each step of the capture was done. Empty without the recordings.
-    pub fn record(&self) -> Vec<String> {
-        self.recorded().map_or_else(Vec::new, record)
+    if let Some(waits) = &f.waits {
+        elog!("stopped: {capture} is not finished: {waits}");
     }
-
-    fn recorded(&self) -> Option<&Recorded> {
-        self.outcome.and_then(Outcome::recorded)
-    }
-
-    /// Why the capture did not end well although every file was fetched. With files beside the
-    /// capture file that is also a port that failed, one whose drops are unknown or that has no
-    /// recording, and an end that is not known. Empty when it ended well.
-    pub fn verdict(&self) -> Vec<String> {
-        let mut why = Vec::new();
-        if !self.beside.is_empty() {
-            if self.outcome.is_none() {
-                why.push(
-                    "how the capture ended is not known (another capture of its End System ended \
-                     since)"
-                        .to_owned(),
-                );
-            }
-            if let Some(t) = self.totals() {
-                let failed = t.failed.iter();
-                why.extend(failed.map(|(port, r)| format!("port {port} failed: {r}")));
-                let unknown = t.drops.iter().filter(|(_, d)| d.is_none());
-                why.extend(
-                    unknown.map(|(port, _)| format!("the drops of port {port} are unknown")),
-                );
-            }
-        }
-        if self.asked(Beside::Recording) {
-            let missing = self.recorded().map(|r| r.recording_missing.iter());
-            let missing = missing.into_iter().flatten();
-            why.extend(missing.map(|(port, r)| format!("port {port} has no recording: {r}")));
-        }
-        match self.outcome {
-            Some(Outcome::Failed { kept: Some(_), .. }) => {
-                why.push("not every card was put back (see above)".to_owned());
-            }
-            Some(Outcome::Failed { kept: None, .. }) => {
-                why.push("the capture failed (see above)".to_owned());
-            }
-            Some(Outcome::Done(_)) | None => {}
-        }
-        why
+    if let Some(cards) = &f.cards {
+        elog!("stopped: {capture} is finished and kept, but {cards}");
     }
 }
 
-/// [`Ended::record`] of `recorded`.
-fn record(recorded: &Recorded) -> Vec<String> {
-    let steps = &recorded.steps;
-    let port =
-        |what: &str, (port, at): (&String, &String)| format!("port {port}: recorder {what} {at}");
+/// Why a capture did not end well although all that there is was fetched: a port that failed, whose
+/// drops are unknown or that has no recording, a card that was not put back, an end at a maximum size that
+/// was not asked for (`own_max`: `--max-size` was given), an end that is not known (`None`). Empty when it
+/// ended well, be it without a note.
+pub(super) fn verdict(finished: Option<&Finished>, own_max: bool) -> Vec<String> {
+    let Some(f) = finished else {
+        let why =
+            "how the capture ended is not known (another capture of its End System ended since)";
+        return vec![why.to_owned()];
+    };
+    let failed = f.failed.iter();
+    let mut why: Vec<String> = failed
+        .map(|(port, r)| format!("port {port} failed: {r}"))
+        .collect();
+    let unknown = f.drops.iter().filter(|(_, d)| d.is_none());
+    why.extend(unknown.map(|(port, _)| format!("the drops of port {port} are unknown")));
+    let missing = f.without_recording();
+    why.extend(missing.map(|(port, r)| format!("port {port} has no recording: {r}")));
+    if f.cards.is_some() {
+        why.push("not every card was put back (see above)".to_owned());
+    }
+    if let Some(mb) = f.reached_max_mb.filter(|_| !own_max) {
+        why.push(format!(
+            "the size limit set by the capture machine, {mb} MB, ended the capture (--max-size gives another)"
+        ));
+    }
+    why
+}
+
+/// What `note` has for the record of a run, a line each: the sha256 of the agent's configuration file and
+/// when each step of the capture was done.
+pub(super) fn record(note: &Note) -> Vec<String> {
     let mut lines = vec![
-        format!("agent.toml sha256 {}", recorded.agent_toml_sha256),
-        format!("cards set {}", steps.cards_set),
+        format!("agent.toml sha256 {}", note.agent_toml_sha256),
+        format!("cards set {}", note.cards_set),
     ];
-    lines.extend(steps.started.iter().map(|s| port("started", s)));
-    lines.extend(steps.ended.iter().map(|s| port("ended", s)));
-    lines.extend(
-        steps
-            .cards_back
-            .iter()
-            .map(|at| format!("cards put back {at}")),
-    );
+    let started = note.ports.iter().map(|p| (&p.port, "started", &p.started));
+    let ended = note.ports.iter();
+    let ended = ended.filter_map(|p| Some((&p.port, "ended", p.ended.as_ref()?)));
+    let steps = started.chain(ended);
+    lines.extend(steps.map(|(port, what, at)| format!("port {port}: recorder {what} {at}")));
+    let back = note.cards_back.iter();
+    lines.extend(back.map(|at| format!("cards put back {at}")));
     lines
 }
 
 #[cfg(test)]
 mod tests {
+    use scope_core::model::Net;
+    use scope_file::capture::{FORMAT, Port};
+
     use super::*;
-    use crate::remote::proto::Steps;
+    use crate::remote::proto::NOTE;
 
-    const PCAP: &[(Beside, Network)] = &[(Beside::Pcap, Network::A)];
-    const RECORDING: &[(Beside, Network)] = &[(Beside::Recording, Network::A)];
-
-    fn verdict(outcome: Option<&Outcome>, beside: &[(Beside, Network)]) -> Vec<String> {
-        let file = "s-es.scope.pcapng";
-        Ended {
-            file,
-            outcome,
-            beside,
-        }
-        .verdict()
-    }
-
+    /// Only a missing note leaves the end a good one.
     #[test]
-    fn a_capture_ends_well_only_with_every_port() {
-        let mut t = Totals {
+    fn a_capture_ends_well_only_with_every_port_and_card() {
+        let good = Finished {
             drops: [("a".to_owned(), Some(0)), ("b".to_owned(), Some(2))].into(),
-            ..Totals::default()
+            missing: [(NOTE.to_owned(), "disk".to_owned())].into(),
+            ..Finished::default()
         };
-        assert_eq!(verdict(Some(&Outcome::Done(t.clone())), PCAP), [""; 0]);
-        t.drops.insert("b".into(), None);
-        t.failed
-            .insert("a".into(), "the recorder stopped: no link".into());
+        assert_eq!(verdict(Some(&good), false), [""; 0]);
+        let mut bad = good;
+        bad.drops.insert("b".into(), None);
+        let failed = "the recorder stopped: no link".to_owned();
+        bad.failed.insert("a".into(), failed);
+        bad.missing.insert("b".into(), "it was empty".into());
+        bad.cards = Some("port a: not switched off again: no".into());
         let why = [
             "port a failed: the recorder stopped: no link",
             "the drops of port b are unknown",
+            "port b has no recording: it was empty",
+            "not every card was put back (see above)",
         ];
-        for beside in [PCAP, RECORDING] {
-            assert_eq!(verdict(Some(&Outcome::Done(t.clone())), beside), why);
-            assert!(verdict(None, beside)[0].contains("not known"));
-        }
-        // asked for the capture file alone, it is what it is
-        assert_eq!(verdict(Some(&Outcome::Done(t)), &[]), [""; 0]);
-        assert_eq!(verdict(None, &[]), [""; 0]);
+        assert_eq!(verdict(Some(&bad), false), why);
+        assert!(verdict(None, false)[0].contains("not known"));
     }
 
-    fn recorded() -> Recorded {
-        let at = |s: &str| [("pa".to_owned(), s.to_owned())].into();
-        Recorded {
-            recording_missing: [("pa".to_owned(), "it was empty".to_owned())].into(),
-            agent_toml_sha256: "ab".into(),
-            steps: Steps {
-                cards_set: "T1".into(),
-                started: at("T2"),
-                ended: at("T3"),
-                cards_back: None,
-            },
-            ..Recorded::default()
-        }
-    }
-
+    /// The end at the maximum size is a good one only for who asked for it; a card counts either way.
     #[test]
-    fn a_port_without_a_recording_and_a_failed_capture_are_named() {
-        let failed = Outcome::Failed {
-            error: "disk".into(),
-            kept: None,
-            recorded: Some(Box::new(recorded())),
+    fn the_maximum_size_of_the_machine_is_no_good_end() {
+        let mut full = Finished {
+            drops: [("a".to_owned(), Some(0))].into(),
+            reached_max_mb: Some(2000),
+            ..Finished::default()
         };
-        let why = [
-            "port pa has no recording: it was empty",
-            "the capture failed (see above)",
-        ];
-        assert_eq!(verdict(Some(&failed), RECORDING), why);
+        let machine = "the size limit set by the capture machine, 2000 MB, ended the capture \
+                       (--max-size gives another)";
+        assert_eq!(verdict(Some(&full), true), [""; 0]);
+        assert_eq!(verdict(Some(&full), false), [machine]);
+        full.cards = Some("port a: not switched off again: no".into());
+        let card = "not every card was put back (see above)";
+        assert_eq!(verdict(Some(&full), true), [card]);
+        assert_eq!(verdict(Some(&full), false), [card, machine]);
     }
 
     /// A step that was not done has no line.
@@ -207,10 +153,27 @@ mod tests {
             "port pa: recorder started T2",
             "port pa: recorder ended T3",
         ];
-        let mut r = recorded();
-        assert_eq!(record(&r), lines);
-        r.steps.cards_back = Some("T4".into());
+        let mut note = Note {
+            format: FORMAT,
+            agent: "0.3.0".into(),
+            end_system: "es-1".into(),
+            speed_mbps: 100,
+            ports: vec![Port {
+                network: Net::A,
+                port: "pa".into(),
+                started: "T2".into(),
+                ended: Some("T3".into()),
+                failed: None,
+            }],
+            clocks: None,
+            cards_set: "T1".into(),
+            cards_back: None,
+            reached_max_mb: None,
+            agent_toml_sha256: "ab".into(),
+        };
+        assert_eq!(record(&note), lines);
+        note.cards_back = Some("T4".into());
         lines.push("cards put back T4");
-        assert_eq!(record(&r), lines);
+        assert_eq!(record(&note), lines);
     }
 }

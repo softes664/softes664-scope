@@ -11,18 +11,23 @@ one of these, it gives no whole file and says why.
 
 It is a program of its own, but you seldom start it by hand: the capture agent of the viewer
 (`softes664-scope agent`, [agent-service.md](agent-service.md)) runs it for every capture, and
-`softes664-scope capture --recording` brings you its file. This page tells what the recorder does,
+`softes664-scope capture` and the viewer bring you its file. This page tells what the recorder does,
 what its configuration file and its messages mean, and how to run it without the agent.
 
 **What is shown so far.** On real cards, in mode adapter and on Linux 7.0, the recorder recorded known
 frames from an Intel I350, an I340 and an I210, at 10 and at 100 Mb/s: 59 recordings with 8.5 million
 frames, the longest of 30 minutes. Every frame that was sent is in the files, byte for byte and in order.
 On the I350 it also marked a lost link at the right frame, recorded beside a second recorder on another
-port, and gave up or refused with the right cause in the cases tried on purpose. Under the capture agent it
-was tried on two ports of an I350 at a time: known frames at 10 and at 100 Mb/s, every one in the
+port, and gave up or refused with the right cause in the cases tried on purpose. The rule by which a lost link gets its
+mark has changed since then ([Limits](#limits)): on an I350 at 10 and at 100 Mb/s, on Linux 7.0, the present one put the mark
+at the right place in 53 cuts by a relay, and in two more, under a load made on processors and disk, the recorder gave up.
+Under the capture agent it was tried on two ports of an I350 at a time: known frames at 10 and at 100 Mb/s, every one in the
 files, and a link cut before the stop. The agent also made captures of an End System with it, on an
 I340. Not tried on a real card: other models, other kernels, 1 Gb/s, mode host. That the
 recorder switches packet steering off, or refuses when it may not, was tested only against a simulated card.
+Version 0.2.0 writes its [readings of the card's clock](#what-is-in-the-file) into the file. That was tried
+on two ports of an I350, at 100 and at 10 Mb/s: every frame is in the files, and `scope-analyze` compared the
+recordings of the two ports. On other cards the readings have not been tried.
 
 The wait for the link at the start is newer than these recordings. It was tried on one I340 at 100 Mb/s: ten
 captures, each begun just after the End System had been switched on and was sending. All ten files are
@@ -56,11 +61,12 @@ softes664-capture-agent --interface cap0 --config /etc/softes664-scope/capture-r
   last one has ended, it puts both back. The settings that [the recorder changes](#what-it-changes-on-the-card)
   stay.
 - It asks the recorder to end with SIGINT and gives it 15 s; then it kills it.
-- While the recorder writes, the agent reads along in the file and makes the capture file of the viewer
-  from it. It never writes to the recorder's file.
-- After the stop it deletes the recorder's file. For `capture --recording`, and when the capture file may
-  miss frames of it, it gives it a name instead, by the exit status alone: `NAME-A.pcapng` for 0,
-  `NAME-A.pcapng.failed` for any other end. So a name without `.failed` always means a whole file.
+- While the recorder writes, the agent reads along in the file. It never writes to it.
+- After the stop it gives the file its name, by the exit status alone: `NAME-A.pcapng` for 0,
+  `NAME-A.pcapng.failed` for any other end. Should the last block of a file be missing although its
+  recorder ended with 0, the name has no `.failed`, but `capture` says so and does not end
+  with status 0. The file is copied to your computer unchanged, with a note of the agent beside it
+  ([file-format.md](file-format.md#the-files-of-a-capture)).
 - The user of the service needs the [rights below](#what-you-need); the example unit gives the two
   capabilities, a udev rule the clock ([agent-service.md](agent-service.md#4-the-clocks-of-the-ports)).
 - The agent checks driver, configuration file and rights when it starts, and does not start when one of
@@ -68,9 +74,12 @@ softes664-capture-agent --interface cap0 --config /etc/softes664-scope/capture-r
 
 ## A recording for the capture analyzer
 
-The analyzer, `scope-analyze`, judges a recording of network A against the configuration table;
-[analyzer.md](analyzer.md) tells how to run it. It is an aid for development. It is not a qualified tool,
-and its verdict is no evidence for a certification.
+The analyzer, `scope-analyze`, judges a recording of network A or B against the configuration table;
+[analyzer.md](analyzer.md) tells how to run it. With `--capture-a` and `--capture-b` it compares the recordings
+of both networks from one `capture` with each other. For this both need the
+[readings of the card's clock](#what-is-in-the-file), so a recorder of version 0.2.0 or later in mode adapter.
+The analyzer is an aid for development. It is not a qualified tool, and its verdict is no evidence for a
+certification.
 
 It takes the stamps, the losses and the drops in the file as true. So the conditions of
 [Before a recording](#before-a-recording) have to hold from the start of the recorder to its end. With the agent
@@ -78,17 +87,19 @@ that is:
 
 - Reserve the whole machine, not only your End System, and run the script of your test in it:
   `softes664-scope reserve --all --why "recording" -- ./my-test.sh`. The script calls
-  `softes664-scope capture --recording ...`.
+  `softes664-scope capture ...`.
 - Record networks A and B with one `capture`. Each has its own recorder and its own file, and the End
   System may send at any time, also at the start and at the stop.
 - The script changes no setting of a port. The agent alone sets the cards and puts them back.
 - `started` does not say that the link is up. If the script has to know from when on frames can arrive, it
   waits on the capture machine until `/sys/class/net/cap0/carrier` holds 1.
 - Stop the capture first, and switch the End System off, or take its link away, only when `capture` has ended.
+- Take an analyzer that knows the readings of the clock in the file of recorder 0.2.0: `scope-analyze` up to
+  version 0.2.0 refuses such a file.
 - Take only a file whose name does not end in `.failed`, from a `capture` that ended with status 0.
-- Keep what `capture` prints on stdout with the file: the SHA-256 of the files and of the agent's
-  configuration, and when the cards were set, each recorder started and ended, and the cards were put
-  back. To show the rights the recorder had, read `/proc/PID/status` while it records; the process is
+- Keep the files of the capture together, and what `capture` prints on stdout with them: it has the SHA-256
+  of each file that it wrote; a table that lay there already has no line. The agent's note `NAME.capture.json` has that of the agent's configuration, and when the
+  cards were set, each recorder started and ended, and the cards were put back. To show the rights the recorder had, read `/proc/PID/status` while it records; the process is
   named `softes664-captu`, since the system cuts the name.
 
 How far the verdict can be trusted depends on the line of the card, too: see
@@ -120,6 +131,9 @@ How far the verdict can be trusted depends on the line of the card, too: see
   ```
   sudo setcap cap_net_raw,cap_net_admin+ep softes664-capture-agent
   ```
+
+  Besides these, the recorder reads files that every user may read unless the system hides them, among
+  them `/proc/sys/kernel/random/boot_id` when it may record in mode adapter.
 
   By default only root may read `/dev/ptpN`. [agent-service.md](agent-service.md#4-the-clocks-of-the-ports)
   shows a rule that gives a group the right to do so.
@@ -166,7 +180,8 @@ When the agent runs the recorder, it does the first point itself. The others are
 ## The configuration file
 
 The file holds what was measured beforehand about each card model: how exact its time stamps are.
-One line is for one card model and one mode. An example with **made-up values**; do not use them:
+One line is for one card model and one mode; [lines for sending](#lines-for-sending) stand in the same
+file. An example with **made-up values**; do not use them:
 
 ```
 card=8086:1521 mode=adapter stamp_acc_ns=1234 timebase_ppb=12345 evidence=EXAMPLE/not-measured
@@ -196,11 +211,28 @@ The recorder copies the line of its card and mode into the capture, with the SHA
 file. It cannot tell whether the values are right. It uses only `timebase_ppb` itself, for the check
 of the card's clock.
 
+### Lines for sending
+
+A line of another form says whether a card model can send a frame at a time given to it beforehand, by its
+own clock. Also with made-up values:
+
+```
+card=8086:1533 send=launchtime evidence=EXAMPLE/not-tried
+card=8086:1521 send=none evidence=EXAMPLE/not-tried
+```
+
+`send` is `launchtime` for a card that can and `none` for one that cannot; `card` and `evidence` have the
+forms above. A card model has one such line at most. The recorder checks their form and does not use them:
+to record with a card it needs a line with its `mode`.
+
+A recorder before version 0.3.0 refuses a file with such a line. So install the new recorder before the
+file; `tools/deploy-agent.sh` installs both.
+
 ### The figures that come with the program
 
 [`packaging/capture-recorder.conf`](../packaging/capture-recorder.conf) has a line of mode adapter for each
-of three models: Intel I350 (`8086:1521`), I340 (`8086:150e`) and I210 (`8086:1533`). The values were
-measured on one machine, on one day:
+of three models: Intel I350 (`8086:1521`), I340 (`8086:150e`) and I210 (`8086:1533`), and a line for sending
+for the I210. The values were measured on one machine, on one day:
 
 - `stamp_acc_ns` is the largest difference found between the stamp of a frame and the time at which it was
   sent. The errors of the sender, the cable and the readings of both clocks are in it; an error
@@ -210,6 +242,9 @@ measured on one machine, on one day:
   error was found, not that the stamps are as exact as that.
 - `timebase_ppb` is the largest difference in rate, over one hour, between the clock of the card and the
   system clock, which was kept by NTP.
+
+The line for sending of the I210 rests on a trial with two such ports at 100 Mb/s: 100 frames back to back
+and 5 minutes of regular traffic arrived whole and in order, the regular traffic at its times.
 
 **They are the largest values measured, not bounds.** Nothing was added for safety, and another run, card or
 temperature can give a larger one. `evidence=engineering/...` says so. An analyzer verdict that rests on
@@ -246,8 +281,9 @@ made empty, and it is no longer empty once the recording has begun. This holds o
 the path before, so look first. It does not say that the link is up: before you send anything, wait until
 `/sys/class/net/eth1/carrier` holds 1 ([why](#what-it-changes-on-the-card)). The recorder then runs until it
 gets SIGTERM or SIGINT (Ctrl-C). It writes the frames that still wait, looks at the counters of the
-card once more, at least a second later, and ends. A frame that arrives at the moment of the stop may be
-in the file or not; what sends to the port need not stop for it. For a stop that comes while the recorder
+card once more, at least a second later, and ends. In mode adapter it goes on recording after the stop until
+its last reading of the card's clock is 100 ms old, so the end comes up to about 0.1 s later. A frame that
+arrives at the moment of the stop or in this time may be in the file or not; what sends to the port need not stop for it. For a stop that comes while the recorder
 is still starting, see [How a run ends](#how-a-run-ends).
 
 **The recording begins 1 to 4 seconds after the start.** The recorder first checks, then makes its
@@ -293,8 +329,9 @@ wait "$recorder"                 # 0: the file is whole
 | Refused: nothing was recorded | 2 | one line, `...: refused: CAUSE` | none (if the empty file cannot be removed, the line says so); a file that was there before is unchanged |
 
 **Exit status 0 alone says that the file is whole.** Do not judge by the file itself. After an abort it
-normally lacks its last block, the statistics, and it may end inside a block; other tools can often
-still read the frames before that.
+normally lacks its last block, the statistics with the counts, and it may end inside a block or with a reading
+of the clock, which is a statistics block without counts; other tools can often still read the frames before
+that.
 
 **A stop while the recorder starts** is a refusal. One that comes in the last moment before the recording
 ends the recording at once instead. With the link up that gives a whole file, mostly without a frame, and
@@ -350,6 +387,15 @@ some programs do not take that, among them those with Apple's libpcap 1.10.1, wh
   need not show the time of day.
 - **A mark at a lost link**: the first frame after it has the comment `softes664-link/1 losses=N`, N being
   the losses since the frame before. A lost link does not end the recording.
+- **The readings of the card's clock**, in mode adapter: one when the recording begins, then one about every
+  250 ms, each a statistics block between the frames without a count. Its time is what the clock of the card
+  showed. Its comment is
+  `softes664-clock/1 before_ns=P after_ns=Q link=up boot=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`: the card's clock
+  showed that time when the computer's own clock (`CLOCK_MONOTONIC_RAW`) was between P and Q, at most
+  10000 ns apart. `link=down` says that the recorder found the link away at least once since the reading before.
+  `boot` is the boot id of the computer. With them the stamps of two cards of one computer can be compared,
+  though each card has a clock of its own. No frame that was stamped before a reading lies behind it, but for the
+  error of the stamp ([why](#limits)).
 - **The statistics**, the last block: `isb_ifdrop`, the frames the card dropped and the damaged ones it
   counted away from a loss of the link; `isb_osdrop`, frames dropped because the recorder was too slow; and
   the comment `softes664-link/1 losses=K damaged=D`: all losses of the link, and the damage the card counted
@@ -358,7 +404,8 @@ some programs do not take that, among them those with Apple's libpcap 1.10.1, wh
 Dropped frames are no error of the run: the exit status is 0, and `isb_ifdrop`, `isb_osdrop` or both are
 above 0.
 
-The viewer opens such a file and shows the frames, but not the marks, the counts or the set-up line.
+The viewer opens such a file, with the other files of the capture that lie beside it, and shows the frames,
+the lost links and the counts ([guide.md](guide.md#lost-links)). It does not show the set-up line.
 
 ## Limits
 
@@ -368,10 +415,13 @@ The viewer opens such a file and shows the frames, but not the marks, the counts
 | Interfaces | one for each run. Two networks take two recorders, each with its own port and its own file |
 | Frame | up to 1518 bytes without the FCS are recorded whole, a VLAN tag included; a frame that is cut aborts the recording |
 | Buffer (B) | 67108864 bytes (64 MiB), 32768 frames of any size. At 100 Mb/s that covers a pause of the program of about 0.2 s with the smallest frames and 4 s with the largest; frames beyond it are dropped and counted. It cannot be changed |
-| Pauses | a lost link has to be found within 20 ms, and the drops of the buffer have to be read at least every 60 s; when the computer holds the program up for longer, the recording aborts (for the 20 ms only if the link was lost in that time). A setting of **another** port of the machine that is changed at the very moment of a loss does that, too: tried on purpose on an I350, 10 of 10 recordings gave up, since the loss was found only 30.0 to 32.8 ms after the read before. Such changes with a stable link did no harm |
+| Pauses | the drops of the buffer have to be read at least every 60 s. When the computer holds the program up for longer, the recording aborts |
+| Lost links | a loss gets its mark only where its place among the frames is certain, otherwise the recording aborts. When the recorder finds a loss, it looks a second time, first for waiting frames and then at the link. The place is certain when the link was lost exactly once, was away at both looks, and at most 200 ms passed from the look before the loss to the end of the second look at the count of losses. So a cut made on purpose has to last 1 s or more: a link that is back sooner can end the recording. A change of a setting of **another** port of the machine at the moment of a loss can hold the recorder up; within the 200 ms that does no harm. No recording on a real card has shown this rule yet |
+| Short losses | two things are taken for granted, not measured: that a frame from before a loss can be taken by the second look, and that no frame from after the return comes within the 200 ms. A link that comes back sooner than that can break the second: its first frames can then lie before the mark, when they come before the driver shows the link, or when the link is lost again at the end of the second look |
 | Output path | from the start of the recorder until it has ended, nobody may move, remove or replace its file (a rename to its name counts) or rename a folder above it. Other files in the folder do not matter. Exit status 0 speaks of the file the recorder made, not of another one put at its name since. The reasons: during the recording it writes on into its open file, wherever that is now, and does not look at the name; at a refusal it checks that the file at the name is its own and then removes it by the name, so a file put there between the two would be removed in its place; after a failed close it opens its file again by the name to take the statistics off |
 | Length and size | none: the recorder does not stop by itself and does not watch the free space; a full disk aborts the recording |
-| Clock of the card | in mode adapter, a step of more than 10 us plus the rate errors allowed (`timebase_ppb`, and 50000 ppb for the computer's own clock) between two reads aborts; it is read every 250 ms |
+| Clock of the card | in mode adapter, a step of more than 10 us plus the rate errors allowed (`timebase_ppb`, and 50000 ppb for the computer's own clock), rounded up to a whole ns, between two reads aborts; it is read every 250 ms |
+| Place of a reading in the file | the recorder writes a reading behind all frames that it took up to 100 ms after it, and takes for granted that a frame can be taken at most 100 ms after its stamp. This is an assumption, not a measured bound. A frame that comes later can lie behind a reading that is younger than its stamp. When its stamp is more than `stamp_acc_ns` below the time of that reading, an analyzer that knows the readings refuses the file |
 | Reading that clock | in mode adapter, one read in 500 ms has to take at most 10 us, which makes it exact to 5 us, or the recording aborts. After a pause of the program of more than 100 ms the 500 ms begin again. At the start and at the end up to 101 reads are tried for one |
 
 ## When it refuses or aborts
@@ -379,15 +429,15 @@ The viewer opens such a file and shows the frames, but not the marks, the counts
 The line on standard error names the cause, for example:
 
 ```
-softes664-capture-agent 0.1.0: refused: interface eth1 is not up
-softes664-capture-agent 0.1.0: aborted: the carrier is absent at the end read
+softes664-capture-agent 0.3.0: refused: interface eth1 is not up
+softes664-capture-agent 0.3.0: aborted: the carrier is absent at the end read
 ```
 
 Some causes and what to do:
 
 | Cause | What to do |
 |---|---|
-| `configuration file, line N: ...` | Correct that line; the form is above |
+| `configuration file, line N: ...` | Correct that line; the form is above. A recorder before 0.3.0 says this of a [line for sending](#lines-for-sending) |
 | `configuration file: no line of card C and mode M` | Measure this card in this mode and add its line. When it goes on with `(mode adapter is not granted: ...)`, the card granted no stamps |
 | `mode adapter is requested, but the system grants mode host: ...` | The text after it says why; `Operation not permitted` is the missing `CAP_NET_ADMIN` |
 | `set-up failed: packet socket: Operation not permitted ...` | The program lacks `CAP_NET_RAW` |
@@ -395,6 +445,7 @@ Some causes and what to do:
 | `start read failed: open of the clock of the card "/dev/ptpN": Permission denied ...` | Give the user the right to read the clock |
 | `start read failed: read of the clock of the card "/dev/ptpN": Invalid argument ...` | The kernel is probably too old for mode adapter; see [What you need](#what-you-need) |
 | `... no sample within 10000 ns`, `the clock of the card could not be read closely for N ns` | The clock is read too slowly. A likely cause is the power saving of PCI Express; the end of [this section](agent-service.md#4-the-clocks-of-the-ports) says what to do |
+| `reading the boot id of the system failed: ...` | The system hides `/proc/sys/kernel/random/boot_id` from the recorder, as `ProcSubset=pid` in a systemd unit does, or it gives no boot id. Mode adapter needs it |
 | `another interface has its name`, `no interface has its name any more` | Nobody may rename or remove the port during a recording: record again |
 | `interface ... has virtual functions (N)`, `an XDP program is attached to interface ...` | Remove them; the recorder does not |
 | `output path ... exists already` | Name another file |
@@ -402,6 +453,8 @@ Some causes and what to do:
 | `making the output file failed: ... the path names a folder` | The path ends in `/`: add the name of the file |
 | `the carrier is absent at the end read` | The link was down at the stop: keep it up until the program has ended |
 | `the driver restarted the port (tx_timeout_count rose ...)`, `the clock of the card moved by ...` | Mode adapter only. The port was not quiet; see [Before a recording](#before-a-recording) |
-| `a loss of the link was found ... too late to mark it` | The computer held the program up when the link was lost: record again, with less load. Or another recorder or program was changing its port at that moment, as the start and the end of another capture do: record again, inside `softes664-scope reserve --all` |
+| `a loss of the link was found ... too late to mark it` | More than 200 ms had passed since the look before. The computer held the program up when the link was lost: record again, with less load. Or other recorders or programs were changing their ports at that moment, as the start and the end of another capture do: record again, inside `softes664-scope reserve --all`. On a machine whose disk is kept busy by other programs a recorder can give up a recording at a cut; let nothing else run during a test |
+| `N losses of the link were found at once, ...`, `the link was lost again while a loss was looked at, ...` | The link was lost more than once in a short time. Look at the cable and at the other end; a cut made on purpose has to last 1 s or more and must not be repeated sooner |
+| `the link was back when its loss was found, ...` | The link was away for a moment only. Look at the cable and at the other end; a cut made on purpose has to last 1 s or more |
 | `frame N has no time stamp of mode adapter` | Another program changed the stamps of the card during the recording, or the card itself gave this frame none, as an I340 can do with the first frame after its link came up: record again |
 | `writing the output file failed: ...` | The disk is full or gave an error |

@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use softes664_capture_agent::output::{Output, OutputFile};
 use softes664_capture_agent::system::Setting;
 
+use super::calls::clock_ns;
 use super::*;
 
 /// Verifies: TOR-CAPAG-027 (holds), TOR-CAPAG-018 (holds)
@@ -72,6 +73,24 @@ fn a_veth_has_no_card_and_no_steering() {
     );
     let text = worked("os-release", system.os_release());
     assert!(!text.is_empty(), "os-release: expected text, got none");
+}
+
+/// Verifies: TOR-CAPAG-035 (holds), TOR-CAPAG-036 (holds)
+#[test]
+#[ignore = "needs a network namespace: tools/test-recorder-netns.sh"]
+fn the_boot_and_the_raw_clock_are_those_of_the_kernel() {
+    assert_own_namespace();
+    let mut system = system();
+    let boot = worked("boot id", system.boot_id());
+    let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(boot.to_string(), text.trim_end());
+    let before_ns = clock_ns(libc::CLOCK_MONOTONIC_RAW);
+    let raw_ns = worked("raw clock", system.raw_ns());
+    let after_ns = clock_ns(libc::CLOCK_MONOTONIC_RAW);
+    assert!(
+        (before_ns..=after_ns).contains(&raw_ns),
+        "{raw_ns} is not from {before_ns} to {after_ns}"
+    );
 }
 
 /// The tests are the superuser of their namespace, so nothing but the storage stands against the file.

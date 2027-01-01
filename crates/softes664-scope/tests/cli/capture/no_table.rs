@@ -23,9 +23,9 @@ fn a_capture_at_a_given_speed_has_no_table() {
     let r = capture_at(&env, "100");
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(fetched_frames(&env) > 0);
-    let cap = scope_file::pcapng::read(&fs::read(env.path("out.scope.pcapng")).unwrap()).unwrap();
-    assert_eq!(cap.table, None);
-    assert_eq!(cap.meta.unwrap().speed_mbps, Some(100));
+    let source = fetched(&env);
+    assert_eq!((source.table_bytes, source.table_file), (None, None));
+    assert_eq!(source.meta.speed_mbps, Some(100));
     let set = format!("set {}", fixed(100));
     assert_eq!(env.card_log()[..3], ["supported", "current", &set]);
     assert_eq!(env.card(), AUTO);
@@ -45,62 +45,44 @@ fn a_capture_without_a_link_ends_well_and_empty() {
         .arg(env.path("out.scope.pcapng"));
     let r = Job::spawn(cmd).end();
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let cap = scope_file::pcapng::read(&fs::read(env.path("out.scope.pcapng")).unwrap()).unwrap();
-    assert_eq!(cap.stats.expect("finished stats").drops, [0]);
-    assert!(cap.channels.iter().all(|c| c.stamps.is_empty()));
-    assert_eq!(cap.meta.unwrap().speed_mbps, Some(10));
+    assert_eq!(fetched_frames(&env), 0);
+    assert_eq!(fetched(&env).meta.speed_mbps, Some(10));
     assert_eq!(fs::read(env.path("out-A.pcap")).unwrap().len(), 24);
     assert_eq!(env.card(), AUTO);
     assert!(env.host_files().is_empty(), "{:?}", env.host_files());
 }
 
 #[test]
-fn speed_stands_in_for_the_table() {
+fn the_speed_is_one_that_cards_have() {
     let env = CaptureEnv::new();
     let unix = env.unix();
     let host = ["--host", &unix];
-    for table in [
-        &["--table", "t.bin"][..],
-        &["--host-table", "/t.bin"],
-        &["--newest-host-table"],
-    ] {
-        let err = usage_error(&env, &[&host[..], table, &["--speed", "100"]].concat());
-        assert!(err.contains("cannot be used with"), "{table:?}: {err}");
-    }
     for bad in ["1000", "0", "x"] {
         let err = usage_error(&env, &[&host[..], &["--speed", bad]].concat());
         assert!(err.contains("possible values: 10, 100"), "{bad}: {err}");
     }
-    let none = usage_error(&env, &host);
-    assert!(
-        none.contains("--speed") && none.contains("--table"),
-        "{none}"
-    );
 }
 
-/// `info` takes the wire time of its frames from the speed in the file, and has no warning but the
-/// missing table.
+/// `info` has the speed from the agent's note, and nothing that only a table tells.
 #[test]
 fn info_opens_a_capture_without_a_table() {
     let env = CaptureEnv::new();
     let _server = env.serve(FAST);
     let r = capture_at(&env, "100");
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let out = env.path("out.scope.pcapng");
+    let out = env.path("out-A.pcapng");
     let text = scope().arg("info").arg(&out).output().unwrap();
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("\nspeed: 100 Mb/s\n"), "{text}");
-    let (_, warnings) = text.split_once("\nwarnings: ").expect("warnings");
-    assert_eq!(warnings, "1\n  no table: 1\n");
+    assert!(text.contains("\n  VL 17: "), "{text}");
+    for word in ["BAG", "fact: ", "result "] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
     let json = scope().args(["info", "--json"]).arg(&out).output().unwrap();
     assert!(json.status.success());
     let json: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(json["speed_mbps"], 100);
-    // not known without the table's VLs
-    assert_eq!(json["allowed_jitter_ns"], json!({"A": null, "B": null}));
-    assert_eq!(
-        json["warnings"],
-        json!({"total": 1, "by_kind": {"no_table": 1}})
-    );
+    assert_eq!(json["channels"][0]["vls"][0]["bag_ns"], Value::Null);
+    assert_eq!((&json["facts"], &json["results"]), (&json!([]), &json!([])));
 }

@@ -26,7 +26,7 @@ fn resume(c: &mut Client, id: &str) {
     assert_eq!(c.cmd(&resume_line(id)), Event::Reserved { id: id.into() });
 }
 
-/// The recording lasts 5 s: every frame of it is in the file, those of the time without a holder
+/// The recording lasts 5 s: every frame of it is recorded, those of the time without a holder
 /// among them, and the commands of the new connection keep the reservation beyond the silence.
 #[test]
 fn a_capture_goes_on_until_its_holder_is_back() {
@@ -34,7 +34,7 @@ fn a_capture_goes_on_until_its_holder_is_back() {
     let server = env.serve_with_silence(3500);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve_resumable(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     assert_eq!(held(&mut other), [(id.clone(), false)]);
     close(holder, &mut other, &[(id.clone(), true)]);
     let before = other.running().frames["cap0"];
@@ -46,11 +46,11 @@ fn a_capture_goes_on_until_its_holder_is_back() {
     resume(&mut back, &id);
     assert_eq!(held(&mut other), [(id.clone(), false)]);
     back.frames_reach(&[("cap0", 2240)]);
-    let Event::Stopped(st) = back.cmd(&stop_in(&file, &id)) else {
+    let Event::Stopped(st) = back.cmd(&stop_in(&capture, &id)) else {
         panic!("not stopped")
     };
-    assert_eq!(st.totals.frames["cap0"], 2240);
-    assert_eq!(env.capture(&file).channels[0].ranges.len(), 2240);
+    assert_eq!(st.frames["cap0"], Some(2240));
+    assert_eq!(env.frames(&capture, "A").0.len(), 2240);
     assert_eq!(back.cmd(&release_line(&id)), Event::Released { id });
 }
 
@@ -62,11 +62,11 @@ fn a_holder_that_does_not_come_back_loses_the_reservation_and_its_capture() {
     let mut holder = server.connect();
     let id = reserve_resumable(&mut holder, &["es-1"]);
     let t0 = Instant::now();
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     drop(holder);
     // Nobody sends the agent anything.
     until("the capture ended", || {
-        (env.card("cap0") == AUTO && finished(&env, &file)).then_some(())
+        (env.card("cap0") == AUTO && finished(&env, &capture)).then_some(())
     });
     let waited = t0.elapsed();
     assert!(waited >= Duration::from_millis(1500), "{waited:?}");
@@ -77,12 +77,12 @@ fn a_holder_that_does_not_come_back_loses_the_reservation_and_its_capture() {
     let (captures, last) = other.status();
     assert_eq!(captures, []);
     assert!(
-        last[0].file == file && matches!(last[0].outcome, proto::Outcome::Done(_)),
+        last[0].capture == capture && last[0].waits.is_none(),
         "{last:?}"
     );
     let msg = error_msg(other.cmd(&resume_line(&id)), "resume");
     assert_eq!(msg, format!("the reservation {id} is not held"));
-    let next = started_file(other.cmd(&start_line(&["cap0"])));
+    let next = started(other.cmd(&start_line(&["cap0"])));
     other.stop(&next);
 }
 
@@ -93,18 +93,21 @@ fn a_resumed_reservation_does_not_end_with_its_old_connection() {
     let server = env.serve();
     let (mut old, mut new) = (server.connect(), server.connect());
     let id = reserve_resumable(&mut old, &["es-1"]);
-    let file = started_file(old.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(old.cmd(&start_in(&["cap0"], &id)));
     // It ends with the old connection, and so shows its end.
     let plain = reserve(&mut old, &["es-2"]);
     resume(&mut new, &id);
     assert_eq!(held(&mut old), [(id.clone(), false), (plain, false)]);
     close(old, &mut new, &[(id.clone(), false)]);
-    assert_eq!(new.running().file, file);
+    assert_eq!(new.running().capture, capture);
     // It is the new connection whose end counts, and it can be resumed again.
     let mut third = server.connect();
     close(new, &mut third, &[(id.clone(), true)]);
     resume(&mut third, &id);
-    assert!(matches!(third.cmd(&stop_in(&file, &id)), Event::Stopped(_)));
+    assert!(matches!(
+        third.cmd(&stop_in(&capture, &id)),
+        Event::Stopped(_)
+    ));
 }
 
 #[test]
@@ -150,12 +153,12 @@ fn only_a_resumable_reservation_outlives_its_connection() {
     let mut holder = server.connect();
     let plain = reserve(&mut holder, &["es-1"]);
     let kept = reserve_resumable(&mut holder, &["es-2"]);
-    let ended = started_file(holder.cmd(&start_in(&["cap0"], &plain)));
-    let runs = started_file(holder.cmd(&start_in(&["pa", "pb"], &kept)));
+    let ended = started(holder.cmd(&start_in(&["cap0"], &plain)));
+    let runs = started(holder.cmd(&start_in(&["pa", "pb"], &kept)));
     let mut other = server.connect();
     close(holder, &mut other, &[(kept, true)]);
-    assert_eq!(other.running().file, runs);
-    assert_eq!(other.status().1[0].file, ended);
+    assert_eq!(other.running().capture, runs);
+    assert_eq!(other.status().1[0].capture, ended);
 }
 
 #[test]
@@ -164,28 +167,28 @@ fn a_lost_reservation_refuses_the_others_and_names_its_holder() {
     let server = env.serve();
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve_resumable(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
     let own = reserve(&mut other, &["es-2"]);
     for (cmd, line) in [
         ("start", start_line(&["cap0"])),
         ("start", start_in(&["cap0"], &own)),
-        ("stop", stop_line(&file)),
-        ("stop", stop_in(&file, &own)),
+        ("stop", stop_line(&capture)),
+        ("stop", stop_in(&capture, &own)),
         ("reserve", reserve_line(&["es-1"], WHO, WHY)),
     ] {
         let msg = error_msg(other.cmd(&line), cmd);
         assert_eq!(msg, held_by_tester("es-1"), "{line}");
     }
-    assert_eq!(other.running().file, file);
+    assert_eq!(other.running().capture, capture);
 
     // Whoever names it may release it, and its capture ends.
     let released = Event::Released { id: id.clone() };
     assert_eq!(other.cmd(&release_line(&id)), released);
     assert_eq!(held(&mut other), [(own, false)]);
     let (captures, last) = other.status();
-    assert_eq!((captures.len(), &last[0].file), (0, &file));
-    assert!(finished(&env, &file));
+    assert_eq!((captures.len(), &last[0].capture), (0, &capture));
+    assert!(finished(&env, &capture));
 }
 
 /// The id decides on `start` and `stop`, also from another connection; but only `resume` moves
@@ -196,11 +199,11 @@ fn a_start_and_a_stop_with_its_id_do_not_take_a_lost_reservation_over() {
     let mut server = env.serve_with_silence(5000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let id = reserve_resumable(&mut holder, &["es-1"]);
-    let first = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let first = started(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
     let stopped = other.cmd(&stop_in(&first, &id));
     assert!(matches!(stopped, Event::Stopped(_)), "{stopped:?}");
-    let second = started_file(other.cmd(&start_in(&["cap0"], &id)));
+    let second = started(other.cmd(&start_in(&["cap0"], &id)));
     assert_eq!(held(&mut other), [(id.clone(), true)]);
     // It asks all the time.
     until("the end of the reservation", || {
@@ -218,9 +221,9 @@ fn a_resume_that_waits_in_the_agent_is_in_time() {
     let mut server = env.serve_with_silence(3000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let mut back = server.connect();
-    let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let two = started(other.cmd(&start_line(&["pa", "pb"])));
     let id = reserve_resumable(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
     // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
@@ -229,7 +232,7 @@ fn a_resume_that_waits_in_the_agent_is_in_time() {
     assert!(matches!(other.ev(), Event::Stopped(_)));
     assert_eq!(back.ev(), Event::Reserved { id: id.clone() });
     assert_eq!(held(&mut back), [(id, false)]);
-    assert_eq!(back.running().file, file);
+    assert_eq!(back.running().capture, capture);
 }
 
 /// One that came after the silence is refused, also when the agent was busy at that moment and had
@@ -241,9 +244,9 @@ fn a_resume_that_comes_too_late_to_a_busy_agent_is_refused() {
     let server = env.serve_with_silence(3000);
     let (mut holder, mut other) = (server.connect(), server.connect());
     let mut back = server.connect();
-    let two = started_file(other.cmd(&start_line(&["pa", "pb"])));
+    let two = started(other.cmd(&start_line(&["pa", "pb"])));
     let id = reserve_resumable(&mut holder, &["es-1"]);
-    let file = started_file(holder.cmd(&start_in(&["cap0"], &id)));
+    let capture = started(holder.cmd(&start_in(&["cap0"], &id)));
     close(holder, &mut other, &[(id.clone(), true)]);
     // The guard of `pa` waits 5 s before it kills its recorder.
     other.send(&stop_line(&two));
@@ -253,5 +256,5 @@ fn a_resume_that_comes_too_late_to_a_busy_agent_is_refused() {
     let refused = error_msg(back.ev(), "resume");
     assert_eq!(refused, format!("the reservation {id} is not held"));
     assert_eq!(back.status().0, []);
-    assert!(finished(&env, &file));
+    assert!(finished(&env, &capture));
 }

@@ -214,7 +214,7 @@ fn losses_between_two_frames_are_one_mark_with_their_number() {
     capture.assert_totals(0, 0, &totals(3, 0));
 }
 
-/// The loss count rises while the program is held for less than 20 ms: the same pass takes a frame
+/// The loss count rises while the program is held for 14 ms: the same pass takes a frame
 /// from before the loss and finds the loss, whose mark belongs to the next frame.
 ///
 /// Verifies: TOR-CAPAG-027 (holds), TOR-CAPAG-029 (holds)
@@ -247,7 +247,8 @@ fn the_pass_after_the_one_that_finds_a_loss_marks_its_first_frame() {
     let back = cut(&mut host, at + 2 * MS, 10 * MS, Counts::default());
     send(&mut host, back + 30 * MS, MS, &k1s(1..20));
     host.at(back + S, Event::Stop);
-    host.trouble(Call::Append(0), 1, Trouble::Takes(300 * MS));
+    let blocked: Change = |host| host.trouble(Call::Append(0), 0, Trouble::Takes(300 * MS));
+    host.at(at, Event::Change(blocked));
     let run = record(host);
     let capture = run.recorded();
     let calls = run.calls();
@@ -293,15 +294,17 @@ fn a_loss_after_the_stop_request_is_in_the_totals() {
     capture.assert_totals(0, 0, &totals(1, 3));
 }
 
-/// The link goes and comes back between the two reads of the link in one read of the counters, whose
-/// damage belongs to the loss.
+/// The link goes between the two reads of the link in one read of the counters, whose damage belongs
+/// to the loss. It is back (a) after the pass that finds the loss, which is marked, and (b) still in
+/// that read, after which its place is not certain.
 ///
-/// Verifies: TOR-CAPAG-027 (holds), TOR-CAPAG-028 (holds), TOR-CAPAG-034 (holds)
+/// Verifies: TOR-CAPAG-027 (holds), TOR-CAPAG-028 (holds), TOR-CAPAG-034 (holds),
+/// TOR-CAPAG-046 (fails)
 #[test]
-fn a_loss_within_a_read_of_the_counters_is_marked_and_its_damage_is_no_drop() {
-    let host = || {
+fn a_loss_within_a_read_of_the_counters_is_marked_unless_the_link_is_back() {
+    let host = |link_up_ns: u64| {
         let mut host = Host::new();
-        host.link_up_ns = 2 * MS;
+        host.link_up_ns = link_up_ns;
         send(&mut host, READY, MS, &k1s(0..100));
         send(&mut host, READY + 2 * S, MS, &k1s(100..210));
         host.at(READY + 4 * S, Event::Stop);
@@ -309,22 +312,31 @@ fn a_loss_within_a_read_of_the_counters_is_marked_and_its_damage_is_no_drop() {
     };
     let reads = |run: &Run| run.times(|call| *call == Call::Card);
     let quiet = |at: &&u64| (READY + S..READY + 2 * S).contains(*at);
-    let read = *reads(&record(host())).iter().find(quiet).unwrap();
+    let read = *reads(&record(host(100 * MS))).iter().find(quiet).unwrap();
 
-    let mut host = host();
-    let hold: Change = |host| host.held_after = Some((Part::Statistics, 12 * MS));
-    host.at(read - 1, Event::Change(hold));
-    // The call takes 1 us and the first read of the link 2 us more.
-    cut(&mut host, read + 3 * US + 1, 5 * MS, DAMAGE);
-    let run = record(host);
+    let lost_in_the_read = |link_up_ns: u64| {
+        let mut host = host(link_up_ns);
+        let hold: Change = |host| host.held_after = Some((Part::Statistics, 12 * MS));
+        host.at(read - 1, Event::Change(hold));
+        // The call takes 1 us and the first read of the link 2 us more.
+        cut(&mut host, read + 3 * US + 1, 5 * MS, DAMAGE);
+        record(host)
+    };
+    let run = lost_in_the_read(100 * MS);
     let capture = run.recorded();
-    let reads = reads(&run);
-    let place = reads.iter().position(|at| *at == read).unwrap();
-    // The read is not used, so the next one does not wait for its time.
-    assert!(reads[place + 1] < read + 30 * MS, "{reads:?}");
+    // The read is not used, so the next one does not wait for its time. Without the carrier that is
+    // one of the count of transmit timeouts alone.
+    let next = run.times(|call| *call == Call::TxTimeouts);
+    let next = next.iter().find(|at| **at > read).unwrap();
+    assert!(*next < read + 30 * MS, "{next}");
     capture.assert_frames(&k1s(0..210));
     assert_eq!(capture.marks(), [(100, &*mark(1))]);
     capture.assert_totals(0, 0, &totals(1, 3));
+
+    let run = lost_in_the_read(2 * MS);
+    let capture = run.aborted(&["the link was back"]);
+    capture.assert_frames(&k1s(0..100));
+    assert_eq!(capture.marks(), []);
 }
 
 /// The reads of the counters while the driver knows no link speed are not used, and one is made

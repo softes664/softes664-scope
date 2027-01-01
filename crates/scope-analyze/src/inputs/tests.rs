@@ -13,6 +13,7 @@ use super::*;
 use crate::agent_capture::{AgentCapture, Opt, Order, Packet};
 use crate::checks::testkit::{self, RECEIVE_VL};
 use crate::pcapng::PcapngErrorKind;
+use crate::result::codes::Code;
 
 const TX100_TABLE: &[u8] = include_bytes!("../../../../tests/data/tx_100.table.bin");
 const TX100_PCAP: &[u8] = include_bytes!("../../../../tests/data/tx_100.pcap");
@@ -23,6 +24,8 @@ const PORTS: usize = 0x70;
 const ENTRIES: usize = 0x118;
 /// `tx_100`'s `total_size`.
 const TOTAL: u32 = 1752;
+/// The role of the captures but where a test names another.
+const ROLE: Role = Role::Capture;
 /// `tx_100`'s CRC-32.
 const CRC: u32 = 0xfbea_4620;
 
@@ -364,7 +367,7 @@ fn each_table_error_tells_its_place_and_what_is_wrong() {
     let same_port = Rule::DuplicateTxPort { other: 1 };
     let cases: [(InputError, &[&str]); 16] = [
         (at(header, Kind::Field { name, value }), &["speed", "11"]),
-        (at(vl, Kind::Reserved { offset: 12 }), &["1", "12"]),
+        (at(vl, Kind::Reserved { offset: 14 }), &["1", "14"]),
         (at(port, Kind::PortName), &["2", "name"]),
         (at(entry, Kind::EntryTime(128_001)), &["3", "128001"]),
         (broken(vl, vl_id), &["1", "vl_id", "0"]),
@@ -438,18 +441,22 @@ fn tx100_capture(edit: impl FnOnce(&mut AgentCapture)) -> Vec<u8> {
 
 /// The error of the capture `b` on the `tx_100` table, which must refuse it.
 fn capture_error(b: &[u8]) -> InputError {
-    let e = capture(b, &table(TX100_TABLE).unwrap()).unwrap_err();
+    let e = capture(b, ROLE, &table(TX100_TABLE).unwrap()).unwrap_err();
     assert!(e.to_string().starts_with("capture "), "{e}");
     e
 }
 
 /// The defect `kind` at `offset`, in no packet.
-fn defect(offset: usize, kind: PcapngErrorKind) -> InputError {
-    InputError::Capture(PcapngError {
-        offset,
-        record: None,
-        kind,
-    })
+fn defect(offset: usize, kind: PcapngErrorKind, code: Code) -> InputError {
+    InputError::Capture(
+        ROLE,
+        PcapngError {
+            offset,
+            record: None,
+            kind,
+            code,
+        },
+    )
 }
 
 #[test]
@@ -457,22 +464,32 @@ fn tor_txcap_004_a_capture_of_the_agent_is_taken_in_either_byte_order() {
     let t = table(TX100_TABLE).unwrap();
     for order in Order::BOTH {
         let b = AgentCapture::of_classic(order, TX100_PCAP).bytes();
-        assert_eq!(capture(&b, &t).unwrap().records.len(), 2240, "{order:?}");
+        assert_eq!(
+            capture(&b, ROLE, &t).unwrap().records.len(),
+            2240,
+            "{order:?}"
+        );
         let b = AgentCapture::new(order, Vec::new()).bytes();
-        assert_eq!(capture(&b, &t).unwrap().records, [], "{order:?}");
+        assert_eq!(capture(&b, ROLE, &t).unwrap().records, [], "{order:?}");
     }
 }
 
 #[test]
 fn tor_txcap_004_a_classic_pcap_file_is_refused() {
     let e = capture_error(TX100_PCAP);
-    assert_eq!(e, defect(0, PcapngErrorKind::BlockType(0x4D3C_B2A1)));
+    assert_eq!(
+        e,
+        defect(0, PcapngErrorKind::BlockType(0x4D3C_B2A1), Code::Cap001)
+    );
     assert!(e.to_string().contains("not a pcapng file"), "{e}");
 }
 
 #[test]
 fn tor_txcap_004_a_capture_of_0_bytes_is_refused() {
-    assert_eq!(capture_error(&[]), defect(0, PcapngErrorKind::MissingBlock));
+    assert_eq!(
+        capture_error(&[]),
+        defect(0, PcapngErrorKind::MissingBlock, Code::Cap001)
+    );
 }
 
 #[test]
@@ -481,11 +498,18 @@ fn tor_txcap_004_the_snaplen_is_0_or_18_above_the_largest_lmax_of_the_table() {
     let with = |snaplen| tx100_capture(|c| c.interface.snaplen = snaplen);
     let t = table(TX100_TABLE).unwrap();
     for snaplen in [0, 1536, 1537, u32::MAX] {
-        assert_eq!(capture(&with(snaplen), &t).unwrap().snaplen, snaplen);
+        assert_eq!(capture(&with(snaplen), ROLE, &t).unwrap().snaplen, snaplen);
     }
     for snaplen in [1, 1518, 1535] {
         let (e, least) = (capture_error(&with(snaplen)), 1536);
-        assert_eq!(e, InputError::Snaplen { snaplen, least });
+        assert_eq!(
+            e,
+            InputError::Snaplen {
+                role: ROLE,
+                snaplen,
+                least
+            }
+        );
         let line = e.to_string();
         assert!(line.contains(&snaplen.to_string()), "{line}");
         assert!(line.contains("1536"), "{line}");
@@ -509,7 +533,7 @@ fn tor_txcap_004_a_captured_length_is_not_above_the_snaplen() {
     };
     let t = table(TX100_TABLE).unwrap();
     for from_other in [false, true] {
-        let taken = |file: &[u8]| capture(file, &t).unwrap().records.len();
+        let taken = |file: &[u8]| capture(file, ROLE, &t).unwrap().records.len();
         assert_eq!(taken(&with(1536, &[(6, 1536)], from_other)), 2240);
         for length in [1537, 60_000] {
             assert_eq!(taken(&with(0, &[(6, length)], from_other)), 2240);
@@ -517,6 +541,7 @@ fn tor_txcap_004_a_captured_length_is_not_above_the_snaplen() {
         let e = capture_error(&with(1536, &[(6, 1537), (3, 1536), (9, 2000)], from_other));
         let (record, captured, snaplen) = (7, 1537, 1536);
         let want = InputError::AboveSnaplen {
+            role: ROLE,
             record,
             captured,
             snaplen,
@@ -539,7 +564,14 @@ fn tor_txcap_011_a_snaplen_too_small_for_the_table_comes_before_a_record_above_i
         c.packets[0].data.resize(1536, 0);
     });
     let (snaplen, least) = (1535, 1536);
-    assert_eq!(capture_error(&b), InputError::Snaplen { snaplen, least });
+    assert_eq!(
+        capture_error(&b),
+        InputError::Snaplen {
+            role: ROLE,
+            snaplen,
+            least
+        }
+    );
 }
 
 #[test]
@@ -556,9 +588,32 @@ fn tor_txcap_004_the_largest_lmax_is_that_of_every_vl_record() {
             c.bytes()
         };
         let (snaplen, least) = (317, 318);
-        let want = InputError::Snaplen { snaplen, least };
-        assert_eq!(capture(&with(317), &t), Err(want), "{vl}");
-        assert!(capture(&with(318), &t).is_ok(), "{vl}");
+        let want = InputError::Snaplen {
+            role: ROLE,
+            snaplen,
+            least,
+        };
+        assert_eq!(capture(&with(317), ROLE, &t), Err(want), "{vl}");
+        assert!(capture(&with(318), ROLE, &t).is_ok(), "{vl}");
+    }
+}
+
+/// Verifies TOR-TXCAP-011, 115: the cause names the capture of a comparison by its option.
+#[test]
+fn tor_txcap_011_each_defect_of_a_capture_names_its_role() {
+    let t = table(TX100_TABLE).unwrap();
+    let magic = tx100_capture(|c| c.section.magic = 0);
+    let snaplen = tx100_capture(|c| c.interface.snaplen = 1);
+    let above = tx100_capture(|c| {
+        c.interface.snaplen = 1536;
+        c.packets[0].data.resize(1537, 0);
+    });
+    for file in [magic, snaplen, above] {
+        let cause = |role| capture(&file, role, &t).unwrap_err().to_string();
+        let of_one = cause(Role::Capture);
+        let rest = of_one.strip_prefix("capture ").unwrap();
+        assert_eq!(cause(Role::CaptureA), format!("capture-a {rest}"));
+        assert_eq!(cause(Role::CaptureB), format!("capture-b {rest}"));
     }
 }
 
@@ -568,7 +623,7 @@ fn tor_txcap_011_a_defect_of_the_form_of_the_capture_comes_before_its_snaplen() 
         c.interface.snaplen = 1535;
         c.packets[4].original = Some(1);
     });
-    let InputError::Capture(e) = capture_error(&b) else {
+    let InputError::Capture(_, e) = capture_error(&b) else {
         panic!("the snaplen")
     };
     assert_eq!(e.record, Some(5));
@@ -577,7 +632,7 @@ fn tor_txcap_011_a_defect_of_the_form_of_the_capture_comes_before_its_snaplen() 
 #[test]
 fn each_capture_error_tells_its_place_and_what_is_wrong() {
     use PcapngErrorKind as Kind;
-    let cases: [(Kind, &[&str]); 28] = [
+    let cases: [(Kind, &[&str]); 32] = [
         (Kind::MissingBlock, &["ends", "block"]),
         (Kind::CutBlock, &["ends", "block"]),
         (Kind::BlockType(3), &["block", "type", "0x00000003"]),
@@ -632,18 +687,30 @@ fn each_capture_error_tells_its_place_and_what_is_wrong() {
             },
             &["losses=7", "8"],
         ),
-        (Kind::AfterStatistics, &["after", "block"]),
+        (Kind::ClockResolution, &["clock", "if_tsresol"]),
+        (Kind::ClockOrder(7001), &["clock", "7001"]),
+        (Kind::ClockBoot, &["boot", "clock"]),
+        (
+            Kind::ClockRates,
+            &["before_ns", "after_ns", "clock", "rates"],
+        ),
+        (Kind::BehindClock(2001), &["stamp", "2001", "clock"]),
     ];
     for (kind, words) in cases {
         for (record, start) in [
             (None, "capture at byte 512: "),
             (Some(6), "capture record 6 at byte 512: "),
         ] {
-            let line = InputError::Capture(PcapngError {
-                offset: 512,
-                record,
-                kind,
-            })
+            let line = InputError::Capture(
+                ROLE,
+                PcapngError {
+                    offset: 512,
+                    record,
+                    kind,
+                    // The line does not show it.
+                    code: Code::Cap001,
+                },
+            )
             .to_string();
             let cause = line.strip_prefix(start).unwrap_or_else(|| panic!("{line}"));
             let split = |c: char| c == ' ' || c == ',';
@@ -710,6 +777,7 @@ fn each_error_is_one_line() {
         capture_error(TX100_PCAP),
         capture_error(&tx100_capture(|c| c.interface.snaplen = 1)),
         InputError::AboveSnaplen {
+            role: ROLE,
             record: 1,
             captured: 2000,
             snaplen: 1536,

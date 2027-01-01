@@ -6,12 +6,14 @@
 //!
 //! Input: the request, the system, the output file. Output: the capture and the end of the run.
 //!
-//! One thread does everything. A pass counts the frames that wait, reads the loss count, and only
-//! then writes them: a frame from before a loss is then never written after its mark
-//! (TOR-CAPAG-027). Whatever fails after the set-up is an abort, which leaves the frames before it
+//! One thread does everything. A pass counts the frames that wait, reads the loss count, both once
+//! more when it finds a loss, and only then writes them: so a frame from before a loss is written
+//! before its mark (TOR-CAPAG-027). In mode adapter the readings of the clock of the card go into
+//! the file between the frames of two passes, each when no frame from before it can come any more
+//! (TOR-CAPAG-036). Whatever fails after the set-up is an abort, which leaves the frames before it
 //! and no statistics block, unless the file cannot be cut back to take that block off again.
 //!
-//! (TOR-CAPAG-001, 003 to 005, 012, 016, 018 to 023, 027 to 030, 032 to 034.)
+//! (TOR-CAPAG-001, 003 to 005, 012, 016, 018 to 023, 027 to 030, 032 to 036, 046.)
 
 use std::path::Path;
 
@@ -23,12 +25,12 @@ use crate::ends::{Abort, End, OsError};
 use crate::losses::Losses;
 use crate::output::Output;
 use crate::pcapng::{self, Packet, Totals};
+use crate::readings::Readings;
 use crate::request::{Mode, Request};
 use crate::setup::{self, Recording};
 use crate::system::{Refresh, Stamp, System};
 
-/// The longest wait for a frame, in ms: with it a pass without frames begins well within the 20 ms
-/// in which a loss has to be found (TOR-CAPAG-027).
+/// The longest wait for a frame, in ms (TOR-CAPAG-027: at most 5 ms).
 const WAIT_MS: u32 = 4;
 /// The bytes after which a pass writes what it has and looks whether a read is due, so that a
 /// whole ring does not hold the reads up.
@@ -68,7 +70,7 @@ pub fn run(request: &Request, system: &mut impl System, output: &mut impl Output
 
 /// Writes the whole capture and closes it.
 ///
-/// Implements: TOR-CAPAG-005, TOR-CAPAG-012, TOR-CAPAG-033
+/// Implements: TOR-CAPAG-005, TOR-CAPAG-012, TOR-CAPAG-033, TOR-CAPAG-036
 fn write_capture(
     recording: Recording,
     system: &mut impl System,
@@ -82,15 +84,22 @@ fn write_capture(
         losses: recording.losses,
         windows: recording.windows,
         clock: recording.clock,
+        // The boot can be known in mode host too, which has neither.
+        readings: recording
+            .clock
+            .and(recording.boot)
+            .map(|boot| Readings::new(boot, recording.carrier_absent)),
         drops_read_ns: system.now_ns(),
         counters_read_ns: recording.start_read_ns,
-        clock_read_ns: recording.start_read_ns,
+        clock_read_ns: None,
         carrier: false,
+        stopping: false,
         frames: 0,
         stamp_ns: 0,
         system,
         file,
     };
+    window.read_clock_first()?;
     while !window.pass()? {}
     let totals = window.end()?;
     file.finish(&pcapng::statistics(&totals)?)
@@ -179,15 +188,20 @@ struct Window<'a, 'f, S, O> {
     windows: LossWindows,
     /// None in mode host.
     clock: Option<CardClock>,
+    /// None in mode host.
+    readings: Option<Readings>,
     /// The clock after the last read of the drops, or at the begin of the window.
     drops_read_ns: u64,
     /// The clock before the last read of the counters of the card, from which the next is due. A
     /// read with the carrier that was not fresh does not move it, so that the next pass reads again.
     counters_read_ns: u64,
-    /// The clock before the last good read of the clock of the card.
-    clock_read_ns: u64,
+    /// The clock before the last good read of the clock of the card in the window; `None` before the
+    /// first, which is due at once.
+    clock_read_ns: Option<u64>,
     /// Whether the carrier was present in this pass.
     carrier: bool,
+    /// Whether the stop request was found.
+    stopping: bool,
     /// The frames written.
     frames: u64,
     /// The stamp of the last of them.
@@ -195,19 +209,55 @@ struct Window<'a, 'f, S, O> {
 }
 
 impl<S: System, O: Output> Window<'_, '_, S, O> {
-    /// Makes one pass. Returns whether it was the last one: the stop request is looked for before
-    /// the frames are counted, so the pass that finds it takes every frame that came before it.
+    /// Makes the first reading of the clock of the card, before any frame is taken, unless the stop
+    /// request has come. Nothing in mode host.
     ///
-    /// Implements: TOR-CAPAG-018, TOR-CAPAG-019, TOR-CAPAG-021, TOR-CAPAG-027
+    /// Implements: TOR-CAPAG-036
+    fn read_clock_first(&mut self) -> Result<(), Abort> {
+        if self.clock.is_some() && !self.system.stop_requested().map_err(Abort::Unread)? {
+            self.read_clock()?;
+        }
+        Ok(())
+    }
+
+    /// Makes one pass. Returns whether it was the last one: the first that finds the stop request,
+    /// but not before every reading of the clock is in the file. The request is looked for before the
+    /// frames are counted, so the pass that finds it takes every frame that came before it. The
+    /// frames of a second look, made where the first found a loss, belong to the same take, which
+    /// began with the first look.
+    ///
+    /// Implements: TOR-CAPAG-018, TOR-CAPAG-019, TOR-CAPAG-021, TOR-CAPAG-027, TOR-CAPAG-032,
+    /// TOR-CAPAG-035, TOR-CAPAG-036, TOR-CAPAG-046
     fn pass(&mut self) -> Result<bool, Abort> {
-        let is_last = self.system.stop_requested().map_err(Abort::Unread)?;
-        let ready = self.system.ready();
+        let was_stopping = self.stopping;
+        self.stopping = self.system.stop_requested().map_err(Abort::Unread)?;
+        if self.stopping
+            && !was_stopping
+            && let Some(clock) = &mut self.clock
+        {
+            clock.stop(self.system.now_ns())?;
+        }
+        // The begin of the take, which only the readings need.
+        let take_ns = match self.readings {
+            Some(_) => self.system.raw_ns().map_err(Abort::Unread)?,
+            None => 0,
+        };
+        let mut ready = self.system.ready();
         let link = self.system.link().map_err(Abort::Unread)?;
-        let raised = self.losses.pass(&link)?;
+        let raised = self.losses.pass(&link, || {
+            ready = self.system.ready();
+            self.system.link().map_err(Abort::Unread)
+        })?;
+        // The first read is the one that found the loss; the second had the carrier absent as well.
         self.windows.pass(&link, raised);
         self.carrier = link.carrier;
+        if !link.carrier {
+            self.note_absent_carrier();
+        }
         self.write_frames(ready)?;
-        if is_last {
+        self.write_readings(take_ns)?;
+        let is_over = |readings: &Readings| readings.end_with(take_ns);
+        if self.stopping && self.readings.as_ref().is_none_or(is_over) {
             self.read_drops()?;
             return Ok(true);
         }
@@ -230,6 +280,32 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
             }
         }
         Ok(())
+    }
+
+    /// Writes the readings of the clock of the card that go behind the frames of the take begun at
+    /// `take_ns`, in one write.
+    ///
+    /// Implements: TOR-CAPAG-036
+    fn write_readings(&mut self, take_ns: u64) -> Result<(), Abort> {
+        let mut blocks = Vec::new();
+        if let Some(readings) = &mut self.readings {
+            while let Some(block) = readings.next_due(take_ns) {
+                blocks.extend(pcapng::clock_block(&block)?);
+            }
+        }
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.file.append(&blocks)
+    }
+
+    /// Notes for the next reading of the clock of the card that the carrier was absent.
+    ///
+    /// Implements: TOR-CAPAG-035
+    fn note_absent_carrier(&mut self) {
+        if let Some(readings) = &mut self.readings {
+            readings.carrier_absent();
+        }
     }
 
     /// Writes the next frames, at most `most` and at most the one that fills the part, and gives
@@ -294,9 +370,10 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
         Ok(())
     }
 
-    /// Makes the reads whose time has come.
+    /// Makes the reads whose time has come; none of the clock of the card once the stop request was
+    /// found.
     ///
-    /// Implements: TOR-CAPAG-019, TOR-CAPAG-028, TOR-CAPAG-032
+    /// Implements: TOR-CAPAG-019, TOR-CAPAG-028, TOR-CAPAG-032, TOR-CAPAG-036
     fn read_due(&mut self) -> Result<(), Abort> {
         let now_ns = self.system.now_ns();
         if let Some(clock) = &mut self.clock {
@@ -308,7 +385,10 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
         if now_ns.saturating_sub(self.counters_read_ns) >= CARD_EVERY_NS {
             self.read_counters()?;
         }
-        if now_ns.saturating_sub(self.clock_read_ns) >= CARD_EVERY_NS {
+        let clock_is_due = self
+            .clock_read_ns
+            .is_none_or(|read_ns| now_ns.saturating_sub(read_ns) >= CARD_EVERY_NS);
+        if clock_is_due && !self.stopping {
             self.read_clock()?;
         }
         Ok(())
@@ -329,7 +409,8 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
     /// Reads the counters of the card; without the carrier, when they are not fresh, only the count
     /// of transmit timeouts. A read that was not fresh is made again in the next pass.
     ///
-    /// Implements: TOR-CAPAG-020, TOR-CAPAG-021, TOR-CAPAG-028, TOR-CAPAG-032, TOR-CAPAG-034
+    /// Implements: TOR-CAPAG-020, TOR-CAPAG-021, TOR-CAPAG-028, TOR-CAPAG-032, TOR-CAPAG-034,
+    /// TOR-CAPAG-035
     fn read_counters(&mut self) -> Result<(), Abort> {
         let before_ns = self.system.now_ns();
         if self.carrier {
@@ -337,6 +418,9 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
             self.losses.card(&card.link)?;
             self.check_tx_timeouts(card.tx_timeouts)?;
             self.windows.card(&card)?;
+            if card.refresh == Refresh::NoCarrier {
+                self.note_absent_carrier();
+            }
             if card.refresh != Refresh::Done {
                 return Ok(());
             }
@@ -353,13 +437,16 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
 
     /// Reads the clock of the card in mode adapter, again in the next pass when no sample was good.
     ///
-    /// Implements: TOR-CAPAG-032
+    /// Implements: TOR-CAPAG-032, TOR-CAPAG-036
     fn read_clock(&mut self) -> Result<(), Abort> {
         if let Some(clock) = &mut self.clock {
             let before_ns = self.system.now_ns();
             let answer = self.system.clock();
-            if clock.read(answer, before_ns, self.system.now_ns())? {
-                self.clock_read_ns = before_ns;
+            if let Some(reading) = clock.read(answer, before_ns, self.system.now_ns())? {
+                self.clock_read_ns = Some(before_ns);
+                if let Some(readings) = &mut self.readings {
+                    readings.made(reading);
+                }
             }
         }
         Ok(())
@@ -392,8 +479,9 @@ impl<S: System, O: Output> Window<'_, '_, S, O> {
         self.check_tx_timeouts(card.tx_timeouts)?;
         let of_card = self.windows.end(&card, raised)?;
         if let Some(clock) = &mut self.clock {
-            let offset = read_at_once(|| self.system.clock()).map_err(Abort::Unread)?;
-            clock.follow(offset)?;
+            let reading =
+                read_at_once(self.driver, || self.system.clock()).map_err(Abort::Unread)?;
+            clock.follow(reading)?;
         }
         self.system.socket_error().map_err(Abort::Socket)?;
         Ok(Totals {

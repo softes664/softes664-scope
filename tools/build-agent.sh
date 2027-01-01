@@ -7,15 +7,18 @@
 # Usage: tools/build-agent.sh [PACKAGE]
 #   softes664-scope          the capture agent and the command line, without the GUI (the default)
 #   softes664-capture-agent  the capture recorder
+#   softes664-traffic-sender  the traffic sender
 #   scope-analyze            the capture analyzer, a workspace of its own, built in target/analyzer
+#   scope-traffic            the traffic generator
 #   card_check, gen_scenario  the examples of scope-file that tools/card-check.sh needs
 #   fake_recorder            the stand-in recorder of the disk-full check
 # Exit status: 0 built, 1 a tool is missing or the build failed, 2 usage.
 set -euo pipefail
 
 usage() {
-    echo "usage: tools/build-agent.sh" \
-        "[softes664-scope|softes664-capture-agent|scope-analyze|card_check|gen_scenario|fake_recorder]" >&2
+    local packages="softes664-scope|softes664-capture-agent|softes664-traffic-sender|scope-analyze"
+    packages+="|scope-traffic|card_check|gen_scenario|fake_recorder"
+    echo "usage: tools/build-agent.sh [$packages]" >&2
     exit 2
 }
 
@@ -24,7 +27,7 @@ package=${1-softes664-scope}
 target_dir=
 case $package in
 softes664-scope) options=(-p "$package" --no-default-features) built=$package ;;
-softes664-capture-agent) options=(-p "$package") built=$package ;;
+softes664-capture-agent | softes664-traffic-sender | scope-traffic) options=(-p "$package") built=$package ;;
 scope-analyze)
     target_dir=target/analyzer
     options=(--manifest-path crates/scope-analyze/Cargo.toml --target-dir "$target_dir")

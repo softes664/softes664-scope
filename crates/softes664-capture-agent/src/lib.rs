@@ -41,6 +41,7 @@ pub mod netlink;
 pub mod output;
 pub mod pcapng;
 pub mod ptp;
+pub mod readings;
 pub mod record;
 pub mod request;
 pub mod settings;

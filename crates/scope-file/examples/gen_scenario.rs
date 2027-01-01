@@ -1,30 +1,41 @@
 // SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
-//! Writes one fault scenario's files: the sender's schedule file per network, the table and the
-//! synthetic capture.
+//! Writes the files of fault scenarios: one scenario's schedule files and the capture of its frames as
+//! the capture agent leaves one, or what a bench run of each needs.
 //!
 //! `cargo run -p scope-file --example gen_scenario -- SCENARIOS.toml ID OUT_DIR` writes
-//! `ID.A.sch`, `ID.B.sch`, `ID.table.bin` and `ID.scope.pcapng` into `OUT_DIR` (made when
-//! missing) and prints the frames per network;
+//! `ID.A.sch`, `ID.B.sch`, `ID-A.pcapng`, `ID-B.pcapng`, `ID.table.bin` and `ID.capture.json` into
+//! `OUT_DIR` (made when missing), no recording for a network without a frame, and prints the frames per
+//! network;
 //! `cargo run -p scope-file --example gen_scenario -- --list SCENARIOS.toml` prints the ID,
 //! version and title of every scenario, tab-separated, and `synthetic only: REASON` after them
 //! for a scenario the bench cannot play (its `bench` key);
-//! `cargo run -p scope-file --example gen_scenario -- --bench-args SCENARIOS.toml ID` prints the
-//! line a bench run needs, `version=V periods=P swap_ports=0|1 bad_fcs=-|A|B|AB`, the last the
-//! networks it sends a frame with a wrong FCS on, and refuses a scenario the bench cannot play. A wrong argument list exits with 2, an error of the file or the
-//! scenario, and that refusal, with 1.
+//! `cargo run -p scope-file --example gen_scenario -- --traffic SCENARIOS.toml DIR [ID...]` makes a
+//! folder `DIR/ID` with `version`, `table.bin`, `port-A.traffic.pcapng` and `port-B.traffic.pcapng`
+//! (what goes out of the port joined to the recording port A, and B) for each ID, and prints the
+//! frames per network. Without an ID it takes every scenario the bench can play and prints
+//! `skipped, synthetic only: ID: REASON` for the others. An ID the bench cannot play, an unknown one
+//! and a folder that exists are refused, and then nothing is written.
+//!
+//! A wrong argument list exits with 2, an error of the file or a scenario, and a refusal, with 1.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
 use scope_core::frame::Net;
 use scope_file::scenario;
+use scope_file::traffic::sha256;
+
+#[path = "../tests/common/recording.rs"]
+mod recording;
+
+use recording::Recorded;
 
 const USAGE: &str = "usage: gen_scenario SCENARIOS.toml ID OUT_DIR | gen_scenario --list \
-                     SCENARIOS.toml | gen_scenario --bench-args SCENARIOS.toml ID";
+                     SCENARIOS.toml | gen_scenario --traffic SCENARIOS.toml DIR [ID...]";
 
 /// Why a run gives no output.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,8 +77,8 @@ fn main() -> ExitCode {
 fn run(args: &[OsString]) -> Result<String, Failure> {
     match args {
         [flag, file] if flag == "--list" => list(Path::new(file)),
-        [flag, file, id] if flag == "--bench-args" => {
-            bench_args(Path::new(file), &id.to_string_lossy())
+        [flag, file, dir, ids @ ..] if flag == "--traffic" => {
+            traffic(Path::new(file), Path::new(dir), ids)
         }
         [file, id, out] if !file.to_string_lossy().starts_with("--") => {
             generate(Path::new(file), &id.to_string_lossy(), Path::new(out))
@@ -99,45 +110,78 @@ fn entry(file: &Path, id: &str) -> Result<scenario::Entry, Failure> {
         .ok_or_else(|| Failure::Error(format!("{}: no scenario {id}", file.display())))
 }
 
-/// The bench run's line of scenario `id` of `file`: version, periods, port swap and the networks
-/// with a frame planned with a wrong FCS (`-` for none), which their capture port drops; an error
-/// for a scenario the bench cannot play.
-fn bench_args(file: &Path, id: &str) -> Result<String, Failure> {
-    let e = entry(file, id)?;
-    if let Some(why) = &e.bench {
-        return Err(Failure::Error(format!(
-            "{id} v{}: synthetic only, the bench cannot play it: {why}",
-            e.version
-        )));
+/// Makes a folder `ID` in `dir` for each scenario `ids` of `file`, or without `ids` for each one that
+/// the bench can play: its version, its table and what goes out of the ports A and B. Returns the frame
+/// counts per network, and the scenarios left out with their reason.
+fn traffic(file: &Path, dir: &Path, ids: &[OsString]) -> Result<String, Failure> {
+    let fail = |err: &dyn Display| Failure::Error(err.to_string());
+    let bytes = std::fs::read(file).map_err(|err| fail(&format!("{}: {err}", file.display())))?;
+    let sum = sha256(&bytes);
+    let mut es = scenario::load(file).map_err(|err| fail(&err))?;
+    if let Some(id) = ids.iter().find(|&id| es.iter().all(|e| *id != *e.id)) {
+        let (file, id) = (file.display(), id.to_string_lossy());
+        return Err(fail(&format!("{file}: no scenario {id}")));
     }
-    let f = e
-        .scenario
-        .frames()
-        .map_err(|err| Failure::Error(format!("{id}: {err}")))?;
-    let damaged = |net| f.planned.iter().any(|p| p.net == net && p.bad_fcs);
-    let bad_fcs = match (damaged(Net::A), damaged(Net::B)) {
-        (false, false) => "-",
-        (true, false) => "A",
-        (false, true) => "B",
-        (true, true) => "AB",
-    };
-    Ok(format!(
-        "version={} periods={} swap_ports={} bad_fcs={bad_fcs}\n",
-        e.version,
-        e.scenario.periods,
-        u8::from(e.swap_ports)
-    ))
+    es.retain(|e| ids.is_empty() || ids.iter().any(|id| *id == *e.id));
+
+    // all is made before the first folder, so whatever is refused leaves none
+    let mut text = String::new();
+    let mut folders = Vec::new();
+    for e in &es {
+        let (id, version) = (&e.id, e.version);
+        match &e.bench {
+            Some(why) if ids.is_empty() => {
+                let _ = writeln!(text, "skipped, synthetic only: {id}: {why}");
+                continue;
+            }
+            Some(why) => {
+                let why =
+                    format!("{id} v{version}: synthetic only, the bench cannot play it: {why}");
+                return Err(fail(&why));
+            }
+            None => {}
+        }
+        let folder = dir.join(id);
+        if folder.symlink_metadata().is_ok() {
+            return Err(fail(&format!("{}: exists already", folder.display())));
+        }
+        let of_scenario = |err: &dyn Display| fail(&format!("{id}: {err}"));
+        let f = e.scenario.frames().map_err(|err| of_scenario(&err))?;
+        let ports = scenario::port_traffic(e, &f, sum).map_err(|err| of_scenario(&err))?;
+        let [a, b] = [Net::A, Net::B].map(|net| f.planned.iter().filter(|p| p.net == net).count());
+        let _ = writeln!(text, "{id} v{version}: A {a} frames, B {b} frames");
+        folders.push((folder, version, f.table, ports));
+    }
+    for (folder, version, table, [a, b]) in folders {
+        let at = |path: &Path, err| fail(&format!("{}: {err}", path.display()));
+        std::fs::create_dir_all(&folder).map_err(|err| at(&folder, err))?;
+        for (name, bytes) in [
+            ("version", format!("{version}\n").into_bytes()),
+            ("table.bin", table),
+            ("port-A.traffic.pcapng", a),
+            ("port-B.traffic.pcapng", b),
+        ] {
+            let path = folder.join(name);
+            std::fs::write(&path, bytes).map_err(|err| at(&path, err))?;
+        }
+    }
+    Ok(text)
 }
 
 /// Writes the files of scenario `id` of `file` into `out`; returns its frame counts.
 fn generate(file: &Path, id: &str, out: &Path) -> Result<String, Failure> {
-    let fail = Failure::Error;
+    let fail = |err: &dyn Display| Failure::Error(format!("{id}: {err}"));
     let e = entry(file, id)?;
-    let f = e
-        .scenario
-        .frames()
-        .map_err(|err| fail(format!("{id}: {err}")))?;
-    let [a, b] = scenario::write_files(out, &e, &f).map_err(|err| fail(format!("{id}: {err}")))?;
+    let f = e.scenario.frames().map_err(|err| fail(&err))?;
+    let recorded = Recorded {
+        swap_ports: e.swap_ports,
+        ..Recorded::new(f.planned.iter().collect(), &f.table, f.speed_mbps)
+    };
+    // whatever is refused is refused before anything is written, so such an error leaves no file
+    let recorded = recorded.files(id).map_err(|err| fail(&err))?;
+    recorded.check(out).map_err(|err| fail(&err))?;
+    let [a, b] = scenario::write_files(out, &e, &f).map_err(|err| fail(&err))?;
+    recorded.write(out).map_err(|err| fail(&err))?;
     Ok(format!(
         "{id} v{}: A {a} frames, B {b} frames -> {}\n",
         e.version,
@@ -158,6 +202,14 @@ mod tests {
             .to_string()
     }
 
+    /// A file with the one scenario `X-1`.
+    fn scenario_file(periods: u32, faults: &str) -> String {
+        format!(
+            "[[scenario]]\nid = \"X-1\"\nversion = 1\ntitle = \"t\"\nclause = \"c\"\n\
+             es_counter = \"e\"\ntable = \"synth:tx_100_ab\"\nperiods = {periods}\nfaults = [{faults}]\n"
+        )
+    }
+
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
     }
@@ -170,9 +222,8 @@ mod tests {
             &["a", "b"],
             &["a", "b", "c", "d"],
             &["--list", "a", "b"],
-            &["--bench-args"],
-            &["--bench-args", "a"],
-            &["--bench-args", "a", "b", "c", "d"],
+            &["--traffic"],
+            &["--traffic", "a"],
         ] {
             let f = run(&args(a)).unwrap_err();
             assert_eq!((&f, f.code()), (&Failure::Usage, 2), "{a:?}");
@@ -183,7 +234,7 @@ mod tests {
     fn list_prints_every_scenario() {
         let text = run(&args(&["--list", &catalogue()])).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 45);
+        assert_eq!(lines.len(), 50);
         assert!(lines[1].starts_with("FS-02\tv1\t"), "{}", lines[1]);
         assert_eq!(lines[1].split('\t').count(), 3, "{}", lines[1]);
         let fs25: Vec<&str> = lines[24].split('\t').collect();
@@ -192,60 +243,70 @@ mod tests {
         assert!(fs25[3].starts_with("synthetic only: "), "{}", lines[24]);
     }
 
-    #[test]
-    fn bench_args_refuses_a_synthetic_only_scenario() {
-        let f = run(&args(&["--bench-args", &catalogue(), "FS-25"])).unwrap_err();
-        assert_eq!(f.code(), 1);
-        let Failure::Error(m) = f else {
-            panic!("{f:?}")
-        };
-        assert!(m.starts_with("FS-25 v3: synthetic only"), "{m}");
+    /// The names in the folder `dir`, sorted.
+    fn names(dir: &Path) -> Vec<OsString> {
+        let files = std::fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        names
     }
 
     #[test]
-    fn bench_args_prints_version_periods_and_swap() {
-        for (id, line) in [
-            ("FS-02", "version=1 periods=4 swap_ports=0 bad_fcs=-\n"),
-            ("FS-14", "version=1 periods=4 swap_ports=1 bad_fcs=-\n"),
-            ("FS-20", "version=2 periods=17 swap_ports=0 bad_fcs=-\n"),
-            ("FS-26", "version=2 periods=4 swap_ports=0 bad_fcs=A\n"),
-        ] {
-            assert_eq!(
-                run(&args(&["--bench-args", &catalogue(), id])).unwrap(),
-                line,
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn bench_args_names_the_networks_with_a_wrong_fcs_from_the_planned_frames() {
+    fn traffic_makes_a_folder_for_every_scenario_the_bench_can_play() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("s.toml");
-        let bad = |net| format!(r#"{{ kind = "fcs_bad", net = "{net}", vl = 17, nth = 20 }}"#);
-        let drop = r#"{ kind = "drop", net = "A", vl = 17, nth = 20 }"#.to_owned();
-        for (faults, want) in [
-            (vec![bad("B")], "B"),
-            (vec![bad("B"), bad("A")], "AB"),
-            // The damaged frame is not sent.
-            (vec![bad("A"), drop], "-"),
+        let out = dir.path().join("out");
+        let a = args(&["--traffic", &catalogue(), &out.display().to_string()]);
+        let text = run(&a).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 50);
+        assert_eq!(lines[1], "FS-02 v1: A 224 frames, B 223 frames");
+        let skipped = "skipped, synthetic only: FS-25: the I210 pads";
+        assert!(lines[24].starts_with(skipped), "{}", lines[24]);
+
+        let folders = names(&out);
+        assert_eq!(folders.len(), 49);
+        assert!(!folders.contains(&"FS-25".into()));
+        let folder = out.join("FS-13");
+        let [port_a, port_b] = ["port-A.traffic.pcapng", "port-B.traffic.pcapng"];
+        assert_eq!(names(&folder), [port_a, port_b, "table.bin", "version"]);
+        let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+        assert_eq!(read("version"), b"2\n");
+        let e = entry(Path::new(&catalogue()), "FS-13").unwrap();
+        let f = e.scenario.frames().unwrap();
+        assert_eq!(read("table.bin"), f.table);
+        let sum = sha256(&std::fs::read(catalogue()).unwrap());
+        let ports = scenario::port_traffic(&e, &f, sum).unwrap();
+        assert!([read(port_a), read(port_b)] == ports, "other traffic");
+    }
+
+    /// The scenarios named before the one that is refused get no folder either.
+    #[test]
+    fn traffic_refuses_before_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().display().to_string();
+        let file = catalogue();
+        let traffic = |ids: &[&str]| run(&args(&[&["--traffic", &file, &out], ids].concat()));
+        std::fs::create_dir(dir.path().join("FS-03")).unwrap();
+        for (ids, why) in [
+            (&["FS-02", "FS-25"][..], "FS-25 v3: synthetic only"),
+            (&["FS-02", "FS-99"], "no scenario FS-99"),
+            (&["FS-02", "FS-03"], "FS-03: exists already"),
+            (&[], "FS-03: exists already"),
         ] {
-            let text = format!(
-                "[[scenario]]\nid = \"X-1\"\nversion = 1\ntitle = \"t\"\nclause = \"c\"\n\
-                 es_counter = \"e\"\ntable = \"synth:tx_100_ab\"\nperiods = 4\nfaults = [{}]\nscope = {{}}\n",
-                faults.join(", ")
-            );
-            std::fs::write(&file, text).unwrap();
-            let line = run(&args(&["--bench-args", &file.display().to_string(), "X-1"])).unwrap();
-            assert_eq!(
-                line,
-                format!("version=1 periods=4 swap_ports=0 bad_fcs={want}\n")
-            );
+            let f = traffic(ids).unwrap_err();
+            assert_eq!(f.code(), 1);
+            let Failure::Error(m) = f else {
+                panic!("{f:?}")
+            };
+            assert!(m.contains(why), "{m}");
+            assert_eq!(names(dir.path()), ["FS-03"], "{ids:?}");
         }
+        traffic(&["FS-02"]).unwrap();
+        assert_eq!(names(dir.path()), ["FS-02", "FS-03"]);
     }
 
     #[test]
-    fn generate_writes_four_files() {
+    fn generate_writes_the_schedules_and_the_capture() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let text = run(&args(&[&catalogue(), "FS-02", &out.display().to_string()])).unwrap();
@@ -253,13 +314,116 @@ mod tests {
             text.starts_with("FS-02 v1: A 224 frames, B 223 frames -> "),
             "{text}"
         );
-        for name in [
-            "FS-02.A.sch",
-            "FS-02.B.sch",
-            "FS-02.table.bin",
-            "FS-02.scope.pcapng",
+        let files = std::fs::read_dir(&out).unwrap();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "FS-02-A.pcapng",
+                "FS-02-B.pcapng",
+                "FS-02.A.sch",
+                "FS-02.B.sch",
+                "FS-02.capture.json",
+                "FS-02.table.bin",
+            ]
+        );
+        let run = scope_file::open(&out.join("FS-02-B.pcapng")).unwrap();
+        let frames: Vec<usize> = run.channels.iter().map(|c| c.frames.len()).collect();
+        assert_eq!(frames, [224, 223]);
+    }
+
+    #[test]
+    fn a_network_without_a_frame_gets_its_schedule_and_no_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, out) = (dir.path().join("s.toml"), dir.path().join("out"));
+        let only_a = |vl| format!(r#"{{ kind = "vl_networks", vl = {vl}, networks = "A" }}"#);
+        let faults = [17, 18, 19].map(only_a).join(", ");
+        std::fs::write(&file, scenario_file(1, &faults)).unwrap();
+        let [file, dir] = [&file, &out].map(|p| p.display().to_string());
+        let text = run(&args(&[&file, "X-1", &dir])).unwrap();
+        assert!(
+            text.starts_with("X-1 v1: A 56 frames, B 0 frames -> "),
+            "{text}"
+        );
+        let has = |name: &str| out.join(name).exists();
+        for name in ["X-1-A.pcapng", "X-1.table.bin", "X-1.capture.json"] {
+            assert!(has(name), "{name}");
+        }
+        assert!(!has("X-1-B.pcapng"));
+        // the header alone
+        assert_eq!(std::fs::read(out.join("X-1.B.sch")).unwrap().len(), 12);
+    }
+
+    /// It would open as part of the new capture. No file of the folder is changed.
+    #[test]
+    fn an_older_recording_of_a_network_without_a_frame_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, out) = (dir.path().join("s.toml"), dir.path().join("out"));
+        let write = |networks: &str| {
+            let only =
+                |vl| format!(r#"{{ kind = "vl_networks", vl = {vl}, networks = "{networks}" }}"#);
+            let faults = [17, 18, 19].map(only).join(", ");
+            std::fs::write(&file, scenario_file(1, &faults)).unwrap();
+            let [file, out] = [&file, &out].map(|p| p.display().to_string());
+            run(&args(&[&file, "X-1", &out]))
+        };
+        let files = || {
+            let names = std::fs::read_dir(&out).unwrap().map(|f| f.unwrap().path());
+            let mut files: Vec<_> = names.map(|p| (std::fs::read(&p).unwrap(), p)).collect();
+            files.sort();
+            files
+        };
+        write("AB").unwrap();
+        let before = files();
+        for (networks, old) in [("A", "X-1-B.pcapng"), ("B", "X-1-A.pcapng")] {
+            let Failure::Error(m) = write(networks).unwrap_err() else {
+                panic!("no error of the files")
+            };
+            assert!(m.contains(old) && m.contains("an older recording"), "{m}");
+            assert!(files() == before, "{networks}: a file was changed");
+        }
+        // both have their new recording
+        write("AB").unwrap();
+        // one that its recorder left as failed would be opened too
+        std::fs::remove_file(out.join("X-1-A.pcapng")).unwrap();
+        let failed = out.join("X-1-B.pcapng.failed");
+        std::fs::rename(out.join("X-1-B.pcapng"), &failed).unwrap();
+        write("A").unwrap_err();
+        std::fs::remove_file(failed).unwrap();
+        write("A").unwrap();
+    }
+
+    #[test]
+    fn a_frame_that_a_file_cannot_hold_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, out) = (dir.path().join("s.toml"), dir.path().join("out"));
+        // the last frame of the one period
+        let last = r#"net = "A", vl = 19, nth = 31"#;
+        let length = |len| format!(r#"{{ kind = "length", {last}, len = {len} }}"#);
+        for (faults, why) in [
+            (
+                format!(r#"{{ kind = "shift", {last}, ns = 9_000_000_000_000_000_000 }}"#),
+                "frame at 90000",
+            ),
+            (length(3000), "frame of 3000 bytes"),
+            (
+                format!(r#"{}, {{ kind = "fcs_bad", {last} }}"#, length(65_535)),
+                "frame of 65539 bytes",
+            ),
         ] {
-            assert!(out.join(name).is_file(), "{name}");
+            std::fs::write(&file, scenario_file(1, &faults)).unwrap();
+            let a = [
+                &file.display().to_string(),
+                "X-1",
+                &out.display().to_string(),
+            ];
+            let f = run(&args(&a)).unwrap_err();
+            let Failure::Error(m) = f else {
+                panic!("{f:?}")
+            };
+            assert!(m.starts_with(&format!("X-1: {why}")), "{m}");
+            assert!(!out.exists(), "{why}");
         }
     }
 
@@ -271,8 +435,7 @@ mod tests {
             args(&["--list", "no-such.toml"]),
             args(&["no-such.toml", "FS-02", &out]),
             args(&[&catalogue(), "FS-99", &out]),
-            args(&["--bench-args", &catalogue(), "FS-99"]),
-            args(&["--bench-args", "no-such.toml", "FS-02"]),
+            args(&["--traffic", "no-such.toml", &out]),
         ] {
             let f = run(&a).unwrap_err();
             assert!(matches!(f, Failure::Error(_)), "{a:?}");

@@ -8,9 +8,9 @@ use std::process::Command;
 
 use super::*;
 use crate::remote::address::{Address, SshTarget};
-use crate::remote::proto::{Finished, Outcome};
+use crate::remote::proto::Finished;
 
-const NAME: &str = "x.scope.pcapng";
+const NAME: &str = "x-A.pcapng";
 
 fn unix(env: &Env) -> Address {
     Address::parse(&format!("unix://{}", env.socket().display())).unwrap()
@@ -33,7 +33,7 @@ fn open_ssh(env: &Env, ssh: &Ssh) -> Result<Session, Error> {
     Session::open_ssh(&bench(env), ssh, quick(), &AtomicBool::new(false))
 }
 
-/// Asks for everything a session can, with a finished capture file on the agent.
+/// Asks for everything a session can, with a recording on the agent.
 fn exercise(env: &Env, s: &mut Session) {
     let bytes = vec![7u8; 300_000];
     let host = env.path("home/captures").join(NAME);
@@ -44,12 +44,12 @@ fn exercise(env: &Env, s: &mut Session) {
     let status = s.status(None).unwrap();
     assert_eq!((status.captures, status.last), (Vec::new(), Vec::new()));
     assert_eq!(s.list(None).unwrap()[0].name, "cap0");
-    assert_eq!(s.files().unwrap()[0].name, NAME);
-    let dest = env.path("mac/out.scope.pcapng");
+    assert_eq!(s.files(None).unwrap()[0].name, NAME);
+    let dest = env.path("mac/out-A.pcapng");
     let got = s.fetch(NAME, &dest, &AtomicBool::new(false)).unwrap();
     assert_eq!(got.sha256, sha256_hex(&bytes));
     assert_eq!(fs::read(&dest).unwrap(), bytes);
-    s.discard(NAME).unwrap();
+    s.discard(NAME, None).unwrap();
     assert!(!host.exists());
 }
 
@@ -67,12 +67,12 @@ fn a_capture_is_seen_by_the_next_session() {
     let env = Env::new();
     let _server = env.serve();
     let mut s = open(&unix(&env)).unwrap();
-    let file = s.start(start(), None).unwrap();
+    let capture = s.start(start(), None).unwrap();
     drop(s);
     let mut s = open(&unix(&env)).unwrap();
     let captures = s.status(None).unwrap().captures;
     let [running] = <[_; 1]>::try_from(captures).expect("one capture runs");
-    assert_eq!(running.file, file);
+    assert_eq!(running.capture, capture);
     assert_eq!(
         (running.end_system.as_str(), &running.ports[..]),
         ("es-1", &["cap0".to_owned()][..])
@@ -315,7 +315,7 @@ fn a_hello_cut_short_is_a_lost_connection() {
 
 #[test]
 fn another_protocol_is_refused() {
-    for other in [PROTO + 1, 3] {
+    for other in [PROTO + 1, PROTO - 1] {
         let env = Env::new();
         peer(&env, move |mut s| {
             let hello = Event::Hello {
@@ -359,26 +359,20 @@ fn a_silent_agent_is_given_up_or_cancelled() {
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
 }
 
-/// A file name in `status` becomes a local path, so it must be a bare one.
+/// The name of a capture in `status` becomes a local path, so it must be a bare one.
 #[test]
-fn file_names_in_status_must_be_bare() {
+fn capture_names_in_status_must_be_bare() {
     let mut s = answered(vec![Event::Status {
         captures: Vec::new(),
         last: vec![Finished {
-            file: "../x.scope.pcapng".into(),
+            capture: "../x".into(),
             end_system: "es-1".into(),
-            outcome: Outcome::Failed {
-                error: "x".into(),
-                kept: None,
-                recorded: None,
-            },
+            ..Finished::default()
         }],
         reservations: Vec::new(),
+        max_capture_mb: 2000,
         owed: Vec::new(),
     }]);
     let err = s.status(None).unwrap_err();
-    assert!(
-        err.to_string().contains("not a bare capture file name"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("not a bare name"), "{err}");
 }

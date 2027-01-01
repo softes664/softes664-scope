@@ -13,6 +13,8 @@ use std::fmt;
 use scope_decode::jitter::jitter_ns;
 use scope_decode::table::{PERIOD_US, Table};
 
+use crate::result::codes::Code;
+use crate::result::reasons::{Place, Reasons};
 use crate::rules::entry_gaps;
 use crate::{NS_PER_US, PPB_IN_ONE};
 
@@ -101,16 +103,48 @@ fn spread_limit_ns(j_ns: i64, stamp_acc_ns: u32, timebase_ppb: u32) -> i64 {
 /// The smallest distance of two consecutive TX entries of one transmit VL of `network`, over the
 /// end of the period too, ns; the period for VLs of one entry each.
 fn entry_distance_ns(table: &Table, network: u8) -> i64 {
-    let on_network = |vl: u16| {
-        let vl = table.vls.get(usize::from(vl));
-        vl.is_some_and(|v| v.transmits_on(network))
-    };
-    entry_gaps(table)
-        .iter()
-        .filter(|gap| on_network(gap.vl))
-        .map(|gap| gap.gap_us)
-        .fold(i64::from(PERIOD_US), i64::min)
-        .saturating_mul(NS_PER_US)
+    let of_vls = entry_distances_ns(table, network).into_iter();
+    let period_ns = i64::from(PERIOD_US).saturating_mul(NS_PER_US);
+    of_vls.map(|(_, d_ns)| d_ns).fold(period_ns, i64::min)
+}
+
+/// That distance of each transmit VL of `network` by itself, with the place of the VL, in the order
+/// of the records.
+fn entry_distances_ns(table: &Table, network: u8) -> Vec<(Place, i64)> {
+    let mut least_us = vec![i64::from(PERIOD_US); table.vls.len()];
+    for gap in entry_gaps(table) {
+        if let Some(least_us) = least_us.get_mut(usize::from(gap.vl)) {
+            *least_us = gap.gap_us.min(*least_us);
+        }
+    }
+    let vls = (0..=u16::MAX).zip(&table.vls).zip(least_us);
+    vls.filter(|((_, vl), _)| vl.transmits_on(network))
+        .map(|((index, vl), us)| {
+            let id = vl.vl_id;
+            (Place::Vl { index, id }, us.saturating_mul(NS_PER_US))
+        })
+        .collect()
+}
+
+/// Every reason of the group of `cause` for which `table` has no limits on `network`, when they are
+/// `wanted`: each VL whose own entries lie no farther apart than Ls.
+///
+/// Implements: TOR-TXCAP-098, TOR-TXCAP-158
+pub(crate) fn reasons(table: &Table, network: u8, cause: LimitsError, wanted: bool) -> Reasons {
+    let mut reasons = Reasons::new(wanted);
+    match cause {
+        LimitsError::NoTransmitVl => reasons.add(Code::Table001, Place::Run, &[]),
+        LimitsError::NotBelowEntryDistance { ls_ns, .. } if wanted => {
+            for (vl, d_ns) in entry_distances_ns(table, network) {
+                if ls_ns >= d_ns {
+                    reasons.add(Code::Table002, vl, &[ls_ns.into(), d_ns.into()]);
+                }
+            }
+        }
+        // The form of a table excludes a speed of 0: a defect of the file before this.
+        LimitsError::NotBelowEntryDistance { .. } | LimitsError::NoSpeed => {}
+    }
+    reasons
 }
 
 #[cfg(test)]

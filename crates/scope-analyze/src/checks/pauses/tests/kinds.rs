@@ -19,6 +19,7 @@ use crate::checks::testkit::{
     HOUR_NS, T0_NS, decoded, frame, inputs_of, least_step_ns, marked_capture, rec, sample,
     set_clock,
 };
+use crate::cli::Net;
 
 /// How the placement of a run ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,7 @@ impl Drawn {
         let t_ppb = one_of(random, &[0, 5000, 100_000]);
         let clock_ns = (j_ns * t_ppb + 999_999_999) / 1_000_000_000;
         let mut drawn = Drawn {
-            schedule: Schedule::new(tx_entries(&table)),
+            schedule: Schedule::new(tx_entries(&table, Net::A)),
             table,
             tolerances: Tolerances {
                 j_ns,
@@ -318,6 +319,7 @@ impl Drawn {
             segments: &segments,
             tolerances: &self.tolerances,
             drops: true,
+            left_out: &[],
         };
         match text.placement() {
             Ok(_) => Kind::Placed,

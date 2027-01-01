@@ -11,10 +11,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use scope_core::model::Net;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use super::test_data::{note, recording};
 use super::*;
 
+mod home;
+mod lines;
+mod max_size;
 mod no_table;
 mod owned;
 mod pcap;
@@ -26,7 +32,7 @@ mod silent;
 /// The frames of the stand-in recorder's recording, sent at once.
 const FAST: &str = "cap0=nopace";
 
-/// `capture` of the End System `es-1` through the agent at `host` into `out.scope.pcapng`.
+/// `capture` of the End System `es-1` through the agent at `host` to the name `out`.
 fn capture(env: &CaptureEnv, host: &str) -> std::process::Command {
     let mut cmd = env.command();
     cmd.args(["capture", "--host", host, "--end-system", "es-1", "--table"])
@@ -36,12 +42,18 @@ fn capture(env: &CaptureEnv, host: &str) -> std::process::Command {
     cmd
 }
 
-/// Frames in the fetched file, which must hold its `stats`.
+/// The capture `out`, opened by its recording of network A.
+#[track_caller]
+fn fetched(env: &CaptureEnv) -> scope_file::Source {
+    scope_file::read(&env.path("out-A.pcapng")).unwrap()
+}
+
+/// Frames in the fetched recording, which must be whole and without a drop.
+#[track_caller]
 fn fetched_frames(env: &CaptureEnv) -> usize {
-    let out = env.path("out.scope.pcapng");
-    let cap = scope_file::pcapng::read(&fs::read(&out).unwrap()).unwrap();
-    assert_eq!(cap.stats.expect("finished stats").drops, [0]);
-    scope_file::open(&out).unwrap().channels[0].frames.len()
+    let source = fetched(env);
+    assert_eq!(source.stats.expect("counts").ifaces[0].drops, Some(0));
+    source.channels[0].stamps.len()
 }
 
 /// Another client of the server.
@@ -80,13 +92,13 @@ impl Client {
         assert_eq!(released["ev"], "released", "{released}");
     }
 
-    /// The name of the running capture once it holds the whole recording.
+    /// The name of the running capture once it has every frame.
     fn recorded(&mut self) -> String {
         let deadline = Instant::now() + WAIT;
         loop {
             let run = self.running();
             if run["frames"]["cap0"] == 2240 {
-                return run["file"].as_str().unwrap().to_owned();
+                return run["capture"].as_str().unwrap().to_owned();
             }
             assert!(Instant::now() < deadline, "{run}");
             thread::sleep(Duration::from_millis(20));
@@ -207,11 +219,11 @@ fn a_signal_sent_twice_at_once_does_not_abort_the_fetch() {
 }
 
 /// A script that sent SIGINT and, the capture not yet ended, SIGTERM: the same stop, not an abort.
-/// The recorder that ignores the signals makes the stop last 5 s.
+/// A recorder that takes 2 s to end makes the stop last.
 #[test]
 fn a_sigterm_after_the_clients_own_sigint_is_the_same_stop() {
     let env = CaptureEnv::new();
-    let server = env.serve("cap0=nopace,ignore_int");
+    let server = env.serve("cap0=nopace,stop_ms:2000");
     let mut job = Job::spawn(capture_by_ssh(&env));
     job.until("started");
     Client::connect(&env).recorded();
@@ -223,12 +235,7 @@ fn a_sigterm_after_the_clients_own_sigint_is_the_same_stop() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(!r.stderr.contains("aborting"), "{}", r.stderr);
     assert!(r.stdout.contains("2240 frames"), "{}", r.stdout);
-    let out = env.path("out.scope.pcapng");
-    let run = scope_file::open(&out).unwrap();
-    assert_eq!(run.channels[0].frames.len(), 2240);
-    assert!(env.host_files().is_empty(), "{:?}", env.host_files());
-    drop(server);
-    env.assert_no_leftovers();
+    assert_fetched_and_closed(&env, server);
 }
 
 /// `started` comes once every card runs at the speed of the table and the recorder of every port
@@ -269,8 +276,8 @@ fn started_comes_when_every_card_and_recorder_is_ready() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
 }
 
-/// `nohup`, and `tools/scenario-bench.sh`, whose shell also ignores SIGINT for a background job: a
-/// SIGHUP does not count, so the Ctrl-C after it is the first signal and the fetch is not aborted.
+/// `nohup` in a script, whose shell also ignores SIGINT for a background job: a SIGHUP does
+/// not count, so the Ctrl-C after it is the first signal and the fetch is not aborted.
 #[test]
 fn an_inherited_ignore_of_sighup_is_kept() {
     let env = CaptureEnv::new();
@@ -298,69 +305,46 @@ fn capture_with(env: &CaptureEnv, table: &[&str]) -> Ended {
     Job::spawn(cmd).end()
 }
 
-/// An env with the table `bytes` as `own.bin` and, under the table root of the agent, `host.bin`.
-fn with_tables(bytes: &[u8]) -> (CaptureEnv, [String; 2]) {
+/// An env with the table `bytes` as `own.bin`, and the path of that.
+fn with_table(bytes: &[u8]) -> (CaptureEnv, String) {
     let env = CaptureEnv::new();
-    fs::create_dir_all(env.path("home/tables")).unwrap();
-    let paths = ["own.bin", "home/tables/host.bin"].map(|rel| {
-        fs::write(env.path(rel), bytes).unwrap();
-        env.path(rel).display().to_string()
-    });
-    (env, paths)
+    let path = env.path("own.bin");
+    fs::write(&path, bytes).unwrap();
+    (env, path.display().to_string())
 }
 
 #[test]
-fn the_speed_comes_from_every_kind_of_table() {
+fn the_speed_comes_from_the_table() {
     let bytes = table_of(10);
-    for kind in ["--table", "--host-table", "--newest-host-table"] {
-        let (env, [own, host]) = with_tables(&bytes);
-        fs::write(env.cap0("card"), AUTO).unwrap();
-        let _server = env.serve("cap0=idle");
-        let args = match kind {
-            "--table" => vec![kind, &own],
-            "--host-table" => vec![kind, &host],
-            _ => vec![kind],
-        };
-        let r = capture_with(&env, &args);
-        assert_eq!(r.code, Some(0), "{kind}: {}", r.stderr);
-        let cap = fs::read(env.path("out.scope.pcapng")).unwrap();
-        let cap = scope_file::pcapng::read(&cap).unwrap();
-        assert_eq!(cap.meta.unwrap().speed_mbps, Some(10), "{kind}");
-        assert_eq!(cap.table.as_ref(), Some(&bytes), "{kind}");
-        let log = env.card_log();
-        let want = [
-            "supported".into(),
-            "current".into(),
-            format!("set {}", fixed(10)),
-        ];
-        assert_eq!(log[..3], want, "{kind}");
-        assert_eq!(env.card(), AUTO, "{kind}");
-    }
+    let (env, own) = with_table(&bytes);
+    fs::write(env.cap0("card"), AUTO).unwrap();
+    let _server = env.serve("cap0=idle");
+    let r = capture_with(&env, &["--table", &own]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let source = fetched(&env);
+    assert_eq!(source.meta.speed_mbps, Some(10));
+    assert_eq!(source.table_bytes, Some(bytes));
+    let set = format!("set {}", fixed(10));
+    assert_eq!(env.card_log()[..3], ["supported", "current", &set]);
+    assert_eq!(env.card(), AUTO);
 }
 
+/// The table is judged before the agent is asked: none runs here, and nothing is written.
 #[test]
 fn a_table_that_no_capture_can_run_with_starts_nothing() {
     for (bytes, why) in [
-        (b"junk".to_vec(), "not a configuration table"),
-        (table_of(0), "no link speed"),
+        (b"junk".to_vec(), "own.bin: not a configuration table"),
+        (table_of(0), "own.bin: the table has no link speed"),
         (
             table_of(1000),
             "This table is for 1000 Mb/s. Capture supports 10 and 100 Mb/s.",
         ),
     ] {
-        let (env, [own, host]) = with_tables(&bytes);
-        // the own table is judged before the agent is asked: none runs yet
+        let (env, own) = with_table(&bytes);
         let r = capture_with(&env, &["--table", &own]);
         assert_eq!(r.code, Some(1), "{}", r.stderr);
         assert!(r.stderr.contains(why), "{}", r.stderr);
-
-        let _server = env.serve("cap0=idle");
-        let r = capture_with(&env, &["--host-table", &host]);
-        assert_eq!(r.code, Some(1), "{}", r.stderr);
-        assert!(r.stderr.contains(why), "{}", r.stderr);
-        assert!(!r.stderr.contains("; stopping after") && !r.stderr.contains("Ctrl-C stops"));
-        assert!(env.host_files().is_empty(), "{:?}", env.host_files());
-        assert_eq!(env.card_log(), ["supported"]);
+        assert!(env.outputs().is_empty(), "{:?}", env.outputs());
     }
 }
 
@@ -371,14 +355,17 @@ fn a_port_failure_is_printed_once() {
     let mut cmd = capture(&env, &env.unix());
     cmd.args(["--seconds", "3"]);
     let r = Job::spawn(cmd).end();
-    assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let failures = r.stderr.lines().filter(|l| l.starts_with("agent: "));
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    let failures = r
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("agent: port cap0"));
     assert_eq!(failures.count(), 1, "{}", r.stderr);
     assert!(r.stdout.contains(": 10 frames"), "{}", r.stdout);
 }
 
-/// What the end says of a port that failed before is printed when it says more: here where the frames
-/// are that the file misses.
+/// The recording comes home as it is, with a block that nobody can read: the port is named once while the
+/// capture runs, and at the end its unknown drops are the reason of the status.
 #[test]
 fn a_recorders_file_that_stays_on_the_agent_is_named() {
     let env = CaptureEnv::new();
@@ -389,28 +376,32 @@ fn a_recorders_file_that_stays_on_the_agent_is_named() {
     job.until(first);
     job.ctrl_c();
     let r = job.end();
-    assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let failure = |l: &&str| l.starts_with(first);
-    let failures: Vec<&str> = r.stderr.lines().filter(failure).collect();
-    assert_eq!(failures.len(), 2, "{}", r.stderr);
-    assert!(failures[1].contains("-A.pcapng"), "{}", r.stderr);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    let failures = r.stderr.lines().filter(|l| l.starts_with(first));
+    assert_eq!(failures.count(), 1, "{}", r.stderr);
+    let last = r.stderr.lines().last().unwrap();
+    assert!(
+        last.ends_with(": the drops of port cap0 are unknown"),
+        "{last}"
+    );
+    assert!(r.stdout.contains(": 100 frames"), "{}", r.stdout);
+    assert!(env.host_files().is_empty(), "{:?}", env.host_files());
 }
 
 /// A capture that was over before its failure was asked for names every port that failed, not only
 /// those that failed at the stop.
 #[test]
 fn a_port_that_failed_unseen_is_named_at_the_end() {
-    let ended = "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"file\":\"x.scope.pcapng\",\
+    let ended = "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"capture\":\"x\",\
                  \"end_system\":\"es-1\",\"frames\":{\"cap0\":3},\"drops\":{\"cap0\":null},\
-                 \"size\":3,\"failed\":{\"cap0\":\"the recorder stopped: gone\"}}],\
-                 \"reservations\":[]}\n";
-    let gone = "{\"ev\":\"error\",\"cmd\":\"fetch\",\"msg\":\"x.scope.pcapng: no such file\"}\n";
-    let (_, _, r) = scripted(&[("status", ended), ("fetch", gone)]);
+                 \"recordings\":[],\"failed\":{\"cap0\":\"the recorder stopped: gone\"}}],\
+                 \"reservations\":[],\"max_capture_mb\":2000}\n";
+    let (_, _, r) = scripted(&[("status", ended)]);
     let said = "agent: port cap0: the recorder stopped: gone";
     assert!(r.stderr.lines().any(|l| l == said), "{}", r.stderr);
 }
 
-/// The channels (network and port) and the End System in the file of a capture with `args` and
+/// The channels (network and port) and the End System in the files of a capture with `args` and
 /// `--seconds 0`, through an agent with two End Systems; or why it was refused.
 fn channels_of(args: &[&str]) -> Result<(String, String), String> {
     let env = CaptureEnv::with_two_end_systems();
@@ -429,13 +420,15 @@ fn channels_of(args: &[&str]) -> Result<(String, String), String> {
         assert!(env.host_files().is_empty(), "{:?}", env.host_files());
         return Err(r.stderr);
     }
-    let cap = scope_file::pcapng::read(&fs::read(&out).unwrap()).unwrap();
-    let channels: Vec<String> = cap
+    let one = ["out-A.pcapng", "out-B.pcapng"].map(|name| env.path(name));
+    let one = one.into_iter().find(|path| path.exists()).unwrap();
+    let source = scope_file::read(&one).unwrap();
+    let channels: Vec<String> = source
         .channels
         .iter()
         .map(|c| format!("{:?} {}", c.net.unwrap(), c.iface))
         .collect();
-    Ok((channels.join(", "), cap.meta.unwrap().board.unwrap()))
+    Ok((channels.join(", "), source.meta.board.unwrap()))
 }
 
 #[test]
@@ -522,7 +515,7 @@ fn stamps_is_an_unknown_option() {
 fn capture_needs_an_address_and_exactly_one_table() {
     let env = CaptureEnv::new();
     let unix = env.unix();
-    let table = ["--host-table", "/t.bin"];
+    let table = ["--table", "t.bin"];
     let host = ["--host", &unix];
     let with = |parts: &[&[&str]]| usage_error(&env, &parts.concat());
 
@@ -542,12 +535,19 @@ fn capture_needs_an_address_and_exactly_one_table() {
         &["--board", "es-1"],
         &["--lb-a", "1000"],
         &["--lb-b", "1000"],
+        &["--host-table", "/t.bin"],
+        &["--newest-host-table"],
     ] {
         let err = with(&[&table, &host, gone]);
-        assert!(err.contains("unexpected argument"), "{err}");
+        let unknown = format!("unexpected argument '{}'", gone[0]);
+        assert!(err.contains(&unknown), "{err}");
     }
-    assert!(with(&[&host]).contains("--table"));
-    let both = with(&[&host, &table, &["--newest-host-table"]]);
+    let none = with(&[&host]);
+    assert!(
+        none.contains("--table") && none.contains("--speed"),
+        "{none}"
+    );
+    let both = with(&[&host, &table, &["--speed", "100"]]);
     assert!(both.contains("cannot be used with"), "{both}");
     let channel = with(&[&host, &table, &["--channel", "C"]]);
     assert!(channel.contains("A, B"), "{channel}");
@@ -565,7 +565,7 @@ fn capture_refuses_an_existing_output() {
 }
 
 /// An agent of the test on the socket of an env, for one connection. Its capture is called
-/// `x.scope.pcapng`.
+/// `x`; it has a small recording of `cap0` and the note.
 struct Scripted {
     cmds: Arc<Mutex<Vec<String>>>,
     /// Set by the test: an answer with [`LATER`] goes out.
@@ -576,30 +576,66 @@ struct Scripted {
 const CLOSE: &str = "close";
 /// Before an answer that waits for [`Scripted::go_on`].
 const LATER: &str = "later";
-const HELLO: &str = "{\"ev\":\"hello\",\"version\":\"0.1.0\",\"proto\":4}\n";
+const HELLO: &str = "{\"ev\":\"hello\",\"version\":\"0.1.0\",\"proto\":6}\n";
 const PORTS: &str = "{\"ev\":\"ports\",\"ports\":[{\"name\":\"cap0\",\
     \"end_system\":\"es-1\",\"network\":\"A\",\
     \"link\":false}]}\n";
 const RESERVED: &str = "{\"ev\":\"reserved\",\"id\":\"a-1\"}\n";
 const RELEASED: &str = "{\"ev\":\"released\",\"id\":\"a-1\"}\n";
-const STARTED: &str = "{\"ev\":\"started\",\"file\":\"x.scope.pcapng\"}\n";
+const STARTED: &str = "{\"ev\":\"started\",\"capture\":\"x\"}\n";
 /// The refusal of a `start`.
 const REFUSED_START: &str = "{\"ev\":\"error\",\"cmd\":\"start\",\"msg\":\"no\"}\n";
-const RUNNING: &str = "{\"ev\":\"status\",\"captures\":[{\"file\":\"x.scope.pcapng\",\
+const RUNNING: &str = "{\"ev\":\"status\",\"captures\":[{\"capture\":\"x\",\
     \"end_system\":\"es-1\",\"ports\":[\"cap0\"],\"elapsed_ms\":1,\"frames\":{\"cap0\":1},\
-    \"bytes\":1,\"errors\":[]}],\"last\":[],\"reservations\":[]}\n";
-const DONE: &str = "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"file\":\"x.scope.pcapng\",\
-    \"end_system\":\"es-1\",\"frames\":{\"cap0\":7},\"drops\":{\"cap0\":0},\"size\":3}],\
-    \"reservations\":[]}\n";
-const STOPPED: &str = "{\"ev\":\"stopped\",\"file\":\"x.scope.pcapng\",\
-    \"frames\":{\"cap0\":7},\"drops\":{\"cap0\":0},\"size\":3}\n";
-const ABC: &str = "{\"ev\":\"data\",\"size\":3}\nabc{\"ev\":\"done\",\"sha256\":\
-    \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}\n";
-const DELETED: &str = "{\"ev\":\"deleted\",\"file\":\"x.scope.pcapng\"}\n";
+    \"size\":1,\"max_mb\":2000,\"errors\":[]}],\"last\":[],\"reservations\":[],\"max_capture_mb\":2000}\n";
+const DONE: &str = "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"capture\":\"x\",\
+    \"end_system\":\"es-1\",\"frames\":{\"cap0\":3},\"drops\":{\"cap0\":0},\
+    \"recordings\":[{\"name\":\"x-A.pcapng\",\"size\":3}]}],\"reservations\":[],\"max_capture_mb\":2000}\n";
+const STOPPED: &str = "{\"ev\":\"stopped\",\"capture\":\"x\",\"end_system\":\"es-1\",\
+    \"frames\":{\"cap0\":3},\"drops\":{\"cap0\":0},\
+    \"recordings\":[{\"name\":\"x-A.pcapng\",\"size\":3}]}\n";
+/// The answer to a `fetch` with the file asked for.
+const FILE: &str = "file";
+const DELETED: &str = "{\"ev\":\"deleted\",\"file\":\"x\"}\n";
+/// The refusal of a `fetch` of the note and of the recording: they are not there.
+const NO_NOTE: &str =
+    "{\"ev\":\"error\",\"cmd\":\"fetch\",\"msg\":\"x.capture.json: no such file\"}\n";
+const NO_RECORDING: &str =
+    "{\"ev\":\"error\",\"cmd\":\"fetch\",\"msg\":\"x-A.pcapng: no such file\"}\n";
+/// 10 of 100000 bytes, then nothing more.
+const STALLED: &str = "{\"ev\":\"data\",\"size\":100000}\n0123456789";
+
+/// The commands of a capture in no reservation, from its `release` on: the note and the recording,
+/// and both deleted.
+const WAY_HOME: [&str; 5] = ["release", "fetch", "fetch", "delete", "delete"];
+
+/// The file `name` of the capture `x`, in the answer to its `fetch`.
+fn file_of_x(name: &str) -> Vec<u8> {
+    data_of(&match name {
+        "x.capture.json" => note(&[(Net::A, "cap0")]),
+        name if name.starts_with("x-A.pcapng") => recording("cap0", 3),
+        name => panic!("a fetch of {name}"),
+    })
+}
+
+/// The answer to a `fetch` with `bytes`.
+fn data_of(bytes: &[u8]) -> Vec<u8> {
+    let sum = Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            write!(s, "{b:02x}").unwrap();
+            s
+        });
+    let mut answer = format!("{{\"ev\":\"data\",\"size\":{}}}\n", bytes.len()).into_bytes();
+    answer.extend(bytes);
+    answer.extend(format!("{{\"ev\":\"done\",\"sha256\":\"{sum}\"}}\n").into_bytes());
+    answer
+}
 
 impl Scripted {
     /// Answers each command with the next of its `answers` (the last one again when there are no
-    /// more); `hello`, `list`, `reserve`, `release` and `start` have an answer of their own.
+    /// more); without one, those of a capture that ends well: a `fetch` gives the [`FILE`], and there
+    /// are no `files`.
     fn serve(env: &CaptureEnv, answers: &[(&'static str, &'static str)]) -> Self {
         let mut script: HashMap<&str, Vec<&str>> = HashMap::new();
         for &(cmd, answer) in answers {
@@ -610,6 +646,10 @@ impl Scripted {
         script.entry("reserve").or_insert(vec![RESERVED]);
         script.entry("release").or_insert(vec![RELEASED]);
         script.entry("start").or_insert(vec![STARTED]);
+        script.entry("fetch").or_insert(vec![FILE]);
+        script.entry("delete").or_insert(vec![DELETED]);
+        let none = "{\"ev\":\"files\",\"files\":[]}\n";
+        script.entry("files").or_insert(vec![none]);
         let listener = UnixListener::bind(env.path("agent.sock")).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let cmds = Arc::clone(&seen);
@@ -639,7 +679,12 @@ impl Scripted {
                     }
                     answer
                 });
-                if stream.write_all(answer.as_bytes()).is_err() || closes {
+                let answer = if answer == FILE {
+                    file_of_x(line["file"].as_str().unwrap())
+                } else {
+                    answer.as_bytes().to_vec()
+                };
+                if stream.write_all(&answer).is_err() || closes {
                     let _ = stream.shutdown(Shutdown::Both);
                     return;
                 }
@@ -684,26 +729,15 @@ fn scripted_in(
 
 #[test]
 fn a_stop_refused_as_none_runs_is_followed_by_a_status() {
-    let (env, cmds, r) = scripted(&[
-        ("status", RUNNING),
-        (
-            "stop",
-            "{\"ev\":\"error\",\"cmd\":\"stop\",\"msg\":\"no capture runs\"}\n",
-        ),
-        ("status", DONE),
-        ("fetch", ABC),
-        ("delete", DELETED),
-    ]);
+    let refused = "{\"ev\":\"error\",\"cmd\":\"stop\",\"msg\":\"no capture runs\"}\n";
+    let (env, cmds, r) = scripted(&[("status", RUNNING), ("stop", refused), ("status", DONE)]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    assert_eq!(
-        cmds,
-        [
-            "hello", "list", "reserve", "start", "status", "stop", "status", "release", "fetch",
-            "delete"
-        ]
-    );
-    assert!(r.stdout.contains("7 frames, 3 bytes"), "{}", r.stdout);
-    assert_eq!(fs::read(env.path("out.scope.pcapng")).unwrap(), b"abc");
+    let begin = [
+        "hello", "list", "reserve", "start", "status", "stop", "status",
+    ];
+    assert_eq!(cmds, [&begin[..], &WAY_HOME].concat());
+    assert!(r.stdout.contains("out-A.pcapng: 3 frames"), "{}", r.stdout);
+    assert_eq!(fetched_frames(&env), 3);
 }
 
 /// A `delete` that another client has made needless is no failure; any other refusal is told.
@@ -713,86 +747,90 @@ fn the_agents_copy_may_be_another_clients_to_delete() {
         let (_, cmds, r) = scripted(&[
             ("status", RUNNING),
             ("stop", STOPPED),
-            ("fetch", ABC),
             ("delete", answer),
+            ("delete", DELETED),
         ]);
         assert_eq!(r.code, Some(0), "{}", r.stderr);
         assert_eq!(cmds.last().unwrap(), "delete");
         r.stderr.contains("warning")
     };
     assert!(!delete(
-        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x.scope.pcapng: no such file\"}\n"
+        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x-A.pcapng: no such file\"}\n"
     ));
     assert!(!delete(
-        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x.scope.pcapng is in use (a fetch)\"}\n"
+        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x-A.pcapng is in use (a fetch)\"}\n"
     ));
     assert!(delete(
-        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x.scope.pcapng: Permission denied\"}\n"
+        "{\"ev\":\"error\",\"cmd\":\"delete\",\"msg\":\"x-A.pcapng: Permission denied\"}\n"
     ));
 }
 
+/// Nothing of it comes, and the table stays here.
 #[test]
 fn a_file_that_another_client_took_is_named_as_gone() {
     let (env, cmds, r) = scripted(&[
         ("status", DONE),
-        (
-            "fetch",
-            "{\"ev\":\"error\",\"cmd\":\"fetch\",\"msg\":\"x.scope.pcapng: no such file\"}\n",
-        ),
+        ("fetch", NO_NOTE),
+        ("fetch", NO_RECORDING),
     ]);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
-    assert!(!cmds.contains(&"stop".to_owned()), "{cmds:?}");
-    assert!(
-        r.stderr
-            .contains("no longer on the agent (another client fetched it)"),
-        "{}",
-        r.stderr
-    );
-    assert!(!r.stderr.contains("stays on"), "{}", r.stderr);
-    assert!(!env.path("out.scope.pcapng.part").exists());
+    for not_sent in ["stop", "delete"] {
+        assert!(!cmds.contains(&not_sent.to_owned()), "{cmds:?}");
+    }
+    let gone = "no longer on the agent (another client fetched it)";
+    assert!(r.stderr.contains(gone), "{}", r.stderr);
+    assert!(!r.stderr.contains("stay on"), "{}", r.stderr);
+    assert_eq!(env.outputs(), ["out.table.bin"]);
 }
 
-/// Cut inside the payload or inside a line: the connection is lost, and the agent keeps its copy.
+/// Cut inside the payload or inside a line: the connection is lost, and the agent keeps its copy. The
+/// note that was here already is removed, the table stays.
 #[test]
 fn a_connection_lost_in_the_fetch_keeps_the_agents_copy() {
     for answer in ["{\"ev\":\"data\",\"size\":3}\naclose", "{\"ev\":\"daclose"] {
-        let (env, cmds, r) = scripted(&[("status", RUNNING), ("stop", STOPPED), ("fetch", answer)]);
+        let (env, cmds, r) = scripted(&[
+            ("status", RUNNING),
+            ("stop", STOPPED),
+            ("fetch", FILE),
+            ("fetch", answer),
+        ]);
         assert_eq!(r.code, Some(1), "{}", r.stderr);
         assert_eq!(cmds.last().unwrap(), "fetch");
         let last = r.stderr.lines().last().unwrap();
         let want = format!(
-            "softes664-scope capture: connection closed: {}; x.scope.pcapng stays on the agent",
+            "softes664-scope capture: connection closed: {}; the files of x stay on the agent",
             env.unix()
         );
         assert_eq!(last, want);
-        for file in ["out.scope.pcapng", "out.scope.pcapng.part"] {
-            assert!(!env.path(file).exists(), "{file}");
-        }
+        assert_eq!(env.outputs(), ["out.table.bin"]);
     }
 }
 
-/// The agent's message says the file was set aside; it is no longer a capture file, so it is not
-/// fetched.
+/// The result says that no port has a recording, and why: nothing is asked for.
 #[test]
-fn a_failed_capture_is_not_fetched() {
-    let (_, cmds, r) = scripted(&[
-        ("status", RUNNING),
-        (
-            "stop",
-            "{\"ev\":\"error\",\"cmd\":\"stop\",\"msg\":\"finishing x.scope.pcapng: disk\"}\n",
-        ),
-        (
-            "status",
-            "{\"ev\":\"status\",\"captures\":[],\"last\":[{\"file\":\"x.scope.pcapng\",\
-             \"end_system\":\"es-1\",\
-             \"error\":\"finishing x.scope.pcapng: disk; kept as x.scope.pcapng.failed\"}],\
-             \"reservations\":[]}\n",
-        ),
-    ]);
+fn a_capture_without_a_recording_is_not_fetched() {
+    let nothing = "{\"ev\":\"stopped\",\"capture\":\"x\",\"end_system\":\"es-1\",\
+                   \"frames\":{\"cap0\":0},\"drops\":{\"cap0\":0},\"recordings\":[],\
+                   \"missing\":{\"cap0\":\"it was empty\"}}\n";
+    let (env, cmds, r) = scripted(&[("status", RUNNING), ("stop", nothing)]);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
-    assert!(r.stderr.contains("x.scope.pcapng.failed"), "{}", r.stderr);
-    assert!(!r.stderr.contains("stays on"), "{}", r.stderr);
-    assert_eq!(cmds[cmds.len() - 2..], ["status", "release"]);
+    let last = r.stderr.lines().last().unwrap();
+    let why = ": port cap0 has no recording: it was empty";
+    assert!(last.ends_with(why), "{last}");
+    assert_eq!(env.outputs(), ["out.table.bin"]);
+    assert!(!cmds.contains(&"delete".to_owned()), "{cmds:?}");
+}
+
+/// A start that failed says which card was not put back, behind why it failed.
+#[test]
+fn a_card_left_by_a_failed_start_is_named() {
+    let refused = "{\"ev\":\"error\",\"cmd\":\"start\",\"msg\":\"port cap0: no\",\
+                   \"port\":\"cap0\",\"cards\":\"port cap0: not switched off again: gone\"}\n";
+    let (_, _, r) = scripted(&[("start", refused)]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    let last = r.stderr.lines().last().unwrap();
+    let why = "port cap0: no; port cap0: not switched off again: gone";
+    assert!(last.ends_with(why), "{last}");
 }
 
 /// The second signal during the fetch: the partial file is removed, the agent's copy kept.
@@ -814,12 +852,7 @@ fn second_signal_aborts(first: libc::c_int, pause: Duration, second: libc::c_int
     let env = CaptureEnv::new();
     let agent = Scripted::serve(
         &env,
-        &[
-            ("status", RUNNING),
-            ("stop", STOPPED),
-            // 10 of 100000 bytes, then nothing more.
-            ("fetch", "{\"ev\":\"data\",\"size\":100000}\n0123456789"),
-        ],
+        &[("status", RUNNING), ("stop", STOPPED), ("fetch", STALLED)],
     );
     let mut cmd = capture(&env, &env.unix());
     start_with(&mut cmd, &ENDING, libc::SIG_DFL);
@@ -833,12 +866,11 @@ fn second_signal_aborts(first: libc::c_int, pause: Duration, second: libc::c_int
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(
         r.stderr
-            .contains("aborted; x.scope.pcapng stays on the agent"),
+            .contains("aborted; the files of x stay on the agent"),
         "{}",
         r.stderr
     );
-    assert!(!env.path("out.scope.pcapng").exists());
-    assert!(!env.path("out.scope.pcapng.part").exists());
+    assert_eq!(env.outputs(), ["out.table.bin"]);
     assert_eq!(agent.cmds().last().unwrap(), "fetch");
 }
 

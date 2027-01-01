@@ -9,31 +9,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
-use super::machine::{Asked, Channel, EndSystem, Line, Tone};
+use super::machine::{Asked, Channel, EndSystem, Line, Refused, Tone};
 use super::own::{Found, Own, Taken};
 use super::steady::Steady;
 use super::*;
 use crate::agent::test_bins;
 use crate::remote::address::Address;
-use crate::remote::client::{self, CaptureTable, Request};
+use crate::remote::client::{self, CaptureTable, Place};
 use crate::remote::proto::{
-    self, Event, FileInfo, Finished, Network, Outcome, PortInfo, RefusedPort, Running, Start,
-    TableInfo, Totals,
+    self, Event, FileInfo, Finished, Network, PortInfo, RefusedPort, Running, Start,
 };
 use crate::test_data::table_of;
 
 mod chooser;
+mod commands;
 mod count;
 mod dialog;
 mod live;
 mod machine;
-mod origin;
+mod max_size;
 mod own;
 mod refused;
 mod stalled;
 pub(in crate::gui) mod states;
-mod table_list;
-mod table_search;
 mod words;
 mod worker;
 
@@ -44,7 +42,9 @@ fn data(name: &str) -> PathBuf {
 }
 
 const ADDRESS: &str = "unix:///run/agent.sock";
-const FILE: &str = "20261211T101500Z-es-1.scope.pcapng";
+const CAPTURE: &str = "20261211T101500Z-es-1";
+/// Its recording of channel A.
+const RECORDING: &str = "20261211T101500Z-es-1-A.pcapng";
 
 fn port(name: &str, end_system: &str, net: Network, link: bool) -> PortInfo {
     PortInfo {
@@ -64,18 +64,6 @@ fn ports() -> Vec<PortInfo> {
     ]
 }
 
-fn table_info(path: &str, mtime: i64) -> TableInfo {
-    TableInfo {
-        path: path.into(),
-        size: 10,
-        mtime,
-    }
-}
-
-fn tables() -> Vec<TableInfo> {
-    vec![table_info("/w/new.bin", 9), table_info("/w/old.bin", 1)]
-}
-
 /// A dialog that connects to [`ADDRESS`].
 fn connecting() -> Machine {
     let mut m = Machine::new(Ok(PathBuf::from("/out")));
@@ -88,8 +76,8 @@ fn connecting() -> Machine {
 fn answer(m: &mut Machine, found: Found) {
     m.on(Report::Connected {
         ports: ports(),
-        tables: tables(),
         taken: Vec::new(),
+        max_capture_mb: 2000,
         found,
     });
 }
@@ -97,6 +85,11 @@ fn answer(m: &mut Machine, found: Found) {
 /// No own capture was found.
 fn nothing() -> Found {
     Found::Nothing(Vec::new())
+}
+
+/// Where the files of the captures without a session go.
+fn place() -> Place {
+    Place::under("/out".into())
 }
 
 /// The own capture `running` was found, in the reservation `r-1`.
@@ -109,9 +102,10 @@ fn found_at(running: Running, heard: Steady) -> Found {
     let id = "r-1".into();
     Found::Running {
         id,
-        running,
+        running: Box::new(running),
         heard,
         stopping: false,
+        place: place(),
     }
 }
 
@@ -133,52 +127,65 @@ fn good_table(mbps: u32) -> Box<CaptureTable> {
     Box::new(CaptureTable::decode(table_of(mbps)).unwrap())
 }
 
-/// `es-1` with both channels and a table of the machine, read: ready to start.
+/// `es-1` with both channels and a table: ready to start.
 fn ready() -> Machine {
     let mut m = connected();
     m.choose_end_system("es-1");
-    choose_table(&mut m, "/w/new.bin", Ok(good_table(100)));
+    choose_table(&mut m, "new.bin", Ok(good_table(100)));
     m
 }
 
-/// Chooses the table at `path` of the capture machine, whose reading gives `read`.
-fn choose_table(m: &mut Machine, path: &str, read: Result<Box<CaptureTable>, Vec<Line>>) {
-    let path = path.to_owned();
-    assert_eq!(m.choose_table(&path), Job::Table { path: path.clone() });
-    m.on(Report::Table { path, read });
+thread_local! {
+    /// The folder of the tables that a test chooses, for as long as its thread runs.
+    static TABLES: tempfile::TempDir = tempfile::tempdir().unwrap();
 }
 
-/// The capture [`FILE`] of `es-1` after `elapsed_ms`, with `frames` on each of its ports.
+/// Chooses the table file `name`, whose reading gave `read`; a good one is there for the Start, too.
+fn choose_table(m: &mut Machine, name: &str, read: Result<Box<CaptureTable>, Vec<Line>>) {
+    let path = TABLES.with(|dir| dir.path().join(name));
+    if let Ok(table) = &read {
+        fs::write(&path, table.bytes()).unwrap();
+    }
+    m.set_table(ChosenTable { path, read });
+}
+
+/// The capture [`CAPTURE`] of `es-1` after `elapsed_ms`, with `frames` on each of its ports.
 fn running(elapsed_ms: u64, frames: u64, errors: &[&str]) -> Running {
     Running {
-        file: FILE.into(),
+        capture: CAPTURE.into(),
         end_system: "es-1".into(),
         ports: vec!["eth1".into(), "eth2".into()],
         elapsed_ms,
-        frames: [("eth1".to_owned(), frames), ("eth2".to_owned(), frames)].into(),
-        bytes: frames * 100,
+        frames: ["eth1", "eth2"]
+            .map(|p| (p.to_owned(), Some(frames)))
+            .into(),
+        size: frames * 100,
+        max_mb: 2000,
         errors: errors.iter().map(|e| (*e).to_owned()).collect(),
     }
 }
 
-/// A finished capture with `frames` of `eth1`, and the ports that failed, each with its cause.
-fn totals(frames: u64, failed: &[(&str, &str)]) -> Totals {
-    let failed = failed.iter();
-    Totals {
-        frames: [("eth1".to_owned(), frames)].into(),
-        failed: failed
-            .map(|&(p, why)| (p.to_owned(), why.to_owned()))
+/// A capture that ended with `frames` of `eth1`, and the ports that failed, each with its cause; their
+/// drops are not known.
+fn finished(frames: u64, failed: &[(&str, &str)]) -> Box<Finished> {
+    let why = |&(p, why): &(&str, &str)| (p.to_owned(), why.to_owned());
+    Box::new(Finished {
+        frames: [("eth1".to_owned(), Some(frames))].into(),
+        drops: failed
+            .iter()
+            .map(|(p, _)| ((*p).to_owned(), None))
             .collect(),
-        ..Totals::default()
-    }
+        failed: failed.iter().map(why).collect(),
+        ..Finished::default()
+    })
 }
 
-/// [`totals`] whose ports `at_stop` failed only at the stop.
-fn totals_at_stop(frames: u64, failed: &[(&str, &str)], at_stop: &[&str]) -> Totals {
-    Totals {
+/// [`finished`] whose ports `at_stop` failed only at the stop.
+fn failed_at_stop(frames: u64, failed: &[(&str, &str)], at_stop: &[&str]) -> Box<Finished> {
+    Box::new(Finished {
         failed_at_stop: at_stop.iter().map(|&p| p.to_owned()).collect(),
-        ..totals(frames, failed)
-    }
+        ..*finished(frames, failed)
+    })
 }
 
 /// The own capture that a former run of the viewer started, taken up.
@@ -214,8 +221,11 @@ fn port_gone(port: &str) -> Report {
 
 fn port_refused(port: &str, gone: bool, why: String) -> Report {
     let port = port.to_owned();
-    let refused = RefusedPort { port, gone };
-    Report::PortRefused { refused, why }
+    Report::PortRefused(Refused {
+        port: RefusedPort { port, gone },
+        why,
+        cards: Vec::new(),
+    })
 }
 
 /// The agent has reserved `es-1` as `id`.
@@ -228,9 +238,10 @@ fn reserved_at(id: &str, heard: Steady) -> Report {
     let own = Own {
         id: id.into(),
         end_system: "es-1".into(),
-        file: None,
+        capture: None,
     };
-    Report::Reserved { own, heard }
+    let place = place();
+    Report::Reserved { own, heard, place }
 }
 
 /// How an agent refuses a `reserve` with a field that it does not know, as one of an older version
@@ -265,8 +276,10 @@ fn told(m: &Machine) -> Vec<String> {
         .collect()
 }
 
-/// The agent has started the capture [`FILE`] in the reservation `r-1`.
+/// The agent has started the capture [`CAPTURE`] in the reservation `r-1`.
 fn begun(m: &mut Machine) {
     m.on(reserved("r-1"));
-    m.on(Report::Started { file: FILE.into() });
+    m.on(Report::Started {
+        capture: CAPTURE.into(),
+    });
 }

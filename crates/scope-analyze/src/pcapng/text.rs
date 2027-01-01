@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The texts the capture agent writes into a capture: its name and version (TOR-TXCAP-103), the
-//! set-up line of the capture (TOR-TXCAP-105) and the marks and totals of the link losses
-//! (TOR-TXCAP-108). Each is one line of ASCII, compared byte for byte and as a whole.
-
-use std::ops::RangeInclusive;
+//! set-up line of the capture (TOR-TXCAP-105), the marks and totals of the link losses
+//! (TOR-TXCAP-108) and the readings of the card clock (TOR-TXCAP-116). Each is one line of ASCII,
+//! compared byte for byte and as a whole.
 
 use super::PcapngErrorKind;
 use super::options::SHB_USERAPPL;
+use crate::result::codes::Code;
 
 /// What the writer of a capture calls itself, up to its version (TOR-TXCAP-103).
 const AGENT: &[u8] = b"softes664-capture-agent ";
@@ -32,6 +32,13 @@ const SHA256_LEN: usize = 64;
 
 /// The marker of a mark and of the totals (TOR-TXCAP-108).
 const LINK_MARKER: &str = "softes664-link/1";
+
+/// The marker of a reading of the card clock (TOR-TXCAP-116).
+const CLOCK_MARKER: &str = "softes664-clock/1";
+/// The most a reading may take of the time of the host, ns (TOR-TXCAP-116).
+const MOST_READING_NS: i64 = 10_000;
+/// The hex digits of each group of a boot (TOR-TXCAP-116).
+const BOOT_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
 
 /// The set-up a capture was taken with, as the capture agent wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,11 +68,25 @@ pub(super) struct Totals {
     pub(super) damaged: u32,
 }
 
+/// What a clock block says of the host.
+pub(super) struct ClockLine<'a> {
+    /// The time of the host clock before the card clock was read, ns.
+    pub(super) before_ns: i64,
+    /// The time of the host clock after it, ns.
+    pub(super) after_ns: i64,
+    /// The link was up.
+    pub(super) link_up: bool,
+    /// The boot of the host.
+    pub(super) boot: &'a str,
+}
+
 /// A defect of a text.
 pub(super) struct Defect {
     /// Its offset in the text.
     pub(super) at: usize,
     pub(super) kind: PcapngErrorKind,
+    /// Its code in the result file.
+    pub(super) code: Code,
 }
 
 /// The version in the `text` of `shb_userappl`, refused when it is not the capture agent's.
@@ -76,6 +97,7 @@ pub(super) fn agent_version(text: &[u8]) -> Result<&[u8], Defect> {
     version.ok_or(Defect {
         at: 0,
         kind: PcapngErrorKind::OptionValue(SHB_USERAPPL.name),
+        code: Code::Cap028,
     })
 }
 
@@ -83,24 +105,30 @@ pub(super) fn agent_version(text: &[u8]) -> Result<&[u8], Defect> {
 ///
 /// Implements: TOR-TXCAP-105
 pub(super) fn setup(text: &[u8]) -> Result<SetupLine<'_>, Defect> {
-    let mut parts = Parts::new(text);
+    let mut parts = Parts::new(text, Code::Setup001);
     parts.marker(SETUP_MARKER)?;
     let fields = parts.rest();
-    let card = parts.field("card")?.checked(is_card)?;
-    parts.field("mode")?.checked(|v| v == MODE_ADAPTER)?;
+    let card = parts.field("card")?.checked(is_card, Code::Setup002)?;
+    let mode = parts.field("mode")?;
+    mode.checked(|v| v == MODE_ADAPTER, Code::Setup004)?;
     let stamp_acc_ns = parts.field("stamp_acc_ns")?;
-    let stamp_acc_ns = stamp_acc_ns.number(0..=MOST_STAMP_ACC_NS)?;
+    let stamp_acc_ns = stamp_acc_ns.number(MOST_STAMP_ACC_NS, Code::Setup005, Code::Setup007)?;
     let timebase_ppb = parts.field("timebase_ppb")?;
-    let timebase_ppb = timebase_ppb.number(0..=MOST_TIMEBASE_PPB)?;
-    parts.field("evidence")?.checked(is_evidence)?;
-    let agent = parts.field("agent")?.checked(is_version)?;
+    let timebase_ppb = timebase_ppb.number(MOST_TIMEBASE_PPB, Code::Setup006, Code::Setup008)?;
+    let evidence = parts.field("evidence")?;
+    evidence.checked(is_evidence, Code::Setup009)?;
+    // That of the capture is a version, so another text differs from it.
+    let agent = parts.field("agent")?;
+    let agent = agent.checked(is_version, Code::Setup010)?;
     let hash = parts.field("config_sha256")?;
-    hash.checked(|v| v.len() == SHA256_LEN && is_lower_hex(v))?;
+    let is_hash = |v: &[u8]| v.len() == SHA256_LEN && is_lower_hex(v);
+    hash.checked(is_hash, Code::Setup011)?;
     parts.end()?;
     // Every field is ASCII by its form; an error keeps this without a default.
     let fields = str::from_utf8(fields).map_err(|_| Defect {
         at: 0,
         kind: PcapngErrorKind::CommentField(SETUP_MARKER),
+        code: Code::Setup001,
     })?;
     Ok(SetupLine {
         setup: Setup {
@@ -117,9 +145,13 @@ pub(super) fn setup(text: &[u8]) -> Result<SetupLine<'_>, Defect> {
 ///
 /// Implements: TOR-TXCAP-108
 pub(super) fn mark(text: &[u8]) -> Result<u32, Defect> {
-    let mut parts = Parts::new(text);
+    let mut parts = Parts::new(text, Code::Cap049);
     parts.marker(LINK_MARKER)?;
-    let losses = parts.field("losses")?.number(1..=u32::MAX)?;
+    let field = parts.field("losses")?;
+    let losses = field.number(u32::MAX, Code::Cap049, Code::Cap051)?;
+    if losses == 0 {
+        return Err(field.defect(Code::Cap050));
+    }
     parts.end()?;
     Ok(losses)
 }
@@ -128,12 +160,62 @@ pub(super) fn mark(text: &[u8]) -> Result<u32, Defect> {
 ///
 /// Implements: TOR-TXCAP-108
 pub(super) fn totals(text: &[u8]) -> Result<Totals, Defect> {
-    let mut parts = Parts::new(text);
+    let mut parts = Parts::new(text, Code::Cap054);
     parts.marker(LINK_MARKER)?;
-    let losses = parts.field("losses")?.number(0..=u32::MAX)?;
-    let damaged = parts.field("damaged")?.number(0..=u32::MAX)?;
+    let losses = parts.field("losses")?;
+    let losses = losses.number(u32::MAX, Code::Cap054, Code::Cap052)?;
+    let damaged = parts.field("damaged")?;
+    let damaged = damaged.number(u32::MAX, Code::Cap054, Code::Cap053)?;
     parts.end()?;
     Ok(Totals { losses, damaged })
+}
+
+/// Reads the reading `text` of a clock block.
+///
+/// Implements: TOR-TXCAP-116
+pub(super) fn clock(text: &[u8]) -> Result<ClockLine<'_>, Defect> {
+    let mut parts = Parts::new(text, Code::Clock003);
+    parts.marker(CLOCK_MARKER)?;
+    let before = parts.field("before_ns")?;
+    let Some(before_ns) = before.time_ns(Code::Clock004)? else {
+        // Only the time after the reading has a range of its own, which this one is above too.
+        let after = parts
+            .field("after_ns")
+            .and_then(|f| f.time_ns(Code::Clock005));
+        return Err(before.defect(match after {
+            Ok(Some(_)) => Code::Clock006,
+            Ok(None) => Code::Clock008,
+            Err(defect) => defect.code,
+        }));
+    };
+    let after = parts.field("after_ns")?;
+    let after_ns = match after.time_ns(Code::Clock005)? {
+        None => return Err(after.defect(Code::Clock008)),
+        Some(ns) if ns < before_ns => return Err(after.defect(Code::Clock006)),
+        // Neither is negative, so the difference fits.
+        Some(ns) if ns.saturating_sub(before_ns) > MOST_READING_NS => {
+            return Err(after.defect(Code::Clock007));
+        }
+        Some(ns) => ns,
+    };
+    let link = parts.field("link")?;
+    let link = link.checked(|v| matches!(v, b"up" | b"down"), Code::Clock009)?;
+    let boot = parts.field("boot")?;
+    let at = boot.at;
+    let boot = boot.checked(is_boot, Code::Clock010)?;
+    parts.end()?;
+    // The boot is ASCII by its form; an error keeps this without a default.
+    let boot = str::from_utf8(boot).map_err(|_| Defect {
+        at,
+        kind: PcapngErrorKind::CommentField("boot"),
+        code: Code::Clock010,
+    })?;
+    Ok(ClockLine {
+        before_ns,
+        after_ns,
+        link_up: link == b"up",
+        boot,
+    })
 }
 
 /// The parts of a text between its single blanks, taken one by one: a marker, then fields
@@ -142,11 +224,13 @@ struct Parts<'a> {
     text: &'a [u8],
     /// Offset of the next part; past the end of the text when none is left.
     at: usize,
+    /// The code of a text without its parts.
+    form: Code,
 }
 
 impl<'a> Parts<'a> {
-    fn new(text: &'a [u8]) -> Self {
-        Parts { text, at: 0 }
+    fn new(text: &'a [u8], form: Code) -> Self {
+        Parts { text, at: 0, form }
     }
 
     /// The text from the next part on.
@@ -169,7 +253,8 @@ impl<'a> Parts<'a> {
             return Ok(());
         }
         let kind = PcapngErrorKind::CommentField(marker);
-        Err(Defect { at, kind })
+        let code = self.form;
+        Err(Defect { at, kind, code })
     }
 
     /// Takes the next part, which has to be the field `key`.
@@ -183,6 +268,7 @@ impl<'a> Parts<'a> {
             None => Err(Defect {
                 at,
                 kind: PcapngErrorKind::CommentField(key),
+                code: self.form,
             }),
         }
     }
@@ -196,6 +282,7 @@ impl<'a> Parts<'a> {
             // The blank before the next part.
             at: self.at.saturating_sub(1),
             kind: PcapngErrorKind::AfterComment,
+            code: self.form,
         })
     }
 }
@@ -209,46 +296,62 @@ struct Field<'a> {
 }
 
 impl<'a> Field<'a> {
-    fn defect(&self) -> Defect {
+    fn defect(&self, code: Code) -> Defect {
         Defect {
             at: self.at,
             kind: PcapngErrorKind::CommentField(self.key),
+            code,
         }
     }
 
-    /// Its value, refused unless `allowed`.
-    fn checked(self, allowed: impl Fn(&[u8]) -> bool) -> Result<&'a [u8], Defect> {
+    /// Its value, refused with `code` unless `allowed`.
+    fn checked(self, allowed: impl Fn(&[u8]) -> bool, code: Code) -> Result<&'a [u8], Defect> {
         if allowed(self.value) {
             Ok(self.value)
         } else {
-            Err(self.defect())
+            Err(self.defect(code))
         }
     }
 
-    /// Its value as a decimal number, refused outside `range`.
-    fn number(&self, range: RangeInclusive<u32>) -> Result<u32, Defect> {
-        let number = decimal(self.value).filter(|n| range.contains(n));
-        number.ok_or_else(|| self.defect())
+    /// Its value as a decimal number, refused with `form` when it is none and with `above` when it
+    /// is above `most`.
+    fn number(&self, most: u32, form: Code, above: Code) -> Result<u32, Defect> {
+        let number = decimal(self.value).ok_or_else(|| self.defect(form))?;
+        let number = u32::try_from(number).ok().filter(|n| *n <= most);
+        number.ok_or_else(|| self.defect(above))
+    }
+
+    /// Its value as a time in ns, `None` from 2^63 on; refused with `form` when it is no decimal
+    /// number.
+    fn time_ns(&self, form: Code) -> Result<Option<i64>, Defect> {
+        let time = decimal(self.value).ok_or_else(|| self.defect(form))?;
+        Ok(i64::try_from(time).ok())
     }
 }
 
-/// The decimal number `digits`; `None` for anything but digits, for a leading zero (0 is `0`) and
-/// above `u32::MAX`, however many digits there are.
+/// The decimal number `digits`, `u64::MAX` for every one above it, however many digits there are;
+/// `None` for anything but digits and for a leading zero (0 is `0`).
 ///
-/// Implements: TOR-TXCAP-105, TOR-TXCAP-108
-fn decimal(digits: &[u8]) -> Option<u32> {
+/// Implements: TOR-TXCAP-105, TOR-TXCAP-108, TOR-TXCAP-116
+fn decimal(digits: &[u8]) -> Option<u64> {
     if matches!(digits, [] | [b'0', _, ..]) {
         return None;
     }
-    digits.iter().try_fold(0_u32, |number, digit| {
+    digits.iter().try_fold(0_u64, |number, digit| {
         let digit = char::from(*digit).to_digit(10)?;
-        number.checked_mul(10)?.checked_add(digit)
+        Some(number.saturating_mul(10).saturating_add(digit.into()))
     })
 }
 
 /// `text` holds lower case hex digits alone.
 fn is_lower_hex(text: &[u8]) -> bool {
     text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `text` is a boot of the host: groups of hex digits, joined by hyphens.
+fn is_boot(text: &[u8]) -> bool {
+    let groups = || text.split(|b| *b == b'-');
+    groups().map(<[u8]>::len).eq(BOOT_GROUPS) && groups().all(is_lower_hex)
 }
 
 /// `text` is a card: PCI vendor and device id, joined by a colon.

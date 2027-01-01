@@ -6,9 +6,9 @@
 //! A server on the unix socket of its configuration file (`server`): one JSON command per line, one
 //! answer per command. The main thread runs the commands; a start and a stop block it until they
 //! are done, and command lines that arrive meanwhile wait their turn. A capture has per port a guarded
-//! recorder, a reader of its file and one of its stderr, and one file writer; there is one capture per
-//! End System at a time.
+//! recorder, a reader of its file and one of its stderr; there is one capture per End System at a time.
 //! A client may reserve End Systems (`reserve`); a capture started in a reservation ends with it.
+//! A capture that has reached its maximum size is stopped by the agent.
 //! SIGTERM, SIGINT or SIGHUP ends the agent, which finishes the running captures first (the files
 //! are kept) and gives up a start in progress.
 //!
@@ -61,10 +61,13 @@ use self::speed::Cards;
 use crate::remote::proto::{self, Command, Event, PROTO, PortInfo};
 
 /// Longest command line; a longer one is refused and skipped.
-const MAX_LINE: u64 = 64 << 20;
+const MAX_LINE: u64 = 64 << 10;
 
 /// Buffer of a connection and of each port's reader (the client's `CHUNK`).
 const PIPE_BUF: usize = 1 << 16;
+
+/// The time between two looks at the sizes of the running captures when nothing else happens.
+const SIZE_LOOK: Duration = Duration::from_secs(1);
 
 /// To the main thread.
 #[derive(Debug)]
@@ -107,8 +110,6 @@ pub(crate) enum Msg {
         at_ns: i64,
         end: FileEnd,
     },
-    /// The capture file or a pcap cannot be written.
-    WriteFailed { run_id: u64, msg: String },
 }
 
 impl Msg {
@@ -119,7 +120,6 @@ impl Msg {
             Msg::Started { .. }
                 | Msg::ReadFailed { .. }
                 | Msg::PortEnded { .. }
-                | Msg::WriteFailed { .. }
                 | Msg::Heard { .. }
         )
     }
@@ -140,8 +140,8 @@ fn told_to_end(rx: &Receiver<Msg>, step: Duration) -> bool {
 #[derive(Debug)]
 enum Out {
     Event(Event),
-    /// An answer to `fetch` or `table`: `data`, the file's bytes, `done` with their sha256. A
-    /// capture file holds a shared lock until it is sent, so no `delete` takes it meanwhile.
+    /// The answer to `fetch`: `data`, the file's bytes, `done` with their sha256. The
+    /// file holds a shared lock until it is sent, so no `delete` takes it meanwhile.
     Data {
         file: File,
         size: u64,
@@ -194,10 +194,6 @@ impl Config {
 
     fn captures(&self) -> PathBuf {
         self.file.data_dir.join("captures")
-    }
-
-    fn roots(&self) -> Vec<PathBuf> {
-        store::table_roots(&self.file.data_dir, &self.file.table_roots)
     }
 }
 
@@ -308,7 +304,7 @@ struct Agent {
     /// What captures that have ended left to do.
     owed: Vec<Owed>,
     reservations: Reservations,
-    /// The file names of all captures so far: a client may still ask for one whose file is gone.
+    /// The names of all captures so far: a client may still ask for one whose files are gone.
     /// They need not outlive the agent, as every connection ends with it.
     given: HashSet<String>,
     /// Number of the last start (messages of earlier captures are ignored).
@@ -359,7 +355,7 @@ impl Agent {
     }
 
     /// Runs commands until a signal; then finishes the running captures. Without a message it
-    /// waits only until the next holder of a reservation could have been silent for too long.
+    /// waits only until [`Agent::next_look`].
     fn serve(&mut self) {
         loop {
             // A signal goes before the commands that wait.
@@ -367,15 +363,15 @@ impl Agent {
                 elog!("agent: ending at a signal");
                 break;
             }
-            // A stop of a silent holder's capture may have queued a signal.
-            if self.look() {
+            // The stop of a silent holder's capture or of a full one may have queued a signal.
+            if self.look() || self.stop_full() {
                 continue;
             }
             if let Some(msg) = self.pending.pop_front() {
                 self.handle(msg);
                 continue;
             }
-            let next = match self.reservations.next_look() {
+            let next = match self.next_look() {
                 None => self.rx.recv().ok(),
                 Some(at) => match self
                     .rx
@@ -391,6 +387,13 @@ impl Agent {
         }
         self.stop_all();
         self.leave_owed();
+    }
+
+    /// When to look again though no message comes: the next holder of a reservation could have been
+    /// silent for too long, or a running capture could be full. `None` without either.
+    fn next_look(&self) -> Option<Instant> {
+        let sizes = (!self.captures.is_empty()).then(|| Instant::now() + SIZE_LOOK);
+        self.reservations.next_look().into_iter().chain(sizes).min()
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -415,10 +418,7 @@ impl Agent {
                 self.links.remove(&conn);
             }
             Msg::Heard { conn, at } => self.reservations.heard(conn, at, at),
-            news @ (Msg::Started { .. }
-            | Msg::ReadFailed { .. }
-            | Msg::PortEnded { .. }
-            | Msg::WriteFailed { .. }) => {
+            news @ (Msg::Started { .. } | Msg::ReadFailed { .. } | Msg::PortEnded { .. }) => {
                 self.captures.news(news);
             }
             // `serve` ends at a signal.
@@ -438,13 +438,6 @@ impl Agent {
             // Only a `hello` that its reader did not take for one (see `server::is_hello`).
             Command::Hello => Ok(hello()),
             Command::List => Ok(self.list()),
-            Command::Tables => Ok(Event::Tables {
-                tables: store::list_tables(&self.cfg.roots()),
-            }),
-            Command::Table { path } => match store::open_table(&path, &self.cfg.roots()) {
-                Ok((file, size)) => return Out::Data { file, size },
-                Err(e) => Err(e),
-            },
             Command::Start(s) => match self.start(&s) {
                 Ok(started) => Ok(started),
                 Err(e) => {
@@ -453,6 +446,7 @@ impl Agent {
                         cmd: name.into(),
                         msg: e.why,
                         refused: e.refused,
+                        cards: e.cards,
                     });
                 }
             },
@@ -460,18 +454,19 @@ impl Agent {
                 captures: self.captures.running(),
                 last: self.captures.last(),
                 reservations: self.reservations.list(Instant::now()),
+                max_capture_mb: self.cfg.file.max_capture_mb.get(),
                 owed: self.owed.iter().map(Owed::told).collect(),
             }),
-            Command::Stop { file, reservation } => self.stop(&file, reservation.as_deref()),
+            Command::Stop {
+                capture,
+                reservation,
+            } => self.stop(&capture, reservation.as_deref()),
             Command::Fetch { file } => match self.fetch(&file) {
                 Ok(data) => return data,
                 Err(e) => Err(e),
             },
             Command::Files => store::list_files(&self.cfg.captures())
-                .map(|mut files| {
-                    files.retain(|f| self.captures.withheld(&f.name).is_none());
-                    Event::Files { files }
-                })
+                .map(|files| Event::Files { files })
                 .map_err(|e| format!("{}: {e}", self.cfg.captures().display())),
             Command::Delete { file } => self.delete(&file),
             Command::Reserve(r) => self.reserve(conn, r),
@@ -493,19 +488,7 @@ impl Agent {
         }
     }
 
-    /// Refuses `name` when a running capture writes it, or when it is of a capture that was cut and
-    /// could not be set aside.
-    fn may_be_taken(&self, name: &str) -> Result<(), String> {
-        if self.captures.writing(name).is_some() {
-            return Err(format!("{name} is the running capture's file"));
-        }
-        self.captures
-            .withheld(name)
-            .map_or(Ok(()), |why| Err(why.to_owned()))
-    }
-
     fn fetch(&self, name: &str) -> Result<Out, String> {
-        self.may_be_taken(name)?;
         let file = store::open_capture(&self.cfg.captures(), name, false)?;
         let size = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
         Ok(Out::Data { file, size })
@@ -513,7 +496,6 @@ impl Agent {
 
     fn delete(&self, name: &str) -> Result<Event, String> {
         let path = store::capture_path(&self.cfg.captures(), name)?;
-        self.may_be_taken(name)?;
         // Held until the file is gone; refused while a connection still sends it.
         let _lock = store::open_capture(&self.cfg.captures(), name, true)?;
         fs::remove_file(&path).map_err(|e| store::file_error(name, &e))?;

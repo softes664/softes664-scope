@@ -4,10 +4,12 @@
 //! Recordings without a loss: every frame whole, in order, with its stamp, and every frame that is
 //! not in the file counted.
 
+use std::io;
+
 use super::*;
 use crate::output::OutputFile;
 use crate::sha256;
-use crate::sim::{FILTER_ALL, SYSTEM_BEGIN_NS, Trouble};
+use crate::sim::{FILTER_ALL, SYSTEM_BEGIN_NS, SimFile, Trouble};
 use crate::system::Setting;
 use crate::test_util::OS_WITHOUT_VERSION;
 
@@ -82,7 +84,8 @@ fn the_first_two_blocks_are_the_first_write_and_come_after_the_bind() {
         let host = run.host();
         let blocks = walk::walk(host.written()).unwrap();
         let kinds: Vec<u32> = blocks.iter().map(|block| block.kind).collect();
-        assert_eq!(kinds, [0x0A0D_0D0A, 1, 5]);
+        assert_eq!(kinds[..2], [0x0A0D_0D0A, 1]);
+        assert!(kinds[2..].iter().all(|kind| *kind == 5), "{kinds:?}");
         // The write has the first two: the length of a block lies behind its type.
         let two = whole_bytes_of(host.written(), 2);
         assert_eq!(calls[first], Call::Append(two));
@@ -388,23 +391,52 @@ fn mode_host_records_the_stamps_of_the_kernel_and_leaves_the_clock_of_the_card_a
     assert!(!calls.iter().any(|call| of_the_card.contains(call)));
 }
 
+/// The file of the simulation, whose calls take their time, and a real one that gets the same.
+struct Both {
+    simulated: SimFile,
+    real: OutputFile,
+}
+
+impl Output for Both {
+    fn look(&mut self) -> io::Result<()> {
+        self.simulated.look().and_then(|()| self.real.look())
+    }
+    fn create(&mut self) -> io::Result<()> {
+        self.simulated.create().and_then(|()| self.real.create())
+    }
+    fn remove(&mut self) -> io::Result<()> {
+        self.simulated.remove().and_then(|()| self.real.remove())
+    }
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.simulated.append(bytes)?;
+        self.real.append(bytes)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.simulated.sync().and_then(|()| self.real.sync())
+    }
+    fn cut_back(&mut self, bytes: u64) -> io::Result<()> {
+        self.simulated.cut_back(bytes)?;
+        self.real.cut_back(bytes)
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.simulated.close().and_then(|()| self.real.close())
+    }
+}
+
 /// TVP-CAPAG-041 (b): the file of the simulation and a real one get the same bytes.
 ///
 /// Verifies: TOR-CAPAG-005 (holds), TOR-CAPAG-033 (holds)
 #[test]
 fn a_real_file_gets_the_same_capture() {
-    let recording = || {
-        let mut host = Host::new();
-        k1_recording(&mut host);
-        host
-    };
-    let simulated = record(recording());
-    assert_k1(&simulated);
-    let (mut sim, _, _host) = recording().run();
-    let real = with_request(Some(Mode::Adapter), CFG_1, |request| {
-        let end = run(request, &mut sim, &mut OutputFile::new(&request.output));
-        assert_eq!(end, End::Recorded);
-        fs::read(&request.output).unwrap()
+    let mut host = Host::new();
+    k1_recording(&mut host);
+    let (mut sim, simulated, host) = host.run();
+    let (end, real) = with_request(Some(Mode::Adapter), CFG_1, |request| {
+        let real = OutputFile::new(&request.output);
+        let end = run(request, &mut sim, &mut Both { simulated, real });
+        (end, fs::read(&request.output).unwrap())
     });
+    let simulated = Run { end, host };
+    assert_k1(&simulated);
     assert!(real == simulated.host().written(), "the two files differ");
 }

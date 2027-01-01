@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::cases::{CFG_1, REPEATED, malformed};
+use super::cases::{CFG_1, REPEATED, SENDING, SENDING_REPEATED, malformed, malformed_sending};
 use super::*;
 use crate::test_util::{in_time, make_pipe};
 
@@ -157,6 +157,73 @@ fn a_second_line_of_one_card_and_mode_is_refused_by_name() {
             mode: Mode::Adapter,
         })
     );
+}
+
+/// Verifies: TOR-CAPAG-037 (holds)
+#[test]
+fn the_lines_for_sending_are_taken() {
+    let config = decode(SENDING).unwrap();
+    let line = |card: &str, send| SendingLine {
+        card: card.to_owned(),
+        send,
+    };
+    let lines = [
+        line(CARD, Sending::None),
+        line("8086:1533", Sending::LaunchTime),
+    ];
+    assert_eq!(config.sending, lines);
+    assert_eq!(config.lines, []);
+    assert_eq!(config.sending_of(CARD), Some(Sending::None));
+    assert_eq!(config.sending_of("8086:1533"), Some(Sending::LaunchTime));
+    assert_eq!(config.sending_of("8086:150e"), None);
+    let longest = format!("card={CARD} send=none evidence={EVIDENCE_64}\n");
+    assert_eq!(decode(&longest).unwrap().sending, lines[..1]);
+}
+
+/// Wherever they stand, and also for a card and mode without a line for recording.
+///
+/// Verifies: TOR-CAPAG-006 (holds), TOR-CAPAG-037 (holds)
+#[test]
+fn lines_for_sending_change_nothing_of_a_recording() {
+    let alone = decode(CFG_1).unwrap();
+    assert_eq!(alone.sending, []);
+    let (first, rest) = CFG_1.split_at(CFG_1.find('\n').unwrap() + 1);
+    for text in [
+        [CFG_1, SENDING].concat(),
+        [SENDING, CFG_1].concat(),
+        [first, SENDING, rest].concat(),
+    ] {
+        let both = decode(&text).unwrap();
+        assert_eq!(both.lines, alone.lines, "{text:?}");
+        assert_eq!(both.sending.len(), 2, "{text:?}");
+        assert_eq!(both.sha256, crate::sha256::digest(text.as_bytes()));
+        assert_eq!(both.line_of("8086:1533", Mode::Adapter), None);
+    }
+}
+
+/// Verifies: TOR-CAPAG-037 (fails), TOR-CAPAG-006 (fails)
+#[test]
+fn every_malformed_line_for_sending_is_refused_at_its_line() {
+    for (text, word) in malformed_sending() {
+        assert_refused_at(&text, 4, word);
+    }
+}
+
+/// Also when the two say the same.
+///
+/// Verifies: TOR-CAPAG-006 (fails), TOR-CAPAG-037 (fails)
+#[test]
+fn a_second_line_for_sending_of_one_card_is_refused_by_name() {
+    let same = SENDING.split_inclusive('\n').next().unwrap();
+    for second in [SENDING_REPEATED, same] {
+        assert_eq!(
+            decode(&[SENDING, CFG_1, second].concat()),
+            Err(Refusal::ConfigSendingRepeated {
+                line: 6,
+                card: CARD.to_owned(),
+            })
+        );
+    }
 }
 
 /// Verifies: TOR-CAPAG-010 (holds)

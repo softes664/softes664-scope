@@ -13,7 +13,8 @@
 # 4. its clippy.toml has the root clippy.toml's limits (function length, complexity) and clippy's
 #    own limit of 7 parameters;
 # 5. the root Cargo.toml keeps the overflow checks on in its release build;
-# 6. the trace to the requirements, for each requirement built (001 to 034 but 009, which is deleted):
+# 6. the trace to the requirements, for each requirement built (001 to 037 but 009, which is deleted,
+#    and 046):
 #    a function of the program with it in a line `Implements: TOR-CAPAG-nnn, ...` of its doc comment,
 #    and two marks in lines `Verifies: TOR-CAPAG-nnn (holds), TOR-CAPAG-nnn (fails), ...` of tests:
 #    a test in which the requirement is met and the program does what it says, and one in which what
@@ -307,7 +308,7 @@ no_failing_case() {
     cat <<'EOF'
 013 a form of a line that is always written; a file or a text it cannot be made from is 006 and 012
 025 it says itself that it fixes no refusal and no abort; a frame that comes cut is 022
-029 a mark that is written or not; a loss that cannot be placed is 027, a number too large 031
+029 a mark that is written or not; a loss that cannot be placed is 046, a number too large 031
 030 a line that every capture has; a count that cannot be read is 021, a number too large 031
 EOF
 }
@@ -386,7 +387,7 @@ if [ -d "$crate/tests" ]; then
         trace+=$(marks "$file" test)$'\n'
     done <<<"$(cd "$crate" && find tests -name '*.rs' | LC_ALL=C sort)"
 fi
-built=$(printf '%03d ' $(seq 1 8) $(seq 10 34))
+built=$(printf '%03d ' $(seq 1 8) $(seq 10 37) 46)
 unread=$(printf '%s' "$trace" | sed -n "s/^bad \(.*\)$tab\(.*\)\$/\2: \1/p")
 unknown=$(printf '%s' "$trace" | awk -F"$tab" -v built="$built" '
     BEGIN { count = split(built, list, " "); for (i = 1; i <= count; i++) known[list[i]] = 1 }

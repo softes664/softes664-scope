@@ -84,25 +84,13 @@ fn check(id: &str, speed: u32, periods: u32, (n, count): (usize, u32), least: i6
     assert_eq!(f.speed_mbps, speed, "{id}");
     let added = if n == 0 { 0 } else { count as usize };
     for net in [Net::A, Net::B] {
-        let frames = f.planned.iter().filter(|p| p.net == net).count();
-        assert_eq!(frames, 4 * PER_PERIOD + added, "{id}");
+        let of_net = f.planned.iter().filter(|p| p.net == net);
+        let (sent, more): (Vec<_>, Vec<_>) = of_net.partition(|p| p.nth.is_some());
+        assert_eq!((sent.len(), more.len()), (4 * PER_PERIOD, added), "{id}");
         let (burst, base) = idle(&f, net);
         assert_eq!(burst, vec![0; added], "{id}: back to back");
         assert_eq!(base.iter().min(), Some(&least), "{id}");
     }
-
-    // what scope shows of it, as the file says
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("short.scope.pcapng");
-    let capture = write_capture(Vec::new(), &e, &f).unwrap();
-    std::fs::write(&path, capture).unwrap();
-    let run = crate::open(&path).unwrap();
-    let unmatched = |w: &&scope_core::model::Warning| w.kind.key() == "unmatched";
-    let shown = run.warnings.iter().filter(unmatched).count();
-    assert_eq!((shown, run.warnings.len()), (2 * added, 2 * added), "{id}");
-    let said = entry(id).scope.unwrap();
-    let want = u32::try_from(2 * n * added).unwrap();
-    assert_eq!(said.values().sum::<u32>(), want, "{id}");
 }
 
 #[test]

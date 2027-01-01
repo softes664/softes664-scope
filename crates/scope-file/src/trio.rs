@@ -4,28 +4,29 @@
 //! The old trio: `<case>.pcap`, `<case>.table.bin` and `<case>.console.log` side by side.
 //!
 //! The capture may also be a pcapng of another program (as Wireshark saves it), each interface a
-//! channel; one of our capture files is refused.
+//! channel; one of our capture files and a recording of the capture recorder are refused.
 //!
 //! A board run's folder has a second layout, where the name carries the table file's `.bin`:
 //! `<case>.bin.pcap`, `tables/<case>.bin` and `<case>.bin.log`. [`find_table`] and
 //! [`find_console`] try the trio name first, then the run folder name (only for a `.bin` stem);
 //! `<case>.bin.tcpdump.log` is never the console log.
 //!
-//! Without the table: channels only, no slots, a `NoTable` warning; a table that cannot be read
-//! (bad magic or version, cut, an entry outside the period): the same, with a `TableUnusable`
-//! warning naming the table file; without the console log: Lb and `late_max` unknown, a
-//! `NoConsole` warning; Lb source console. The capture gives no count of lost frames:
-//! always a `DropsUnknown` warning. The network of each interface comes from the source MAC of
-//! its first frame that names one.
+//! Without the table: channels only, a `NoTable` fact; a table that cannot be read
+//! (bad magic or version, cut): the same, with a `TableUnusable`
+//! fact, naming the table file; without the console log: Lb and `late_max` unknown, a
+//! `NoConsole` fact; Lb source console. The capture gives no count of lost frames:
+//! always a `DropsUnknown` fact. The network of each interface is the one that most of its frames name in
+//! their source MAC.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use scope_core::console;
-use scope_core::model::{Meta, RawChannel, Warning, WarningKind};
+use scope_core::model::{Fact, FactKind, Meta, RawChannel};
 
-use crate::open::{OpenError, OpenErrorKind, Source, drops_warnings, parse_table, set_networks};
+use crate::capture;
+use crate::open::{OpenError, OpenErrorKind, Source, drops_facts, parse_table};
 use crate::pcap;
 use crate::pcapng;
 
@@ -74,7 +75,7 @@ pub fn packed_path(capture: &Path) -> PathBuf {
 
 /// Whether `p` may exist: an error other than "absent" (no permission) counts as yes, so that
 /// reading it reports the error naming the file.
-fn may_exist(p: &Path) -> bool {
+pub(crate) fn may_exist(p: &Path) -> bool {
     p.try_exists().unwrap_or(true)
 }
 
@@ -118,24 +119,28 @@ fn read_file(path: &Path, optional: bool) -> Result<Option<Vec<u8>>, OpenError> 
 }
 
 /// The channels of the capture `file`, a classic pcap or a pcapng of another program, and the
-/// warnings of reading it. The networks are not set.
+/// facts of reading it. The networks are not set.
 ///
 /// # Errors
-/// [`OpenError`] when the file cannot be read or is one of our capture files.
-fn read_channels(file: &Path) -> Result<(Vec<RawChannel>, Vec<Warning>), OpenError> {
+/// [`OpenError`] when the file cannot be read, is one of our capture files or a recording.
+fn read_channels(file: &Path) -> Result<(Vec<RawChannel>, Vec<Fact>), OpenError> {
     let data = read_file(file, false)?.unwrap_or_default();
     if !pcapng::starts_pcapng(&data) {
         let cap = pcap::read(&data).map_err(OpenError::of(file, OpenErrorKind::Pcap))?;
-        return Ok((vec![cap.channel], cap.warnings));
+        return Ok((vec![cap.channel], cap.facts));
+    }
+    let refused = |kind| OpenError {
+        file: file.to_owned(),
+        kind,
+    };
+    if capture::is_recording_at(file)? {
+        return Err(refused(OpenErrorKind::Recording));
     }
     let cap = pcapng::read(&data).map_err(OpenError::of(file, OpenErrorKind::Pcapng))?;
     if cap.ours {
-        return Err(OpenError {
-            file: file.to_owned(),
-            kind: OpenErrorKind::CaptureFile,
-        });
+        return Err(refused(OpenErrorKind::CaptureFile));
     }
-    Ok((cap.channels, cap.warnings))
+    Ok((cap.channels, cap.facts))
 }
 
 /// Reads a trio, its `capture` a classic pcap or a pcapng of another program. `table`/`log`
@@ -144,31 +149,33 @@ fn read_channels(file: &Path) -> Result<(Vec<RawChannel>, Vec<Warning>), OpenErr
 ///
 /// # Errors
 /// [`OpenError`] naming the capture, table or console file that cannot be read, or the capture
-/// when it is one of our capture files.
+/// when it is one of our capture files or a recording.
 pub fn read(capture: &Path, table: Option<&Path>, log: Option<&Path>) -> Result<Source, OpenError> {
-    let (mut channels, capture_warnings) = read_channels(capture)?;
+    let (mut channels, capture_facts) = read_channels(capture)?;
 
-    let mut warnings = Vec::new();
+    let mut facts = Vec::new();
     let table_file = table.map_or_else(|| find_table(capture), Path::to_owned);
     let table_bytes = read_file(&table_file, table.is_none())?;
-    let parsed = parse_table(table_bytes.as_deref(), &mut warnings);
+    let parsed = parse_table(table_bytes.as_deref(), &mut facts);
 
     let log_file = log.map_or_else(|| find_console(capture), Path::to_owned);
     let log_bytes = read_file(&log_file, log.is_none())?;
     let mut meta = if let Some(b) = &log_bytes {
         let c = console::parse(&String::from_utf8_lossy(b));
-        warnings.extend(Warning::console(&c));
+        if c.unusable {
+            facts.push(Fact::of_run(FactKind::ConsoleUnusable));
+        }
         Meta::from_console(&c)
     } else {
-        warnings.push(Warning::run(WarningKind::NoConsole));
+        facts.push(Fact::of_run(FactKind::NoConsole));
         Meta::default()
     };
     meta.start_utc_ns = channels.iter().flat_map(|c| &c.stamps).copied().min();
     meta.from_trio = true;
-    warnings.extend(capture_warnings);
-    warnings.extend(drops_warnings(None));
+    facts.extend(capture_facts);
+    facts.extend(drops_facts(None));
 
-    set_networks(&mut channels, parsed.as_ref());
+    channels.iter_mut().for_each(RawChannel::find_net);
     Ok(Source {
         meta,
         table_file: table_bytes.is_some().then_some(table_file),
@@ -176,7 +183,7 @@ pub fn read(capture: &Path, table: Option<&Path>, log: Option<&Path>) -> Result<
         table_bytes,
         table: parsed,
         channels,
-        warnings,
+        facts,
         stats: None,
     })
 }

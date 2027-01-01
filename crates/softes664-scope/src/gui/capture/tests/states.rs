@@ -5,12 +5,14 @@
 //! events that lead to it.
 
 use super::*;
-use crate::gui::capture::form::List;
+use crate::gui::capture::commands::{Look, Popup};
+use crate::gui::capture::terminal::Terminal;
 use crate::gui::capture::words;
+use crate::order::Which;
 use crate::remote::proto::{self, CardFault, CardLeft};
 
 /// The states, by the name the script takes.
-pub const STATES: [&str; 48] = [
+pub const STATES: [&str; 47] = [
     "not-connected",
     "bad-address",
     "connecting",
@@ -22,6 +24,7 @@ pub const STATES: [&str; 48] = [
     "in-use",
     "in-use-long",
     "captured",
+    "starting",
     "running",
     "taken-up",
     "stopping",
@@ -31,6 +34,7 @@ pub const STATES: [&str; 48] = [
     "stopped-early",
     "failed-at-stop",
     "port-and-card",
+    "at-maximum",
     "error-connect",
     "error-table",
     "error-start",
@@ -49,56 +53,14 @@ pub const STATES: [&str; 48] = [
     "file-gone",
     "may-be-recorded",
     "long-names",
-    "tables-open",
-    "tables-typed",
-    "tables-none",
-    "tables-exact",
-    "table-here",
-    "table-machine",
-    "table-long-here",
-    "table-long-machine",
-    "table-folder",
-    "table-folder-long",
+    "table-none",
+    "table-chosen",
+    "commands",
+    "script",
+    "script-ending",
+    "script-failed",
+    "script-second",
 ];
-
-/// A path of the capture machine for a table in the pictures.
-fn at(name: &str) -> String {
-    format!("/srv/scope/tables/{name}")
-}
-
-/// 100 tables in five folders. `tx_100` stands in the name of four and in the folder of one, which
-/// is listed before most of them; three names are there twice.
-pub fn many_tables() -> Vec<TableInfo> {
-    let kinds = [
-        "idle", "burst", "jitter", "restart", "two_nets", "long", "short", "mixed",
-    ];
-    let name = |rate: &str, kind: &str| format!("{rate}_{kind}.table.bin");
-    let mut paths = vec![
-        "/srv/builds/nightly/tx_100_idle.table.bin".into(),
-        "/srv/builds/tx_100_review/replay.table.bin".into(),
-        "/srv/builds/release/es_1_idle.table.bin".into(),
-        "/srv/builds/nightly/rx_250_long.table.bin".into(),
-    ];
-    for rate in ["tx_10", "tx_100", "tx_250", "rx_10", "rx_100", "rx_250"] {
-        paths.extend(kinds.iter().enumerate().map(|(i, kind)| {
-            let few = rate == "tx_100" && i >= 3;
-            at(&name(if few { "tx_500" } else { rate }, kind))
-        }));
-    }
-    for rate in ["es_1", "es_2", "es_3", "es_4", "loop", "echo"] {
-        paths.extend(kinds.map(|kind| format!("/srv/builds/weekly/{}", name(rate, kind))));
-    }
-    paths.iter().map(|p| table_info(p, 0)).collect()
-}
-
-/// Connected to a capture machine with [`many_tables`], the End System chosen and no table yet,
-/// the list of the tables open.
-fn tables_open(d: &mut Dialog) {
-    connect(&mut d.m, None);
-    d.m.tables = many_tables();
-    d.m.choose_end_system("es-1");
-    d.unfolded.turn(Some(List::Tables));
-}
 
 /// Connected to an agent with three End Systems, or with one of a long name.
 fn connect(m: &mut Machine, long: Option<&str>) {
@@ -112,11 +74,8 @@ fn connect(m: &mut Machine, long: Option<&str>) {
             port("eth4", "es-3", Network::A, true),
             port("eth5", "es-3", Network::B, true),
         ],
-        tables: vec![
-            table_info(&at("es-1.table.bin"), 9),
-            table_info(&at("es-2.table.bin"), 5),
-        ],
         taken: Vec::new(),
+        max_capture_mb: 2000,
         found: nothing(),
     });
 }
@@ -125,8 +84,7 @@ fn connect(m: &mut Machine, long: Option<&str>) {
 fn chosen(m: &mut Machine, name: &str) {
     connect(m, None);
     m.choose_end_system(name);
-    let path = at(&format!("{name}.table.bin"));
-    choose_table(m, &path, Ok(good_table(100)));
+    choose_table(m, &format!("{name}.table.bin"), Ok(good_table(100)));
 }
 
 /// A capture of `es-1` that this dialog started, 65 s old.
@@ -140,71 +98,41 @@ fn started(m: &mut Machine) {
 /// The name of a table that is too long for its field.
 pub const LONG: &str = "flight-control-computer-left-channel-001-integration.table.bin";
 
-/// The table `name` of this computer, written to `temp`.
-pub fn table_here(temp: &Path, name: &str) -> ChosenTable {
-    let path = temp.join(name);
-    fs::write(&path, table_of(100)).unwrap();
-    ChosenTable::here(&path)
-}
+/// The path of a table that is too long for its field; its name is not.
+pub const LONG_PATH: &str =
+    "/srv/boards/flight-control-computer/left-channel/integration/2026-12-30/es-1.table.bin";
 
-/// Connected to a capture machine with [`many_tables`] and the tables `more` before them, the first
-/// of all chosen.
-fn first_of(m: &mut Machine, more: &[String]) {
-    connect(m, None);
-    m.tables = more.iter().map(|p| table_info(p, 0)).collect();
-    m.tables.extend(many_tables());
-    m.choose_end_system("es-1");
-    let path = m.tables[0].path.clone();
-    choose_table(m, &path, Ok(good_table(100)));
-}
-
-/// The state `name` is about the closed field of the table, to which one scrolls in a low window.
+/// The state `name` is about the row of the table, to which one scrolls in a low window.
 pub fn scrolled(name: &str) -> bool {
     name.starts_with("table-")
 }
 
-/// The state `name` of the closed field of the table; a table of this computer goes to `temp`.
-fn closed_field(m: &mut Machine, name: &str, temp: &Path) {
-    let mut here = |name| {
-        chosen(m, "es-1");
-        m.set_table(table_here(temp, name));
-    };
-    match name {
-        "table-here" => here("es-1.table.bin"),
-        "table-long-here" => here(LONG),
-        "table-machine" => chosen(m, "es-1"),
-        "table-long-machine" => first_of(m, &[at(LONG)]),
-        "table-folder" => first_of(m, &[]),
-        "table-folder-long" => {
-            let folders = ["integration-2026-12", "integration-2026-11"];
-            first_of(m, &folders.map(|f| at(&format!("{f}/{LONG}"))));
-        }
-        _ => panic!("{name:?} is none of the states {STATES:?}"),
-    }
-}
-
-/// The agent's message of a stop that finished [`FILE`] and could put back neither card.
+/// What the agent says of a capture neither card of which it could put back.
 fn no_card_back() -> String {
     let cards = ["eth1", "eth2"].map(|port| CardLeft {
         port: port.into(),
         fault: CardFault::Restore,
         error: std::io::Error::from_raw_os_error(libc::EIO).to_string(),
     });
-    proto::kept_but(FILE, &proto::cards_left(&cards))
+    proto::cards_left(&cards)
 }
 
-/// Where [`FILE`] goes in `temp`, with a part of it there already.
+/// Where [`CAPTURE`] goes in `temp`, with a part of it there already.
 fn half_copied(temp: &Path) -> PathBuf {
-    let dest = temp.join(FILE);
+    let dest = temp.join(RECORDING);
     let part = fs::File::create(client::part_path(&dest)).unwrap();
     part.set_len(12_300_000).unwrap();
     dest
 }
 
-/// The state `name` of a capture that runs or was stopped; the file it shows the progress of goes
+/// The state `name` of a capture that starts, runs or was stopped; the file it shows the progress of goes
 /// to `temp`.
 fn capturing(m: &mut Machine, name: &str, temp: &Path) {
     match name {
+        "starting" => {
+            chosen(m, "es-1");
+            m.start().expect("ready to start");
+        }
         "running" => started(m),
         "taken-up" => {
             m.connect().expect("an address");
@@ -223,44 +151,58 @@ fn capturing(m: &mut Machine, name: &str, temp: &Path) {
         "fetching" => {
             started(m);
             m.stop().expect("it runs");
-            let dest = half_copied(temp);
+            let files = vec![half_copied(temp)];
             let size = 45_600_000;
-            m.on(Report::Fetching { size, dest });
+            m.on(Report::Fetching { size, files });
         }
         "card-left" => {
             started(m);
             m.stop().expect("it runs");
-            let card = words::card_left(FILE, &no_card_back());
+            let beside = words::card_left(&no_card_back());
             // a capture that opens, as the viewer does so with it
             let path = data("sabre_tx100.scope.pcapng");
-            m.on(Report::Fetched { path, card });
+            m.on(Report::Fetched { path, beside });
+        }
+        "at-maximum" => {
+            started(m);
+            m.on(Report::Stopped(Box::new(Finished {
+                reached_max_mb: Some(2000),
+                ..Finished::default()
+            })));
+            let path = data("sabre_tx100.scope.pcapng");
+            let beside = Vec::new();
+            m.on(Report::Fetched { path, beside });
         }
         "stopped-early" => {
             started(m);
             m.stop().expect("it runs");
             let cause = "the clock of the card moved by 1843207 ns against the host in \
                          250113846 ns";
-            m.on(Report::Stopped(totals(70_912, &[("eth1", cause)])));
+            m.on(Report::Stopped(failed_at_stop(
+                70_912,
+                &[("eth1", cause)],
+                &[],
+            )));
             let path = data("sabre_tx100.scope.pcapng");
-            let card = Vec::new();
-            m.on(Report::Fetched { path, card });
+            let beside = Vec::new();
+            m.on(Report::Fetched { path, beside });
         }
         "failed-at-stop" | "port-and-card" => {
             started(m);
             m.stop().expect("it runs");
             let cause = "the recorder stopped: the carrier is absent at the end read";
-            m.on(Report::Stopped(totals_at_stop(
+            m.on(Report::Stopped(failed_at_stop(
                 70_912,
                 &[("eth1", cause)],
                 &["eth1"],
             )));
-            let card = if name == "port-and-card" {
-                words::card_left(FILE, &no_card_back())
+            let beside = if name == "port-and-card" {
+                words::card_left(&no_card_back())
             } else {
                 Vec::new()
             };
             let path = data("sabre_tx100.scope.pcapng");
-            m.on(Report::Fetched { path, card });
+            m.on(Report::Fetched { path, beside });
         }
         _ => panic!("{name:?} is none of the states {STATES:?}"),
     }
@@ -354,6 +296,82 @@ pub fn lose(d: &mut Dialog) {
     d.m.on(connection_lost());
 }
 
+/// The capture of the dialog is here, its recording at `path`, with `beside` to say.
+pub fn copied(d: &mut Dialog, path: &Path, beside: &[&str]) {
+    let beside = beside.iter().map(|text| Line::error(*text)).collect();
+    let path = path.into();
+    d.m.on(Report::Fetched { path, beside });
+}
+
+/// The first script of the capture runs, or the second, or all is over; `text` is in the terminal.
+pub fn script(d: &mut Dialog, which: Which, lasts: Option<u64>, text: &str, told: &[&str]) {
+    let name = match which {
+        Which::Before => "before.sh",
+        Which::After => "after.sh",
+    };
+    let mut terminal = Terminal::default();
+    terminal.text = text.into();
+    let popup = Popup {
+        which,
+        name: name.into(),
+        lasts: lasts.map(Duration::from_secs),
+        ending: false,
+        terminal,
+        prompts: ["$ ~/before.sh", "$ ~/after.sh"].map(str::to_owned).into(),
+        told: told.iter().map(|&line| line.to_owned()).collect(),
+    };
+    d.made_up = Some(Look {
+        at_work: lasts.is_some(),
+        popup: Some(popup),
+    });
+}
+
+/// A command of the capture is still to run, none runs now.
+pub fn at_work(d: &mut Dialog) {
+    d.made_up = Some(Look {
+        at_work: true,
+        popup: None,
+    });
+}
+
+/// Its commands have ended well.
+pub fn commands_ended(d: &mut Dialog) {
+    d.made_up = None;
+}
+
+/// The dialog in the state `name` of the commands: typed, the first one runs, was cancelled, or has failed and the
+/// second has ended too or goes on.
+fn commands(d: &mut Dialog, name: &str) {
+    const ON: &str = "$ ~/before.sh\nswitching the board on\nloading the software: 10 %\n\
+                      loading the software: 40 %\n";
+    let m = &mut d.m;
+    chosen(m, "es-1");
+    (m.before, m.after) = ("~/before.sh".into(), "~/after.sh".into());
+    if name == "commands" {
+        return d.unfolded.turn_more();
+    }
+    m.start().expect("ready to start");
+    if name == "script" || name == "script-ending" {
+        script(d, Which::Before, Some(4), ON, &[]);
+        let popup = d.made_up.as_mut().and_then(|look| look.popup.as_mut());
+        popup.expect("a popup").ending = name == "script-ending";
+        return;
+    }
+    m.on(Report::Refused(Vec::new()));
+    let text = format!(
+        "{ON}the board does not answer\n$ ~/after.sh\nswitching the board off\nthe board is off\n"
+    );
+    let told = "The script before.sh failed: exit status 3. No capture was made.";
+    let lasts = (name == "script-second").then_some(9);
+    script(d, Which::After, lasts, &text, &[told]);
+}
+
+/// The capture of the dialog is not here because of `why`, and is not tried again.
+pub fn not_copied(d: &mut Dialog, why: &str) {
+    d.m.on(Report::Over);
+    d.m.on(Report::NotCopied(vec![Line::error(why)]));
+}
+
 /// The dialog connects again and finds its capture running.
 pub fn take_up(d: &mut Dialog) {
     d.m.connect().expect("an address");
@@ -398,24 +416,28 @@ fn away(m: &mut Machine, name: &str, temp: &Path) {
         m.on(Report::Failed(Vec::new()));
         m.connect().expect("an address");
         answer(m, found);
-        // the one that `started` chose from
-        m.tables = vec![table_info(&at("es-1.table.bin"), 9)];
     };
     match name {
         "ended-away" => {
-            let dest = half_copied(temp);
-            let frames = [("eth1".to_owned(), 70_912), ("eth2".to_owned(), 70_912)];
+            let files = vec![half_copied(temp)];
+            let size = 45_600_000;
+            let frames = ["eth1", "eth2"].map(|p| (p.to_owned(), Some(70_912)));
+            back(Found::Ended { line: ended, size });
+            m.on(Report::Stopped(Box::new(Finished {
+                frames: frames.into(),
+                ..Finished::default()
+            })));
+            m.on(Report::Fetching { size, files });
+        }
+        "file-gone" => {
             back(Found::Ended {
                 line: ended,
                 size: 45_600_000,
-                dest,
-                totals: Some(Totals {
-                    frames: frames.into(),
-                    ..Totals::default()
-                }),
             });
+            let gone = client::Error::Gone(RECORDING.into());
+            m.on(Report::Over);
+            m.on(Report::Failed(words::not_copied(&gone, Vec::new(), false)));
         }
-        "file-gone" => back(Found::Nothing(vec![ended, Line::error(words::FILE_GONE)])),
         "may-be-recorded" => back(Found::Nothing(words::may_be_recorded())),
         _ => panic!("{name:?} is none of the states {STATES:?}"),
     }
@@ -435,14 +457,22 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
             m.connect().expect("an address");
         }
         "connected" => chosen(m, "es-1"),
+        "table-chosen" => {
+            chosen(m, "es-1");
+            let (path, read) = (LONG_PATH.into(), Ok(good_table(100)));
+            m.set_table(ChosenTable { path, read });
+        }
         "one-channel" => chosen(m, "es-2"),
         "es-list" => {
             chosen(m, "es-2");
-            d.unfolded.turn(Some(List::EndSystems));
+            d.unfolded.turn_list(true);
         }
         "more-options" => {
             chosen(m, "es-1");
             d.unfolded.turn_more();
+        }
+        "commands" | "script" | "script-ending" | "script-failed" | "script-second" => {
+            commands(&mut d, name);
         }
         "no-link" => {
             chosen(m, "es-1");
@@ -454,8 +484,8 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
                 taken: Vec::new(),
             });
         }
-        "running" | "taken-up" | "stopping" | "stop-refused" | "fetching" | "card-left"
-        | "stopped-early" | "failed-at-stop" | "port-and-card" => {
+        "starting" | "running" | "taken-up" | "stopping" | "stop-refused" | "fetching"
+        | "card-left" | "stopped-early" | "failed-at-stop" | "port-and-card" | "at-maximum" => {
             capturing(m, name, temp);
         }
         "error-connect" => {
@@ -467,7 +497,7 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
             chosen(m, "es-1");
             let why = CaptureTable::decode(table_of(1000)).unwrap_err();
             let why = words::bad_table(why);
-            choose_table(m, &at("es-2.table.bin"), Err(why));
+            choose_table(m, "es-2.table.bin", Err(why));
         }
         "in-use"
         | "in-use-long"
@@ -493,25 +523,12 @@ pub fn dialog(name: &str, temp: &Path) -> Dialog {
                     .into();
             connect(m, Some(long));
             m.choose_end_system(long);
-            choose_table(m, &at(LONG), Ok(good_table(100)));
+            choose_table(m, LONG, Ok(good_table(100)));
         }
-        "tables-open" => tables_open(&mut d),
-        "tables-typed" => {
-            tables_open(&mut d);
-            d.unfolded.search.text = "tx_100".into();
+        "table-none" => {
+            connect(m, None);
+            m.choose_end_system("es-1");
         }
-        "tables-none" => {
-            tables_open(&mut d);
-            d.unfolded.search.text = "tx_999".into();
-        }
-        "tables-exact" => {
-            tables_open(&mut d);
-            for name in ["tx_10.bin", "tx_100.bin"] {
-                d.m.tables.insert(0, table_info(&at(name), 0));
-            }
-            d.unfolded.search.text = "tx_10".into();
-        }
-        _ if scrolled(name) => closed_field(m, name, temp),
         _ => panic!("{name:?} is none of the states {STATES:?}"),
     }
     d
@@ -523,7 +540,7 @@ pub fn finished(path: &Path) -> Dialog {
     d.show_window();
     d.m.on(Report::Fetched {
         path: path.into(),
-        card: Vec::new(),
+        beside: Vec::new(),
     });
     d
 }

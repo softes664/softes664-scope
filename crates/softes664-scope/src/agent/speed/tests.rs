@@ -359,7 +359,7 @@ fn a_second_card_that_cannot_be_set_puts_the_first_back() {
     let env = Env::new(&[("pa", AUTO), ("pb", AUTO)]);
     env.put("pb", "card.error", &libc::EPERM.to_string());
     let cards = env.cards(&["pa", "pb"]);
-    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap();
+    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap().why;
     assert!(
         why.contains("port pb") && why.contains("CAP_NET_ADMIN"),
         "{why}"
@@ -373,7 +373,7 @@ fn a_setting_that_cannot_be_read_changes_no_card() {
     let env = Env::new(&[("pa", AUTO), ("pb", AUTO)]);
     let cards = env.cards(&["pa", "pb"]);
     fs::remove_file(env.dir("pb").join("card")).unwrap();
-    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap();
+    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap().why;
     assert!(why.contains("port pb"), "{why}");
     assert_eq!(env.log("pa"), ["supported", "current"]);
 }
@@ -410,7 +410,7 @@ fn a_card_that_cannot_be_switched_on_puts_all_back() {
     }
     env.put("pb", "flags.error", &libc::EPERM.to_string());
     let cards = env.cards(&["pa", "pb"]);
-    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap();
+    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap().why;
     assert!(
         why.contains("port pb") && why.contains("CAP_NET_ADMIN"),
         "{why}"
@@ -420,7 +420,7 @@ fn a_card_that_cannot_be_switched_on_puts_all_back() {
     assert_eq!(env.log("pb").last().unwrap(), &format!("set {AUTO}"));
 }
 
-/// A card that cannot be put back after a later one failed is named beside that one.
+/// A card that cannot be put back after a later one failed is named in a field of its own.
 #[test]
 fn a_card_not_put_back_after_a_failed_set_is_named() {
     let env = Env::new(&[("pa", AUTO), ("pb", AUTO)]);
@@ -434,10 +434,12 @@ fn a_card_not_put_back_after_a_failed_set_is_named() {
         env.dir("pb").join("card.new"),
     )
     .unwrap();
-    let why = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap();
+    let failed = cards.set(&ports(&["pa", "pb"]), 100).err().unwrap();
+    let left = failed.cards.unwrap();
+    assert!(failed.why.starts_with("port pb") && !failed.why.contains("port pa"));
     assert!(
-        why.starts_with("port pb") && why.contains("port pa: its former setting is not back"),
-        "{why}"
+        left.starts_with("port pa: its former setting is not back"),
+        "{left}"
     );
     assert_eq!(env.card("pa"), fixed(100));
 }

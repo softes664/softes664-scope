@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Konstantin Tarandevich
+# SPDX-License-Identifier: Apache-2.0
+# softes664-scope: capture and visualization tool of softes664
+# The socket of the traffic sender. install-traffic-sender.sh puts it into /etc/systemd/system/;
+# docs/traffic-sender.md tells how to install the service and what each right is for.
+
+[Unit]
+Description=Socket of the traffic sender of softes664-scope
+
+[Socket]
+# Where `softes664-scope send` looks for it.
+ListenStream=/run/softes664-traffic-sender.socket
+# The program is started for each connection and has it as its input and output, so nothing runs
+# while nobody sends.
+Accept=yes
+# One sending at a time: a further connection is closed at once.
+MaxConnections=1
+# The members of the group of the capture agent may send, and nobody else but root.
+SocketGroup=softes664-scope
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

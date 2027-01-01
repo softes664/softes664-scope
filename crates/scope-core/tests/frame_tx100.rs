@@ -18,11 +18,10 @@ fn frame_tx100_fragment_numbers_equal_json() {
 
     let mut frames: Vec<_> = records(&pcap)
         .into_iter()
-        .map(|(stamp, b)| frame::parse(b, stamp, None, Some([0x03, 0, 0, 0])))
+        .map(|(stamp, b)| frame::parse(b, stamp, None))
         .collect();
     assert_eq!(frames.len(), refs.len());
-    let left = frame::number_fragments(&mut frames);
-    assert!(left.is_empty(), "{left:?}");
+    frame::number_fragments(&mut frames);
 
     for (i, (f, r)) in frames.iter().zip(refs).enumerate() {
         let n = |k: &str| r[k].as_i64().unwrap();

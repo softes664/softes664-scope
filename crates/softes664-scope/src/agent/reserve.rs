@@ -19,15 +19,8 @@ use crate::remote::proto::{self, Command, Event, MAX_RESERVE_TEXT, Reserve};
 /// Environment variable with a shorter [`proto::SILENCE`] in ms (tests only).
 pub(super) const SILENCE_ENV: &str = "SCOPE_TEST_SILENCE_MS";
 
-/// The longest line that [`waiting_resume`] reads, in bytes; the client's has about 40.
-const MAX_RESUME_LINE: usize = 256;
-
-/// The id in the command line `line` when it is a `resume`. A longer line is taken for another
-/// command, so that the table in a waiting `start` is not decoded for this.
+/// The id in the command line `line` when it is a `resume`.
 fn waiting_resume(line: &str) -> Option<String> {
-    if line.len() > MAX_RESUME_LINE {
-        return None;
-    }
     match proto::parse_command(line) {
         Ok(Command::Resume { id }) => Some(id),
         _ => None,
@@ -274,7 +267,7 @@ impl Agent {
                 ));
             }
             match captures.of(es) {
-                Some(c) => Err(super::start::being_captured(es, &c.file)),
+                Some(c) => Err(super::start::being_captured(es, &c.name)),
                 None => owed::not_owed(owed, es),
             }
         };
@@ -365,11 +358,9 @@ impl Agent {
     /// Stops the captures started in the reservation `held`, which has ended (`how`).
     fn ended(&mut self, held: &Held, how: &str) {
         elog!("agent: reservation {} of {} {how}", held.id, held.who);
-        for file in self.captures.started_in(&held.id) {
-            if let Some(run) = self.captures.take(&file)
-                && let Err(e) = self.finish(run)
-            {
-                elog!("agent: {e}");
+        for name in self.captures.started_in(&held.id) {
+            if let Some(run) = self.captures.take(&name) {
+                self.finish(run);
             }
         }
     }

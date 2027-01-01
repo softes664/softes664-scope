@@ -8,7 +8,7 @@ use super::*;
 /// The kit's table and the frames `segments` of a run of it, a loss marked before each segment but
 /// the first, between two records of another station; losses on the first record and after the last
 /// one. The second frame of VL 17 comes `early_ns` sooner.
-fn capture(segments: &[Range<usize>], early_ns: i64) -> Setup {
+pub(super) fn capture(segments: &[Range<usize>], early_ns: i64) -> Setup {
     let (mut recs, mut marks) = kit_recs(segments, 0);
     recs[4].stamp_ns -= early_ns;
     let foreign = |rec: &Rec| {

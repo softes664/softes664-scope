@@ -792,7 +792,7 @@ do_stop() {
     return "$status"
 }
 
-# A port or an OWNER. tools/scenario-bench.sh checks its ports by the same rule.
+# A port or an OWNER.
 valid_name() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; }
 
 # take_ports A_IF B_IF: sets a_if, b_if and ports, the list of the sending ports.

@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Rect, Stroke, Ui, pos2, vec2};
 
-use super::form::{self, Action, Form, List, Unfolded};
+use super::commands::{Commands, Look};
+use super::form::{self, Action, Form, Unfolded};
 use super::machine::Tone;
+use super::popup;
 use super::steady::Steady;
 use super::widgets::{self as w, Side, strong};
-use super::worker::{connector, part_len};
+use super::worker::{connector, copied_len};
 use super::{Job, Machine, Phase, Worker};
 use crate::gui::chooser::{Chooser, What};
 use crate::gui::palette as pal;
@@ -39,7 +41,7 @@ const TITLE: f32 = 50.0;
 /// From the border of the window to what it shows.
 pub(super) const SIDE: f32 = 22.0;
 /// The least distance from the window to the edge of the screen.
-const MARGIN: f32 = 12.0;
+pub(super) const MARGIN: f32 = 12.0;
 /// From the top of the screen to the window where it opens, as a part of the height.
 const FROM_TOP: f32 = 0.1;
 /// Above the end button.
@@ -58,6 +60,13 @@ pub struct Dialog {
     /// The sessions let go of, until their threads have ended.
     pub(super) leaving: Vec<Worker>,
     pub(super) cancel: Arc<AtomicBool>,
+    /// The user's own commands of the last capture.
+    pub commands: Arc<Commands>,
+    /// How they stand, renewed by [`Self::renew`].
+    pub(super) look: Look,
+    /// What [`Self::commands`] would show, for a test without a process.
+    #[cfg(test)]
+    pub(super) made_up: Option<Look>,
     /// The time that the line on a capture without a connection counts by.
     pub(super) clock: Box<dyn Fn() -> Steady>,
     /// [`QUIT_WAIT`]; the tests wait longer.
@@ -74,6 +83,10 @@ impl Dialog {
             worker: None,
             leaving: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            commands: Arc::new(Commands::new()),
+            look: Look::default(),
+            #[cfg(test)]
+            made_up: None,
             clock: Box::new(Steady::now),
             quit_wait: QUIT_WAIT,
         }
@@ -81,11 +94,6 @@ impl Dialog {
 
     pub fn show_window(&mut self) {
         self.open = true;
-    }
-
-    /// The next keys are for the open list of tables, also before its search field is drawn.
-    pub fn takes_keys(&self) -> bool {
-        self.unfolded.list == Some(List::Tables)
     }
 
     /// Label of the button that shows the dialog.
@@ -96,15 +104,16 @@ impl Dialog {
         }
     }
 
-    /// Applies the worker's reports and draws the window; returns a copied file to open in the main
-    /// view (the window then closes, unless it names a card that was not put back). When the
-    /// connection of a capture is lost, a hidden window opens by itself, once for each loss. "From
-    /// this computer…" asks `chooser`, whose answer [`Self::table_chosen`] takes.
+    /// Applies the worker's reports and draws the window; returns a copied recording to open in the
+    /// main view (the window then closes, unless it has something to say). When the
+    /// connection of a capture is lost, or a capture has ended with something to say, a hidden window
+    /// opens by itself, once each time. "Choose file…" asks `chooser`, whose answer
+    /// [`Self::table_chosen`] takes. The popup of a command stands in front, also of a hidden window.
     pub fn ui(&mut self, ctx: &egui::Context, chooser: &mut Chooser) -> Option<PathBuf> {
         self.leaving.retain(|w| !w.ended());
-        self.drain();
+        self.renew(ctx);
         // a drag or a click in the main view ends first; the keyboard stays where it is
-        if self.m.lost && !ctx.input(|i| i.pointer.any_down()) {
+        if self.m.untold && !ctx.input(|i| i.pointer.any_down()) {
             self.open = true;
         }
         if self.m.busy() {
@@ -119,21 +128,54 @@ impl Dialog {
             }
             self.window(ctx, chooser);
             // told, unless the click that closes the window came first
-            self.m.lost &= !self.open;
+            self.m.untold &= !self.open;
             // after the window: its Disconnect begins to count
             if let Some(wait) = self.m.next_count((self.clock)()) {
                 ctx.request_repaint_after(wait);
             }
         }
         if !self.open {
-            self.unfolded.turn(None);
+            self.unfolded.turn_list(false);
             self.m.forget_table_here();
         }
         let opened = self.m.take_opened();
         if opened.is_some() && self.m.address_lines.is_empty() {
             self.open = false;
         }
+        if let Some(p) = &self.look.popup
+            && popup::show(ctx, p, self.m.stays_open)
+        {
+            match p.lasts {
+                Some(_) => self.commands.cancel(p.which),
+                None => self.commands.close(),
+            }
+            ctx.request_repaint();
+        }
         opened
+    }
+
+    /// Takes the news of the session and of the commands, also for a window that is not painted; `true`
+    /// while a command is still to run or to end.
+    pub fn renew(&mut self, ctx: &egui::Context) -> bool {
+        self.drain();
+        let look = self.commands.look();
+        #[cfg(test)]
+        let look = self.made_up.clone().unwrap_or(look);
+        self.m.renew(look.at_work);
+        // it was said in the popup that closes now
+        self.m.stays_open &= look.popup.is_some() || self.look.popup.is_none();
+        self.look = look;
+        if self.m.at_work() {
+            ctx.request_repaint_after(TICK);
+        }
+        self.m.at_work()
+    }
+
+    /// The viewer was to be closed while a command is at work: its popup says why it is not, or the window
+    /// while the capture goes on.
+    pub fn refuse_close(&mut self) {
+        self.open |= self.look.popup.is_none();
+        self.m.stays_open = true;
     }
 
     fn drain(&mut self) {
@@ -187,6 +229,7 @@ impl Dialog {
                     self.m.back(),
                     Arc::clone(&self.cancel),
                     Box::new(move || ctx.request_repaint()),
+                    Arc::clone(&self.commands),
                 ));
             }
             Action::Disconnect => {
@@ -196,19 +239,9 @@ impl Dialog {
             }
             Action::Cancel => {
                 self.cancel.store(true, Ordering::SeqCst);
-                // the list of the files is a wait that the flag does not end
-                if self.m.phase == Phase::Connecting
-                    && let Some(w) = &self.worker
-                {
-                    w.close();
-                }
             }
             Action::EndSystem(name) => self.m.choose_end_system(&name),
             Action::Toggle(network) => self.m.toggle(network),
-            Action::Table(path) => {
-                let job = self.m.choose_table(&path);
-                self.begin(Some(job));
-            }
             Action::TableHere => {
                 if chooser.ask(What::Table) {
                     self.m.ask_table_here();
@@ -225,7 +258,7 @@ impl Dialog {
         }
     }
 
-    /// The file chooser's answer to "From this computer…", `None` for a cancel. A table nobody
+    /// The file chooser's answer to "Choose file…", `None` for a cancel. A table nobody
     /// waits for any more is dropped.
     pub fn table_chosen(&mut self, file: Option<&Path>) {
         self.m.table_here(file);
@@ -244,16 +277,7 @@ impl Dialog {
         let height = screen.height() - 2.0 * MARGIN;
         let action = area
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(pal::DIALOG)
-                    .stroke(Stroke::new(1.0, pal::DIALOG_BORDER))
-                    .corner_radius(12)
-                    .shadow(egui::Shadow {
-                        offset: [0, 12],
-                        blur: 40,
-                        spread: 0,
-                        color: pal::DIALOG_SHADOW,
-                    })
+                w::window_frame()
                     .show(ui, |ui| {
                         ui.set_width(WIDTH);
                         // else the form is held to the height it had in the last pass
@@ -308,17 +332,11 @@ impl Dialog {
             .map_or(0.0, |_| ABOVE_END + w::WIDE_HEIGHT + refusal_height + SIDE);
 
         let copied = match &self.m.phase {
-            Phase::Fetching { dest, .. } => part_len(dest),
+            Phase::Fetching { files, .. } => files.iter().map(|f| copied_len(f)).sum(),
             _ => 0,
         };
         let form_height = height - end_height;
-        let mut form = Form::new(
-            &mut self.m,
-            &mut self.unfolded,
-            copied,
-            form_height,
-            (self.clock)(),
-        );
+        let mut form = Form::new(&mut self.m, &mut self.unfolded, copied, (self.clock)());
         let below = if end.is_some() { 8.0 } else { SIDE };
         // a thin bar in the side margin, always visible when there is more to see
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
@@ -364,7 +382,7 @@ impl Dialog {
 
 impl Drop for Dialog {
     /// Closes every session with its ssh before the process ends, whatever it waits for; a running
-    /// capture goes on for a minute, and a copy is given up (the agent keeps its file).
+    /// capture goes on for a minute, and a copy is given up (the agent keeps its files).
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         if self.m.can_disconnect() {

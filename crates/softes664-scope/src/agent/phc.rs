@@ -7,7 +7,7 @@
 //! They are read twice in a capture: by a thread of their own once every port has had a frame
 //! ([`PortClocks::open`]), and after the streams have ended ([`PortClocks::into_offsets`]). A port
 //! may set its clock anew when its link comes up; a frame shows that this is over. A clock that
-//! cannot be read never fails a capture: the reason goes to stderr and the file has no offsets.
+//! cannot be read never fails a capture: the reason goes to stderr and the note has no offsets.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use scope_core::text;
-use scope_file::blocks::ClockOffsets;
+use scope_file::capture::Clocks as Offsets;
 
 use super::ports::{self, DEFAULT_SYSFS, Port};
 
@@ -86,17 +86,17 @@ impl PortClocks {
     }
 
     /// Reads the offsets after the streams of all ports have ended, logs them, and gives both
-    /// readings for the capture file. `None` when a clock could not be read, a port had no frame,
+    /// readings for the note of the capture. `None` when a clock could not be read, a port had no frame,
     /// or the first reading is not made within [`FIRST_LIMIT`], with the reason on stderr.
     #[must_use]
-    pub fn into_offsets(self) -> Option<ClockOffsets> {
+    pub fn into_offsets(self) -> Option<Offsets> {
         let first = match self.first.recv_timeout(FIRST_LIMIT) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => Err("the first reading has not ended".into()),
             Err(RecvTimeoutError::Disconnected) => Err("the first reading failed".into()),
         };
         first
-            .and_then(|first| Ok(file_offsets(first, self.clocks.offsets(Moment::Last)?)))
+            .and_then(|first| Ok(both(first, self.clocks.offsets(Moment::Last)?)))
             .map_err(|why| not_recorded(&why))
             .ok()
     }
@@ -135,7 +135,7 @@ impl Clocks {
     }
 }
 
-/// Says on stderr why the capture file gets no offsets.
+/// Says on stderr why the note gets no offsets.
 fn not_recorded(why: &str) {
     elog!("agent: the offsets of the port clocks are not recorded: {why}");
 }
@@ -299,11 +299,11 @@ struct Reading {
     fallback: bool,
 }
 
-/// The offsets for the capture file from the two readings; their error is the larger one.
-fn file_offsets(first: Reading, last: Reading) -> ClockOffsets {
-    ClockOffsets {
-        start: first.offsets,
-        stop: last.offsets,
+/// The offsets of the two readings; their error is the larger one.
+fn both(first: Reading, last: Reading) -> Offsets {
+    Offsets {
+        first: first.offsets,
+        last: last.offsets,
         error_ns: first.error_ns.max(last.error_ns),
     }
 }

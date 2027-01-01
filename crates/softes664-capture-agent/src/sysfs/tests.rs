@@ -324,6 +324,22 @@ fn the_system_is_named_by_its_release_file_and_its_kernel() {
     assert_eq!(root.files().os_release(), Ok(b"NAME=\"\xFF\"\n".to_vec()));
 }
 
+/// Verifies: TOR-CAPAG-035 (holds), TOR-CAPAG-035 (fails)
+#[test]
+fn the_boot_id_is_that_of_the_kernel_or_an_error_that_names_its_file() {
+    const ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    let root = Root::bare();
+    let error = root.files().boot_id().unwrap_err();
+    assert!(error.to_string().contains("random/boot_id"), "{error}");
+    let folder = root.folder.path().join("proc/sys/kernel/random");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("boot_id"), format!("{ID}\n")).unwrap();
+    assert_eq!(root.files().boot_id().unwrap().to_string(), ID);
+    fs::write(folder.join("boot_id"), "none\n").unwrap();
+    let error = root.files().boot_id().unwrap_err();
+    assert!(error.why.contains("none"), "{error}");
+}
+
 /// Verifies: TOR-CAPAG-014 (fails)
 #[test]
 fn a_release_file_that_cannot_be_read_is_an_error_that_names_it() {

@@ -39,7 +39,8 @@ run() {
 
 # good DIR: a tree where every file carries the header or is exempt.
 good() {
-    mkdir -p "$1/src" "$1/tools" "$1/docs" "$1/assets" "$1/packaging"
+    mkdir -p "$1/src" "$1/tools" "$1/docs" "$1/assets" "$1/packaging" \
+        "$1/crates/scope-analyze/dictionary"
     { hdr '// '; echo '//! A module.'; } >"$1/src/lib.rs"
     { hdr '// '; echo '/* A header. */'; } >"$1/tools/x.h"
     { echo '#!/usr/bin/env bash'; hdr '# '; echo 'set -eu'; } >"$1/tools/run.sh"
@@ -49,6 +50,7 @@ good() {
     { hdr '# '; echo 'on: push'; } >"$1/release.yml"
     { hdr '# '; echo '/target'; } >"$1/.gitignore"
     { hdr '# '; echo '[Service]'; } >"$1/agent.service"
+    { hdr '# '; echo '[Socket]'; } >"$1/sender.socket"
     { hdr '<!-- ' ' -->'; echo '# Guide'; } >"$1/docs/guide.md"
     { hdr '<!-- ' ' -->'; echo '<svg/>'; } >"$1/assets/icon.svg"
     { hdr '{{!-- ' ' --}}'; echo '<!DOCTYPE html>'; } >"$1/tools/about.hbs"
@@ -57,6 +59,9 @@ good() {
     echo '{}' >"$1/data.json"
     echo 'version = 4' | tee "$1/Cargo.lock" >"$1/tools/Cargo.lock"
     echo 'card=8086:1521 mode=adapter' >"$1/packaging/capture-recorder.conf"
+    for f in reasons words fields; do
+        printf 'form/1 version=1\n' >"$1/crates/scope-analyze/dictionary/$f.tsv"
+    done
 }
 
 # 1. the positive case
@@ -100,6 +105,8 @@ bad no-rule docs/other.html < <(hdr '<!-- ' ' -->'; echo '# Guide')
 bad other-conf packaging/other.conf < <(hdr '# '; echo 'card=8086:1521 mode=adapter')
 bad empty-file Cargo.toml </dev/null
 bad service-without-header agent.service < <(echo '[Service]')
+bad other-tsv crates/scope-analyze/dictionary/other.tsv < <(printf 'form/1 version=1\n')
+bad tsv-elsewhere docs/reasons.tsv < <(printf 'form/1 version=1\n')
 
 # The check makes no temporary file, so an unusable temporary directory cannot hide a bad file.
 d=$tmp/bad-tmpdir

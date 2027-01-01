@@ -41,7 +41,7 @@ fn a_killed_test_run_leaves_no_process() {
     if let Some(told) = std::env::var_os(CHILD) {
         let env = Env::new("pa=idle;pb=idle,net:B");
         let (server, mut c) = env.client();
-        started_file(c.cmd(&start_line(&["pa", "pb"])));
+        started(c.cmd(&start_line(&["pa", "pb"])));
         let new = env.dir.path().join("group");
         fs::write(&new, server.group.id().to_string()).unwrap();
         fs::rename(new, told).unwrap();

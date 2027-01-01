@@ -49,12 +49,14 @@ fn a_capture_is_reserved_from_its_start_to_its_end() {
     let held = reservation_on(tmp.path());
     assert_eq!(held.end_systems, ["es-1"]);
     assert_eq!((held.who, held.why.as_str()), (client::default_who(), WHY));
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     let mut other = other_client(tmp.path());
-    other.stop(&file, None).expect_err("nobody else stops it");
+    other
+        .stop(&capture, None)
+        .expect_err("nobody else stops it");
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(&file));
+    assert_copied(tmp.path(), &mut m, &capture);
     assert_eq!(on(tmp.path()).reservations, []);
 }
 
@@ -66,16 +68,14 @@ fn a_capture_that_ended_without_a_stop_is_fetched() {
     let _server = serve(tmp.path(), "");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     let id = reservation_on(tmp.path()).id;
     let mut other = other_client(tmp.path());
     other.release(&id, None).unwrap();
     let second = other.start(start_command(), None).unwrap();
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(&file);
-    assert_copied(&mut m, &dest);
-    assert!(dest.is_file());
-    assert_eq!(file_on(tmp.path()), second);
+    assert_copied(tmp.path(), &mut m, &capture);
+    assert_eq!(capture_on(tmp.path()), second);
 }
 
 #[test]
@@ -121,8 +121,8 @@ fn a_disconnect_leaves_the_capture_for_the_next_connect() {
     let _server = serve(tmp.path(), "cap0=speed:1,loop");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
-    until(&w, &mut m, |m| m.frames["cap0"] > 0);
+    let capture = capture_on(tmp.path());
+    until(&w, &mut m, |m| m.frames["cap0"] > Some(0));
     let Phase::Running { elapsed } = m.phase else {
         panic!("{:?}", m.phase)
     };
@@ -139,34 +139,32 @@ fn a_disconnect_leaves_the_capture_for_the_next_connect() {
     until(&w, &mut m, |m| m.frames["cap0"] > first);
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(&file);
-    assert_copied(&mut m, &dest);
-    assert!(scope_file::open(&dest).is_ok());
+    assert_copied(tmp.path(), &mut m, &capture);
+    assert!(scope_file::open(&recording_of(tmp.path(), &capture)).is_ok());
 }
 
-/// The agent was killed in the capture and started again: the cut file is not copied as if it were the
-/// capture, and the reason is told.
+/// The agent was killed in the capture and started again: what the recorder has written comes, under the
+/// name that says that nobody saw its end.
 #[test]
-fn a_capture_cut_by_the_end_of_its_agent_is_not_copied() {
+fn a_capture_cut_by_the_end_of_its_agent_is_brought() {
     let tmp = tempfile::tempdir().unwrap();
     let mut server = serve(tmp.path(), "");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
-    until(&w, &mut m, |m| m.frames["cap0"] > 0);
+    until(&w, &mut m, |m| m.frames["cap0"] > Some(0));
     disconnect(&w, &mut m);
     server.child.kill().unwrap();
     server.child.wait().unwrap();
 
     // it waits for the recorder of the first
     let _next = serve(tmp.path(), "");
-    let _w = again(tmp.path(), &mut m);
-    assert_eq!(m.phase, Phase::Ready, "{}", said(&m));
-    assert_eq!(m.take_opened(), None);
-    let lines = texts(&m);
-    assert_eq!(lines[..2], [words::ENDED_AWAY, "The capture failed."]);
-    assert!(lines[2].contains(&format!("{file}.failed")), "{lines:?}");
-    assert!(!tmp.path().join("mac").join(&file).exists());
+    let w = again(tmp.path(), &mut m);
+    assert_eq!(texts(&m), [words::ENDED_AWAY]);
+    until_ended(&w, &mut m);
+    assert_eq!(here(tmp.path()), ["-A.pcapng.failed", ".table.bin"]);
+    let opened = m.take_opened().expect("the recording");
+    let run = scope_file::open(&opened).unwrap();
+    assert_ne!(run.channels[0].frames.len(), 0);
 }
 
 /// The connection was lost with the Stop, which never reached the agent: the next Connect stops the
@@ -177,25 +175,24 @@ fn a_connect_stops_the_capture_whose_stop_was_lost() {
     let _server = serve(tmp.path(), "cap0=speed:1,loop");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     m.stop().unwrap();
     w.leave();
     until_ended_unheard(&w);
     m.worker_gone();
     until_lost(tmp.path());
-    assert_eq!(file_on(tmp.path()), file, "it still runs");
+    assert_eq!(capture_on(tmp.path()), capture, "it still runs");
 
     let w = again(tmp.path(), &mut m);
     assert!(is_stopping(&m), "{:?}", m.phase);
     until_ended(&w, &mut m);
-    let dest = tmp.path().join("mac").join(&file);
-    assert_copied(&mut m, &dest);
-    assert!(scope_file::open(&dest).is_ok());
+    assert_copied(tmp.path(), &mut m, &capture);
+    assert!(scope_file::open(&recording_of(tmp.path(), &capture)).is_ok());
     let left = on(tmp.path());
     assert_eq!((left.captures, left.reservations), (vec![], vec![]));
 }
 
-/// The recording of the only channel ends while the capture runs: the file is copied, and the
+/// The recording of the only channel ends while the capture runs: what there is of it is copied, and the
 /// channel named, after a Stop and after a Connect to the ended capture alike.
 #[test]
 fn a_channel_that_stopped_early_is_named_after_the_copy() {
@@ -204,7 +201,7 @@ fn a_channel_that_stopped_early_is_named_after_the_copy() {
         let _server = serve(tmp.path(), "cap0=exit_after:5");
         let (mut w, mut m) = connect(tmp.path());
         start(&w, &mut m);
-        let file = file_on(tmp.path());
+        let capture = capture_on(tmp.path());
         until(&w, &mut m, |m| !m.channel_lines.is_empty());
         if away {
             disconnect(&w, &mut m);
@@ -214,9 +211,9 @@ fn a_channel_that_stopped_early_is_named_after_the_copy() {
             w.send(m.stop().unwrap());
         }
         until_ended(&w, &mut m);
-        let dest = tmp.path().join("mac").join(&file);
+        let dest = recording_of(tmp.path(), &capture).with_extension("pcapng.failed");
         assert_eq!(m.take_opened(), Some(dest), "{}", said(&m));
-        let lines = texts(&m);
+        let lines = told(&m);
         assert_eq!(lines.len(), 3, "away: {away}, {lines:?}");
         assert!(
             lines[0].starts_with("Channel A stopped recording early"),
@@ -249,7 +246,7 @@ fn a_channel_that_failed_at_the_stop_is_named_after_the_copy() {
             "The carrier is absent at the end read.",
             words::SAVED,
         ];
-        assert_eq!(texts(&m), lines, "away: {away}");
+        assert_eq!(told(&m), lines, "away: {away}");
     }
 }
 
@@ -263,7 +260,7 @@ fn a_failed_channel_and_a_card_that_was_not_put_back_are_both_named() {
         negotiating(tmp.path());
         let (mut w, mut m) = connect(tmp.path());
         start(&w, &mut m);
-        until(&w, &mut m, |m| m.frames["cap0"] == 2240);
+        until(&w, &mut m, |m| m.frames["cap0"] == Some(2240));
         break_the_card(tmp.path());
         if away {
             disconnect(&w, &mut m);
@@ -281,8 +278,8 @@ fn a_failed_channel_and_a_card_that_was_not_put_back_are_both_named() {
             CARD_LEFT[1],
             words::SAVED,
         ];
-        assert_eq!(texts(&m), lines, "away: {away}");
-        assert_eq!(m.frames["cap0"], 2240, "away: {away}");
+        assert_eq!(told(&m), lines, "away: {away}");
+        assert_eq!(m.frames["cap0"], Some(2240), "away: {away}");
     }
 }
 
@@ -297,8 +294,8 @@ fn a_connect_after_the_minute_fetches_the_file() {
         }
         let (w, mut m) = connect(tmp.path());
         start(&w, &mut m);
-        let file = file_on(tmp.path());
-        until(&w, &mut m, |m| m.frames["cap0"] == 2240);
+        let capture = capture_on(tmp.path());
+        until(&w, &mut m, |m| m.frames["cap0"] == Some(2240));
         disconnect(&w, &mut m);
         if card.is_some() {
             break_the_card(tmp.path());
@@ -311,17 +308,18 @@ fn a_connect_after_the_minute_fetches_the_file() {
             texts(&m),
             ["The capture ended while this program was not connected."]
         );
-        assert_eq!(m.frames["cap0"], 2240);
         until_ended(&w, &mut m);
-        let dest = tmp.path().join("mac").join(&file);
+        assert_eq!(m.frames["cap0"], Some(2240));
+        let dest = recording_of(tmp.path(), &capture);
         assert_eq!(m.take_opened(), Some(dest.clone()));
         let named = card.map_or_else(Vec::new, |[card, why]| vec![card, why, words::SAVED]);
-        assert_eq!(texts(&m), named);
+        assert_eq!(told(&m), named);
         assert_eq!(
             scope_file::open(&dest).unwrap().channels[0].frames.len(),
             2240
         );
-        assert!(!tmp.path().join("home/captures").join(&file).exists());
+        let left = fs::read_dir(tmp.path().join("home/captures")).unwrap();
+        assert_eq!(left.count(), 0);
 
         // it is done with: the next Connect shows the form
         let _w = again(tmp.path(), &mut m);
@@ -335,20 +333,24 @@ fn a_file_that_somebody_took_meanwhile_is_said_to_be_gone() {
     let _server = serve(tmp.path(), "");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
     disconnect(&w, &mut m);
     end_the_minute(tmp.path());
-    other_client(tmp.path()).discard(&file).unwrap();
+    let mut other = other_client(tmp.path());
+    for taken in other.files(None).unwrap() {
+        other.discard(&taken.name, None).unwrap();
+    }
 
     let w = again(tmp.path(), &mut m);
-    assert_eq!(m.phase, Phase::Ready, "the form can be used");
+    until_ended(&w, &mut m);
     assert_eq!(
         m.address_lines,
         [
             Line::good("The capture ended while this program was not connected."),
-            Line::error("Its file is no longer on the capture machine.")
+            Line::error("The file is no longer on the capture machine.")
         ]
     );
+    let w = again(tmp.path(), &mut m);
+    assert_eq!(m.phase, Phase::Ready, "the form can be used");
     start(&w, &mut m);
     assert_eq!(texts(&m), [""; 0], "gone with the next capture");
     disconnect(&w, &mut m);
@@ -361,7 +363,7 @@ fn a_new_run_takes_up_the_capture_that_the_last_one_lost() {
     let _server = serve(tmp.path(), "cap0=speed:1");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     drop(m);
     w.leave();
     until_ended_unheard(&w);
@@ -372,7 +374,7 @@ fn a_new_run_takes_up_the_capture_that_the_last_one_lost() {
     assert!(!reservation_on(tmp.path()).lost);
     w.send(m.stop().unwrap());
     until_ended(&w, &mut m);
-    assert_copied(&mut m, &tmp.path().join("mac").join(&file));
+    assert_copied(tmp.path(), &mut m, &capture);
     assert_eq!(on(tmp.path()).reservations, []);
 }
 
@@ -448,7 +450,7 @@ fn a_capture_of_another_program_is_neither_shown_nor_stopped() {
     let tmp = tempfile::tempdir().unwrap();
     let _server = serve(tmp.path(), "cap0=idle");
     let mut other = other_client(tmp.path());
-    let file = other.start(start_command(), None).unwrap();
+    let capture = other.start(start_command(), None).unwrap();
     let (w, mut m) = connect(tmp.path());
     assert_eq!(m.phase, Phase::Ready);
     let text = "es-1 is being captured by another program.";
@@ -456,7 +458,7 @@ fn a_capture_of_another_program_is_neither_shown_nor_stopped() {
     assert_eq!(m.back().own, None);
     disconnect(&w, &mut m);
     assert_eq!(texts(&m), [""; 0]);
-    assert_eq!(file_on(tmp.path()), file, "it runs on");
+    assert_eq!(capture_on(tmp.path()), capture, "it runs on");
 }
 
 /// Somebody was faster between the look and Start: the refusal says who, and so does the line under
@@ -496,7 +498,7 @@ fn the_end_of_the_viewer_neither_stops_nor_releases_the_capture() {
     let _server = serve(tmp.path(), "cap0=idle");
     let (w, mut m) = connect(tmp.path());
     start(&w, &mut m);
-    let file = file_on(tmp.path());
+    let capture = capture_on(tmp.path());
     let mut d = Dialog::new();
     (d.m, d.worker) = (m, Some(w));
     // for an answer it would wait longer than any machine needs for this
@@ -506,5 +508,5 @@ fn the_end_of_the_viewer_neither_stops_nor_releases_the_capture() {
     let took = t0.elapsed();
     assert!(took < LIMIT, "{took:?}");
     until_lost(tmp.path());
-    assert_eq!(file_on(tmp.path()), file);
+    assert_eq!(capture_on(tmp.path()), capture);
 }

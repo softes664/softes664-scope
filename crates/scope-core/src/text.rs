@@ -13,21 +13,31 @@ pub fn sign(negative: bool) -> &'static str {
     if negative { MINUS } else { "" }
 }
 
-/// Drift with 2 decimals and a U+2212 minus: `−0.16`.
+/// A signed difference, exact to the ns: `640 ns`, `−12.345 us`, `4.000 120 ms`, `0 ns`. Only
+/// a negative value carries a sign.
 #[must_use]
-pub fn fmt_ppm(ppm: f64) -> String {
-    let s = format!("{ppm:.2}");
-    match s.strip_prefix('-') {
-        Some(rest) if rest.chars().any(|c| c != '0' && c != '.') => format!("{MINUS}{rest}"),
-        Some(rest) => rest.to_owned(),
-        None => s,
-    }
+pub fn fmt_diff(d_ns: i64) -> String {
+    fmt_diff_wide(i128::from(d_ns))
 }
 
-/// A MAC address as `02:00:00:01:02:20`.
+/// [`fmt_diff`] of an i128, for the difference of two markers anywhere on the i64 axis.
 #[must_use]
-pub fn fmt_mac(mac: [u8; 6]) -> String {
-    mac.map(|b| format!("{b:02x}")).join(":")
+pub fn fmt_diff_wide(d_ns: i128) -> String {
+    let sign = sign(d_ns < 0);
+    let a = d_ns.unsigned_abs();
+    if a < 1_000 {
+        format!("{sign}{a} ns")
+    } else if a < 1_000_000 {
+        format!("{sign}{}.{:03} us", a / 1_000, a % 1_000)
+    } else {
+        let frac = a % 1_000_000;
+        format!(
+            "{sign}{}.{:03} {:03} ms",
+            a / 1_000_000,
+            frac / 1_000,
+            frac % 1_000
+        )
+    }
 }
 
 #[cfg(test)]
@@ -41,15 +51,15 @@ mod tests {
     }
 
     #[test]
-    fn drift_with_u2212_and_no_negative_zero() {
-        assert_eq!(fmt_ppm(-0.16), "\u{2212}0.16");
-        assert_eq!(fmt_ppm(0.004), "0.00");
-        assert_eq!(fmt_ppm(-0.004), "0.00");
-        assert_eq!(fmt_ppm(50.0), "50.00");
-    }
-
-    #[test]
-    fn mac_is_six_lower_case_hex_pairs() {
-        assert_eq!(fmt_mac([0x02, 0, 0, 0x1B, 0xC2, 0x20]), "02:00:00:1b:c2:20");
+    fn diff_formatting_ns_us_ms() {
+        assert_eq!(fmt_diff(0), "0 ns");
+        assert_eq!(fmt_diff(640), "640 ns");
+        assert_eq!(fmt_diff(-999), "\u{2212}999 ns");
+        assert_eq!(fmt_diff(1_000), "1.000 us");
+        assert_eq!(fmt_diff(-12_345), "\u{2212}12.345 us");
+        assert_eq!(fmt_diff(999_999), "999.999 us");
+        assert_eq!(fmt_diff(1_000_000), "1.000 000 ms");
+        assert_eq!(fmt_diff(4_000_120), "4.000 120 ms");
+        assert_eq!(fmt_diff(-5_123_456_789), "\u{2212}5123.456 789 ms");
     }
 }

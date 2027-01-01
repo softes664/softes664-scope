@@ -17,6 +17,9 @@
 //! after the spawn the guard writes [`PID_LINE`] and the recorder's pid to stderr: an agent that has
 //! to SIGKILL a stuck guard kills the recorder by that pid first.
 //!
+//! The recorder runs on the processors that are not for sending ([`mod@cores`]); the guard itself, as the
+//! agent, on any.
+//!
 //! Messages go out with `writeln!`, not `eprintln!`: stderr is a pipe to the agent, and once the
 //! agent is gone a failed `eprintln!` panics, which would leave the recorder running.
 
@@ -28,6 +31,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use softes664_traffic_sender::cores::{self, Processors};
 
 use crate::signals;
 
@@ -43,6 +48,10 @@ const KILL_AFTER_ENV: &str = "SCOPE_TEST_KILL_MS";
 
 /// Start of the stderr line with the recorder's pid.
 pub const PID_LINE: &str = "agent-guard: recorder pid ";
+
+/// The stderr line of a recorder that could not be kept to its processors.
+const NOT_KEPT: &str =
+    "agent-guard: the recorder runs on any processor: sched_setaffinity failed\n";
 
 /// Exit code when the program cannot be started.
 const EXIT_SPAWN: u8 = 127;
@@ -120,6 +129,11 @@ pub fn run(argv: &[OsString]) -> ExitCode {
     let mut command = Command::new(program);
     command.args(args);
     ignore_sighup(&mut command);
+    match cores::of_this_machine() {
+        Ok(Some(shares)) => keep_to(&mut command, shares.recording),
+        Ok(None) => {}
+        Err(e) => elog!("agent-guard: the recorder runs on any processor: {e}"),
+    }
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -183,6 +197,31 @@ fn ignore_sighup(command: &mut Command) {
     };
     // SAFETY: between fork and exec `ignore` only calls signal(2), which is async-signal-safe.
     unsafe { command.pre_exec(ignore) };
+}
+
+/// Has `command` start its program on `processors` alone. When the system does not do it, the program is
+/// started all the same and [`NOT_KEPT`] stands on its stderr.
+#[expect(
+    unsafe_code,
+    reason = "pre_exec and libc FFI (write), each block with its SAFETY comment"
+)]
+fn keep_to(command: &mut Command, processors: Processors) {
+    let keep = move || {
+        if processors.keep_this_thread().is_err() {
+            // SAFETY: write(2) of a constant.
+            unsafe {
+                libc::write(
+                    libc::STDERR_FILENO,
+                    NOT_KEPT.as_ptr().cast(),
+                    NOT_KEPT.len(),
+                )
+            };
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec `keep` only makes the system calls sched_setaffinity(2) and write(2), and
+    // allocates nothing.
+    unsafe { command.pre_exec(keep) };
 }
 
 /// Exit code for the child's status: its code, or 128 + the signal that killed it.

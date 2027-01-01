@@ -3,16 +3,19 @@
 <!-- softes664-scope: capture and visualization tool of softes664 -->
 # The capture analyzer
 
-`scope-analyze` judges one transmit test run of an End System (ES) from two files: the configuration
-table the End System ran and a capture of its link on network A. It prints plain lines for a
-machine to read and ends with `PASS`, `FAIL` or one `ERROR` line.
+`scope-analyze` judges a transmit test of an End System (ES) from its configuration table and the
+captures of its links on networks A and B. One run judges the capture of one network, another kind of run
+compares the two: whether each frame of a VL on both networks is on both, the same and at nearly the same
+time. Each run prints plain lines for a machine to read and ends with `PASS`, `FAIL` or one `ERROR` line.
+**A recording of both networks is right only when all three runs end with `PASS`**: A, B and the comparison.
 
 **It is an aid for development. It is not a qualified tool, and its verdict is no evidence for a
 certification.**
 
-It judges its inputs (sections "The table", "The capture" and "Limits"), the frames of the End System
-(TOR-TXCAP-030 to 040, 043 and 101), their places in the schedule (050), their times (091, 094 and
-095) and their sequence numbers across a loss of the link (077), and it prints the values of the run.
+A run on one capture judges its inputs (sections "The table", "The capture" and "Limits"), the frames of
+the End System (TOR-TXCAP-030 to 040, 043 and 101), their places in the schedule (050), their times (091,
+094 and 095) and their sequence numbers across a loss of the link (077), and it prints the values of the
+run. What the comparison judges stands in section "The comparison of A and B".
 
 `TOR-TXCAP-nnn` is the number of a requirement for this tool. Each check has the number of its
 requirement, and this page mostly gives the three digits alone. The documents with the requirements
@@ -28,8 +31,9 @@ fails when a sub-VL has nothing to send. The capture does not show whether the t
 whoever runs the test has to see to it.
 
 **How to get it.** The program is in every archive of
-[Releases](https://github.com/softes664/softes664-scope/releases/latest), beside `softes664-scope`. The
-one in the archive `linux-x86_64-musl` is static (TOR-TXCAP-001): it needs no library of the machine it
+[Releases](https://github.com/softes664/softes664-scope/releases/latest), beside `softes664-scope`: leave
+the two in one folder, and the viewer starts it by itself when you open a recording with its table
+([guide.md](guide.md#the-analyzers-result)). The one in the archive `linux-x86_64-musl` is static (TOR-TXCAP-001): it needs no library of the machine it
 runs on.
 
 Or build it from a checkout, for the machine at hand:
@@ -49,12 +53,18 @@ tools/build-agent.sh scope-analyze     # builds, prints the path of the program
 ## Command line
 
 ```
-scope-analyze --table <file> --capture <file> --net A
+scope-analyze --table <file> --capture <file> --net <A|B> [--result <file>]
+scope-analyze --table <file> --capture-a <file> --capture-b <file> [--result <file>]
 ```
 
-- `--table`: the configuration table. `--capture`: the capture. `--net`: the network judged, `A`.
-- Each option is given exactly once, in any order. The word after an option is its value, whatever
-  it holds. Any other word, `--net=A` or a path alone among them, is an unknown option.
+- `--table`: the configuration table. `--capture`: the capture. `--net`: the network judged, `A`
+  or `B`. This run judges one capture of one network.
+- `--capture-a`, `--capture-b`: the captures of networks A and B. One of these options makes the run the
+  comparison, which takes neither `--capture` nor `--net`.
+- `--result`: also write what the run found to this new file, for a program to read (section "The
+  result file"). It changes nothing of the output.
+- Each option of the run is given exactly once, `--result` at most once, in any order. The word after an option is its value,
+  whatever it holds. Any other word, `--net=A` or a path alone among them, is an unknown option.
 - A relative path is taken from the working folder.
 - There is no option for the version: it is the first line of every output.
 
@@ -74,7 +84,7 @@ one loss of the link and the sequence number of one frame is changed:
 
 ```
 $ scope-analyze --table tx_100.table.bin --capture tx_100.pcapng --net A
-tool 0.1.0
+tool 0.6.0
 option net=A
 input table tx_100.table.bin
 input capture tx_100.pcapng
@@ -98,15 +108,16 @@ The same traffic without these two changes gives no failure line and ends with `
 
 1. `tool <version>`.
 2. One `option net=<value>` line for each `--net` with a value, in the order of the command line,
-   also when the value is not `A`.
-3. One `input <role> <path>` line for each file given, every `--table` before every `--capture`;
-   `input <role> unreadable <path>` when the file cannot be read or is no regular file (a folder, a
-   device, a pipe). The path is the rest of the line.
+   also when the value is neither `A` nor `B`.
+3. One `input <role> <path>` line for each file given, the role being the name of its option, in the
+   order `table`, `capture`, `capture-a`, `capture-b`; `input <role> unreadable <path>` when the file
+   cannot be read or is no regular file (a folder, a device, a pipe). The path is the rest of the line.
 4. Then either one `ERROR <cause>` line, or the failure lines, the value lines and the verdict,
    `PASS` or `FAIL`.
 
 The first lines are complete before any refusal: every file given is read. An option without a
-value has no line.
+value has no line, and `--result` never has one. The two sections below are those of a run on one capture; the lines of the comparison
+stand in section "The comparison of A and B".
 
 ### Failure lines
 
@@ -152,9 +163,9 @@ values are `none`; the pause lines are there, with `entries=none`.
 
 ## The table
 
-The table is refused unless it is a configuration table of format version 5 in this form:
+The table is refused unless it is a configuration table of format version 6 in this form:
 
-- the header: the magic, format version 5, header size 64, `total_size` equal to the length of the
+- the header: the magic, format version 6, header size 64, `total_size` equal to the length of the
   file and of the layout, the CRC-32, the records in their places without gaps;
 - `late_reaction` 1 or 2, `late_m` and `accident_limit` at least 1, `speed` 10, 100 or 1000, bits 24
   and 25 of `mac_const` set, `ip_ttl` at least 1, `vl_count` 1 to 65534, `sched_count` 1 to 65535;
@@ -163,10 +174,16 @@ The table is refused unless it is a configuration table of format version 5 in t
 
 | Record | Values |
 |---|---|
-| VL | `lmax` 64 to 1518; `dir` 1 (transmit) or 2 (receive); `bag_ms` a power of 2, 1 to 128; `networks` 1 to 3; transmit: `sub_vl_count` 1 to 4, `src_partition` 0 to 31, `rx_slots` 0; receive: `sub_vl_count` and `src_partition` 0, `rx_slots` 1 to 4 |
-| port | `mode` 1 (sampling), 2 (queuing) or 3 (SAP); `dir` 1 or 2; `vl_index` that of a VL record; `partition` 0 to 31; `max_msg` at least 1, queuing and SAP at most 8192; `queue_depth` 0 for sampling, else at least 1; `src_udp` at least 1 for transmit, 0 for receive; `sub_vl` 0 for receive; the name 1 to 31 bytes of 0x21 to 0x7E, then bytes 0 |
+| VL | `lmax` 64 to 1518; `dir` 1 (transmit) or 2 (receive); `bag_ms` a power of 2, 1 to 128; `networks` 1 to 3; transmit: `sub_vl_count` 1 to 4, `src_partition` 0 to 31, `rx_slots`, `integrity`, `redundancy` and `skew_max_ms` 0; receive: `sub_vl_count` and `src_partition` 0, `rx_slots` 1 to 4, `integrity` and `redundancy` 1 (on) or 2 (off), `skew_max_ms` at least 1 with `redundancy` 1, else 0 |
+| port | `mode` 1 (sampling), 2 (queuing) or 3 (SAP); `dir` 1 or 2; `vl_index` that of a VL record; `partition` 0 to 31; `max_msg` at least 1, queuing and SAP at most 8192; `queue_depth` 0 for sampling, else at least 1; `src_udp` at least 1 for transmit, 0 for receive; `sub_vl` 0 for receive; `rx_network` 0 for transmit, 0 to 2 for receive; the name 1 to 31 bytes of 0x21 to 0x7E, then bytes 0 |
 | port, its destination | a transmit SAP port: `dst_udp`, `dst_kind`, `dst_user_id` and `dst_partition` 0; every other port: `dst_udp` at least 1 and `dst_kind` 1 (multicast, `dst_user_id` and `dst_partition` 0) or 2 (unicast, `dst_partition` 0 to 31, for a receive port its own partition) |
 | schedule entry | `time` below 128000 us; `actions` 1 to 3; `vl_index` that of a VL record with the TX action, else 0xFFFF |
+
+A table of format version 5 is refused too (`ERROR table format_version 5, expected 6`), though the viewer
+still reads it.
+
+`integrity`, `redundancy`, `skew_max_ms` and `rx_network` are settings of reception. Their values are checked
+here and used for nothing else: they change no verdict on the frames.
 
 A table in this form is refused when it breaks a rule between its records:
 
@@ -183,23 +200,30 @@ A table in this form is refused when it breaks a rule between its records:
   one before it, the last entry of a period and the first of the next included.
 
 Left to the End System's own check of its table: equal port names, the destination End System and
-the message size of receive ports, and every rule that needs a value of the board.
+the message size of receive ports, `rx_network` of a receive port against the settings of its VL,
+`skew_max_ms` against the BAG, and every rule that needs a value of the board.
 
 ## The capture
 
 The capture is a pcapng file (draft-ietf-opsawg-pcapng-06) of the capture recorder,
-`softes664-capture-agent`, in the form below. Anything else is an input error, also the other two files of
-a capture: the `*.scope.pcapng` of the viewer ([file-format.md](file-format.md)) and the classic pcap of
-`capture --pcap`.
+`softes664-capture-agent`, in the form below. Anything else is an input error, also a `*.scope.pcapng`
+([file-format.md](file-format.md)) and the classic pcap of `capture --pcap`.
 
-**How to get one.** `softes664-scope capture --recording` puts the recorder's file of each network beside
-the capture file, and `--table` takes the table of the same run:
+**How to get one.** `softes664-scope capture` brings the recording of each network, unchanged, and puts the
+table of the same run beside it. The viewer's dialog does the same.
 
 ```
-softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --recording --seconds 10 \
-    -o run.scope.pcapng
-scope-analyze --table es-1.bin --capture run-A.pcapng --net A
+softes664-scope capture --host ssh://alice@capture-host --table es-1.bin --seconds 10 -o run
+scope-analyze --table run.table.bin --capture run-A.pcapng --net A
+scope-analyze --table run.table.bin --capture run-B.pcapng --net B
+scope-analyze --table run.table.bin --capture-a run-A.pcapng --capture-b run-B.pcapng
 ```
+
+Each network has a file and a run of its own. J, the limits, the lines of the VLs and the opening are
+those of the network and may differ between the two. A capture given with the other network fails 030 at
+every frame of the End System, unless an input error ends the run before. These two runs say nothing of
+the two copies of a frame on A and B, neither of their content nor of the time between them: that is the
+third run. It repeats no check of the other two, so its `PASS` alone is no verdict on the End System.
 
 - Take only a file without `.failed` after its name, from a `capture` that ended with status 0. A
   recording that ended early has no statistics block and is an input error.
@@ -215,19 +239,24 @@ and does not check them. The values in `packaging/capture-recorder.conf` are the
 be wrong.
 
 The tests of the analyzer build captures of this form themselves
-(`crates/scope-analyze/tests/common/pcapng.rs`). It has read one recording of a real
-card so far, fetched as above: 7591 frames of an End System on an I340 at 100 Mb/s, 2026-12-25, verdict
-`PASS`. That shows that it reads the form, no more.
+(`crates/scope-analyze/tests/common/pcapng.rs`). It has judged a recording of an
+End System, fetched as above: 7591 frames on an I340 at 100 Mb/s, 2026-12-25, verdict `PASS`. That shows that it
+reads the form, no more. On 2026-12-27 it took recordings of known frames from two ports of an I350. For one capture,
+5600 frames per network at 100 Mb/s, all three runs ended with `PASS`. The comparison alone also passed for three
+more, one of them at 10 Mb/s and one with a link lost on B; these are not sent as their table says, so the runs
+on one network fail, as they should.
 
 The blocks, in either byte order: one Section Header Block, one Interface Description Block, any
-number of Enhanced Packet Blocks, one Interface Statistics Block that ends the file.
+number of Enhanced Packet Blocks, one Interface Statistics Block that ends the file. Before, between and
+behind the packets there may be any number of clock blocks: every Interface Statistics Block but the last.
 
 | Block | Fields | Options needed | Options allowed |
 |---|---|---|---|
 | Section Header | version 1.0; section length -1 or the rest of the file | `shb_userappl` | `shb_hardware`, `shb_os` |
 | Interface Description | link type 1 (Ethernet); reserved 0; snap length 0 or at least the largest `lmax` of the table + 18 | `opt_comment`, `if_hardware` | `if_name`, `if_tsresol` 6 or 9 (6 when absent), `if_fcslen` 0, `if_tsoffset` 0 |
 | Enhanced Packet | interface 0; captured length equal to the original length and not above a snap length other than 0 | | `opt_comment`, `epb_dropcount` 0, `epb_flags` with bits 1, 5 to 8 and 11 to 31 clear |
-| Interface Statistics | interface 0 | `opt_comment`, `isb_ifdrop` 0, `isb_osdrop` 0 | `isb_starttime`, `isb_endtime`, `isb_ifrecv`, `isb_filteraccept`, `isb_usrdeliv` |
+| Clock block | interface 0; a stamp below 2^63 ns and above that of the clock block before it | `opt_comment` | none |
+| Interface Statistics, the last | interface 0 | `opt_comment`, `isb_ifdrop` 0, `isb_osdrop` 0 | `isb_starttime`, `isb_endtime`, `isb_ifrecv`, `isb_filteraccept`, `isb_usrdeliv` |
 
 - The two total lengths of a block are equal, a multiple of 4 and inside the file, and its fields,
   data and options fit in it. The list of options ends at the end of the block, after
@@ -251,8 +280,31 @@ number of Enhanced Packet Blocks, one Interface Statistics Block that ends the f
   the link was lost.
 - The numbers of these lines are decimal, without a leading zero, at most 4294967295.
 - A stamp is below 2^63 ns and at most twice `stamp_acc_ns` below the largest stamp before it.
+- A clock block is a reading of the card's clock against that of the host, the computer that records. Its
+  comment, the fields parted by one blank, says that the host's clock was between P and Q when the card's
+  clock showed the stamp of the block:
+
+  ```
+  softes664-clock/1 before_ns=P after_ns=Q link=L boot=U
+  ```
+
+  P and Q are decimal, without a leading zero, below 2^63, Q at least P and at most P + 10000; L is `up` or
+  `down`; U, the boot of the host, five groups of 8, 4, 4, 4 and 12 lower-case hex digits joined by hyphens,
+  the same in all clock blocks of the file.
+- A file with clock blocks has `if_tsresol` 9. No packet behind a clock block has a stamp more than
+  `stamp_acc_ns` below that of the block.
+- Any two clock blocks fit the rates of the two clocks. With D the time between their stamps, and e(D) =
+  D x (`timebase_ppb` + 50000) / (10^9 - `timebase_ppb`), rounded up, the time between them on the host's
+  clock can lie from D - e(D) to D + e(D): Q of the later one less P of the earlier one is at least D - e(D),
+  P of the later one less Q of the earlier one at most D + e(D).
+
+Clock blocks are judged in every run and change no line of a run on one capture. A file without them can be
+judged by itself, but not compared. `softes664-capture-agent` writes them from its version 0.2.0 on (its
+document calls them readings of the card's clock); an analyzer before 0.3.0 refuses a file with them.
 
 ## Limits
+
+These are the limits of a run on one capture. The comparison has none of them.
 
 J is the transmit lateness of the network that the table allows: 40000 ns and the time that one
 frame of each transmit VL of the network, of its `lmax` and 20 bytes more, takes at the speed of the
@@ -382,7 +434,7 @@ TOR-TXCAP-mmm failed` and still judge the others:
 ## Pauses and placement
 
 The schedule here is the TX entries of the table: the entries with the TX action whose VL is a
-transmit VL on network A, period after period. The capture does not say where in the schedule it
+transmit VL on the network, period after period. The capture does not say where in the schedule it
 begins, nor how many entries went by while the link was lost. The analyzer finds both.
 
 **A pause** lies between two consecutive frames of the End System when the capture marks a loss of
@@ -424,7 +476,8 @@ checks").
 A frame missing without a mark puts the frames on one side of it one entry off. The next pause takes
 this up when it is long enough, about as many entries as the schedule takes to repeat (7 in the
 sample table, 16 ms). Past a shorter pause the lines go on, through several such pauses if need be,
-up to the end or back to the beginning of the capture. Look where the lines begin or end.
+up to the end or back to the beginning of the capture. Look where the lines begin or end, or use
+`--result`: the file names the missing entry itself where it can (section "Where no placement fits").
 
 050 compares VLs only, so it does not show every missing frame. It has no line when all TX entries
 from the missing one to the end of the capture, or back to its beginning, are of the same VL: always
@@ -436,8 +489,8 @@ but for the cases of section "What the timing checks do not see".
 
 ### What a capture needs to be judged
 
-With n the TX entries of a period on network A (56 in the sample table), a capture without these is
-an input error, the first in this order, unless 091 fails:
+With n the TX entries of a period on the network (56 in the sample table on network A), a capture
+without these is an input error, the first in this order, unless 091 fails:
 
 - every segment has at least n frames, and one of them at least 2 x n + 1;
 - no pause is longer than one hour by its two stamps;
@@ -461,7 +514,8 @@ value pause before=800 after=801 losses=1 pause_ns=457999280 entries=none
 value vl vl_id=0x0011 frames=583 entries=none spread_ns=none
 ```
 
-Such a run says nothing of what the other checks would find.
+Such a run says nothing of what the other checks would find. Its result file can still tell where the
+frames lie (section "Where no placement fits").
 
 ### Runs that last long
 
@@ -507,6 +561,17 @@ grows with about the third power of the pauses.
 frames, 56 TX entries a period) with one pause of five periods was tried with a frame missing without a
 mark before the pause and with one missing after it. The placement took at most 0.03 s each time. With
 a frame 300 us late in place of the missing one, the run takes no placement.
+
+**With `--result`** a failing run over pauses can search a second time, after the checks: when 091
+passes, no placement fits and none is told, for the first frame that does not fit any more (section
+"Where no placement fits"). The first search ends early when the frames between two pauses fit nowhere
+even by themselves; the second one still goes through the pauses before them, until the frames up to the
+fault fit together, or to its end when they do not. So with many pauses a run that fails can last as long
+with `--result` as the longest searches below, though it ends quickly without the option. The second search
+has the same bound, the same 1 GiB and no time limit either. If it lasts too long, stop it and run without
+`--result`: the output and the verdict are the same. A capture of a million frames with 100 pauses
+and a frame missing after the last one took 0.17 s (a PC with Linux, x86-64, release build), the last
+capture of the table below with a wrong frame at its end 1650 s; without the wrong frame it took 1642 s there.
 
 Times of the placement alone, without reading the files and without the checks. These and the ones
 above are from an Apple M5, release build, one run each or the best of several. All captures are made
@@ -573,6 +638,7 @@ What the lines tell:
 - A whole VL early or late against the others fails 095 alone. 094 never fails without 095.
 - The latest frame is the latest by the one rate that fits all frames best. When many frames are late,
   or a frame is missing, it can lie far from the place of the fault.
+- A result file (`--result`) names the late frame itself where it can, not the one after it.
 - 094 takes the frames on the entries of the VL, whatever VL they carry. With lines of 050, read those
   first.
 - 091 compares every pair of frames of a VL, over pauses too. So a clock a little too fast passes for
@@ -626,13 +692,337 @@ ns. For entries 1 ms apart and a BAG of 1 ms d is 2000000; with J 500000, acc 20
 1495791 ns is long enough, as (1495791 + 500000 + 2 x 2000) x 1000100000 is not below 2000000 x
 999995000, and one of 1495790 ns is not.
 
+## The comparison of A and B
+
+This run holds the two captures against each other, over the time both of them cover. It makes no check of
+the sections before: it does not place the frames in the schedule and judges no frame by itself. It takes
+the table and each capture as sections "The table" and "The capture" say, each capture with the acc and t
+of its own set-up line.
+
+**What has to hold.** Two boots are an input error. The files do not show the rest: where it does not hold,
+either verdict can be wrong.
+
+- Both captures are of one host and one boot of it, as those of one `capture` are.
+- When the recording starts, each link is up at the speed of the table and settled, or still down.
+- One cable of at most 100 m leads from the End System to each card, nothing else between.
+- A link that was lost is back before the recording ends.
+
+**Host time.** The clocks of the two cards have nothing in common, so the analyzer turns each stamp into
+the time of the host by the clock blocks. The result is a range that holds the true time for certain: it
+counts with P and Q of the clock blocks next to the stamp, with acc, and with e of the time to them (section
+"The capture"). With clock blocks 500 ms apart, Q - P 10 us, acc 2 us and t 20000 it is up to about 49 us wide. The
+frames have no part in this, so a network that is late by the same time in every frame is seen.
+
+**The frames compared** are those of the End System, by the source address of the network of the file, whose
+destination address is that of a transmit VL on both networks. Every other record is passed over.
+
+**The common time** goes from the later of the two first clock blocks (its Q) to the earlier of the two last
+ones (its P). A frame is **judged** when the whole range of its host time lies at least 500025 ns inside: its
+copy is then in the other file, if it was sent in time. The 500025 ns are 0.5 ms on a host clock that is
+50 ppm fast.
+
+**The copy** of a frame is the frame of the other network with the same VL and the same sequence number (the
+last byte) that is nearest to it in time, when it is also the nearest one the other way round and less than
+127 BAG away. It need not be judged itself. A frame of fewer than 15 bytes has no number, so it has no copy.
+
+**A gap** is a place in a file between two frames of the End System in a row, of any VL, before the first or
+after the last (without a frame the whole file), in which the link was lost: the marks or the totals count a
+loss there. The place before the first frame is also one when the first clock block has `link=down`. The
+copies of the frames sent meanwhile are lost, so a judged frame without a copy is excused when it lies
+beside a gap of the other file: from 500025 ns before the frame in front of the gap to 500025 ns after the
+frame behind it, the ranges of host time counted in full; on a side without a frame there is no limit. Two
+frames that 124 would fail are no copies of each other when one of them lies beside
+a gap: each is then judged alone.
+
+| Check | Fails at |
+|---|---|
+| 121 | a judged frame without a copy that no gap excuses. A frame sent twice on one network fails here too, one of the two, unless a gap excuses it |
+| 123 | a judged frame that is not as long as its copy, or differs from it in a byte other than those of the source address |
+| 124 | a judged frame sent for certain more than 0.5 ms before or after its copy: the whole range of the time between them is above 500025 ns, either way |
+
+When both frames of a pair are judged, 123 and 124 fail at both. Without a failure the comparison still gives
+no verdict, but an input error,
+
+- when the range of the time between a judged frame and its copy goes beyond 499975 ns either way (125): the
+  time may be above 0.5 ms or not. With ranges as wide as above, copies up to about 400 us apart get a verdict;
+- then, when a transmit VL on both networks has no judged frame with a copy (127). Record for longer. Two
+  files given the wrong way round end here too, unless a frame has the source address of the other network:
+  then the run judges that frame, and any end is possible.
+
+So `PASS` says: every judged frame has its copy, equal and in time, but for those counted in `no_copy`, and
+each transmit VL on both networks has at least one pair.
+
+A run in which the link of B was lost once, one byte of a frame of B was changed, one frame of B is missing
+and another one is 0.8 ms late:
+
+```
+$ scope-analyze --table run.table.bin --capture-a run-A.pcapng --capture-b run-B.pcapng
+tool 0.6.0
+input table run.table.bin
+input capture-a run-A.pcapng
+input capture-b run-B.pcapng
+FAIL TOR-TXCAP-121 frame A 223 1796919299.018030180 no copy on the other network
+FAIL TOR-TXCAP-123 frame A 57 1796919297.513015130 byte 50 is not that of its copy
+FAIL TOR-TXCAP-123 frame B 53 1796919297.636474685 byte 50 is not that of its copy
+FAIL TOR-TXCAP-124 frame A 253 1796919299.305033050 its copy came 813825 to 843859 ns later
+FAIL TOR-TXCAP-124 frame B 194 1796919299.429260343 its copy came -843859 to -813825 ns later
+value setup net=A card=8086:150e mode=adapter stamp_acc_ns=2000 timebase_ppb=20000 evidence=VP-TX/CAP-1/example agent=0.3.1 config_sha256=cc2adcc1c90e4c19dacd06731cff26df7fc32a9bf66d556f6e4ef6125eb7988e
+value setup net=B card=8086:150e mode=adapter stamp_acc_ns=2000 timebase_ppb=20000 evidence=VP-TX/CAP-1/example agent=0.3.1 config_sha256=cc2adcc1c90e4c19dacd06731cff26df7fc32a9bf66d556f6e4ef6125eb7988e
+value file net=A skipped=0 frames=288 judged=288 readings=14 losses=0 damaged=0
+value file net=B skipped=0 frames=250 judged=250 readings=14 losses=1 damaged=0
+value common_ns=3075968000
+value gap net=B before=103 after=104 losses=1 length_ns=415000679 no_copy=37
+value copy vl_id=0x0011 pairs=167 skew_min_ns=7019 skew_max_ns=843859
+value copy vl_id=0x0012 pairs=83 skew_min_ns=7037 skew_max_ns=52963
+FAIL
+```
+
+The place of a failure line is `frame <A|B> <record from 1> <stamp>`, record and stamp those of the file of
+that network. The value lines, printed after `PASS` and `FAIL` alike, network A before B:
+
+| Line | Value |
+|---|---|
+| `value setup net=<net> <fields>` | the set-up line of the capture, as given |
+| `value file net=<net> skipped=<n> frames=<n> judged=<n> readings=<n> losses=<K> damaged=<D>` | the records that are no frames of the End System on this network; the frames compared; those of them that are judged; the clock blocks; the losses of the link and the damaged frames counted while it was lost |
+| `value common_ns=<n>` | the length of the common time, ns |
+| `value gap net=<net> before=<r> after=<r> losses=<n> length_ns=<n> no_copy=<n>` | one line per gap, in file order: the records of the frames around it, `start` or `end` where there is none; its losses (0 only with `start` and `link=down`); the host time between the middles of the ranges of the two frames, an end of the common time in place of a missing one, 0 when that is negative; the judged frames of the other file it excuses, each counted in the first gap it lies beside |
+| `value copy vl_id=<id> pairs=<n> skew_min_ns=<n> skew_max_ns=<n>` | one line per transmit VL on both networks, in the order of the table: its pairs with a judged frame, and the least and the most by which B may be later than A in them, below 0 when B is earlier; `none` without a pair |
+
+### What the comparison does not see
+
+- A copy missing at the start or the end, outside the common time or too near to its ends: compare `judged`
+  with `frames`.
+- **A silence beside a loss of its link.** A network that falls silent with its link up and loses the link
+  only later is excused for all of that time. Compare each `value gap` line with the cut you made: a gap
+  that is much longer, or one without a cut, is a fault.
+- A network late by a whole cycle of 255 sequence numbers, with the same bytes in every frame.
+- A step of the clock of a card that is smaller than the error of the clock blocks and the rates together. With
+  clock blocks as above it can be up to 90 us, and the times between the copies there are wrong by as much.
+- A frame missing on both networks, or wrong on both in the same way: the runs on one capture judge that.
+
+## The result file
+
+`--result <file>` writes what a run found in a form for a program: where each frame lies in the
+schedule, each pair of a comparison, and a reason with a code at every place that is wrong or could not
+be judged. The output names less: some checks print only the first of several faults, and where no
+placement fits its lines can name frames that are right. Both kinds of run take the option, and the output
+and the exit status are those of the run without it.
+
+**Its life.** The file is always a new one. When anything is at the path (a file, a folder, a link) or no
+file can be made there, the run ends with an `ERROR` line that names `--result`, and what is there stays
+as it is. A wrong command line makes no file. Everything but the last line is written and put on the disk
+first, then the last line, and only then does the run print more than its first lines. So **a file whose
+last line is not `PASS`, `FAIL` or `ERROR ...` is not whole**: its run was cut off. A file that cannot be
+written is removed; one that cannot be removed either is left empty.
+
+The run of section "Output" with `--result tx_100.result` leaves this file, shortened here at each
+`...`:
+
+```
+softes664-result/1 reasons=3
+sha256 table 8e81cc40890522a8c6729e5a0826072dbc9bcd5706c907e5f7d75d866676c2e0
+sha256 capture 2f82da3d56f99ccc4b33febdfe75e836c6c2024226813449a0a96ac596c8abf2
+tool 0.6.0
+option net=A
+...
+value spread_ns=1565
+placement fits=yes
+part frames=2040 openings=8
+section frames=2040 rate_ppb=-158.42 spread_ns=1565
+frame 1 0 0 1565
+frame 2 0 3 925
+...
+frame 2040 39 179 1095
+reason failure SEQ-001 TOR-TXCAP-040 frame 1500 found=231 expected=230 before=1496
+reason failure SEQ-001 TOR-TXCAP-040 frame 1503 found=231 expected=232 before=1500
+FAIL
+```
+
+1. `softes664-result/1 reasons=<version>`: the form of the file and the version of its reasons.
+2. One `sha256 <role> <digest>` line per input file, of the bytes that were judged, `none` for a file that
+   cannot be read. It shows which files the result belongs to.
+3. The output, but its last line.
+4. The detail lines, below. Those of a run that ends in a defect of a file are one reason alone.
+5. The last line of the output.
+
+The detail lines of a run on one capture, in this order:
+
+| Line | Meaning |
+|---|---|
+| `placement fits=<yes\|no\|several\|none>` | whether a placement of the frames in the schedule fits; `several`: more than one does, and they differ in a pause; `none`: none was taken |
+| `part frames=<n> openings=<n>` | the frames placed together, and how many entries of a period the first of them may lie on |
+| `section frames=<n> rate_ppb=<n> spread_ns=<n>` | the rate of the card's clock and the spread of these frames, as in the value lines |
+| `frame <record> <period> <entry> <delay>` | the place of a frame: periods from that of the first frame, the index of its entry in the schedule of the table, from 0, and its delay, ns |
+| `stray <record>` | in a placement that is told: a frame of the End System of no VL |
+| `unplaced <record>` | a frame of the End System without a place |
+| `lost <part> <period> <entry> <count> <time>` | in a placement that is told: `count` TX entries in a row, from this one on, have no frame, and a loss of the link is marked there; `time` is that of the first, as a stamp. `part` is always 1 |
+
+With `yes` every frame has its place. With `several` the frames before the first pause in doubt have
+their places, with `none` for the rate, the spread and the delays, and the others are `unplaced`. With `no`
+and `none` either a placement is told, or every frame is `unplaced` (section "Where no placement fits").
+
+Those of the comparison:
+
+| Line | Meaning |
+|---|---|
+| `pair <record of A> <record of B> <low> <high>` | a frame and its copy, one of them judged at least: B came `low` to `high` ns after A, below 0 when before it |
+| `excused <A\|B> <record>` | a judged frame without a copy, beside a gap of the other capture |
+| `unjudged <A\|B> <record>` | a frame of a VL on both networks that is neither judged nor in a pair line |
+
+**A reason** is `reason <kind> <code> <requirement> <place>` and then its values, `<key>=<value>`:
+
+- the kind is `failure`, `not-judged` (a check that was not made, or a question left open) or `input-error`
+  (a defect of a file);
+- the place is `frame <record>`, in the comparison `frame <A|B> <record>`, `entry <part> <period> <entry>`
+  with the numbers of the detail lines, `vl <id>`, `run` or `file <role>`.
+
+The frames come first, in the comparison those of A, then the entries, the VLs and the run; at one place the
+codes in their order. A run that passes has no reason. One that fails has every `failure` and `not-judged`
+there is, also where the output names only the first; section "Where no placement fits" has the exceptions.
+One that ends in an `ERROR` line has the reasons why there is no verdict and says nothing about the frames
+without one: for a defect of a file that defect alone, else every cause of the
+first group that has one (the column `group` below).
+
+The codes are in `crates/scope-analyze/dictionary/reasons.tsv`, a table with tabs between its columns.
+Its first line gives its form and version, its second the names of the columns:
+
+| Column | Holds |
+|---|---|
+| `code`, `state` | the code; `live`, or `withdrawn` for one that no run gives any more |
+| `kind`, `requirement`, `place` | what the reason line has for them |
+| `description` | what is wrong, in a few words |
+| `fields` | the header fields concerned, whose bytes `fields.tsv` gives |
+| `values` | the keys of the values in their order, each with its form |
+| `when` | what has to be so for the condition to be judged |
+| `group` | for a run without a verdict: only the reasons of the lowest group are given |
+| `lines` | which detail lines stand before such a reason |
+
+`words.tsv` beside it explains the words of these columns. A later version may add codes; the number in
+the first line of the result file goes up then.
+
+### Where no placement fits
+
+The nearest placement, on which the output rests then, follows every fault it meets: one missing frame
+moves all frames after it. So the file does not give its places. It looks for a placement of which most
+frames keep the schedule and the others do not, and says one of two things:
+
+- **A placement is told**: only this one can be that of the capture. A `part` and a `section` line follow, a
+  line `frame` or `stray` for each frame of the End System, and the `lost` lines. The rate and the spread are
+  those of the frames **in range**, which all fit together within Ls. A frame **out of range** has a delay
+  below 0 or above that, its distance from an entry of its VL. Two frames can have one entry. Periods count
+  from the earliest entry these lines name.
+- **Not determined**: every frame is `unplaced`, and one reason at most says how far the capture fits.
+
+From a run on the sample in which frame 1000 is 300 us late and the frame after 1401 is missing:
+
+```
+placement fits=no
+part frames=2239 openings=8
+section frames=2239 rate_ppb=-158.42 spread_ns=1568
+frame 1 0 0 1568
+...
+frame 1000 17 153 300490
+...
+frame 1401 25 0 715
+frame 1402 25 5 476
+...
+reason failure TIME-015 TOR-TXCAP-151 frame 1000 vl=0x0011 distance=300490
+reason failure SEQ-001 TOR-TXCAP-040 frame 1405 found=146 expected=145 before=1399
+reason failure TIME-016 TOR-TXCAP-149 entry 1 25 3 count=1 vl=0x0011 at=1796919298.272272197
+reason failure TIME-013 TOR-TXCAP-050 run
+FAIL
+```
+
+The output of this run has 599 lines of 050, from frame 1402 to the last one, and its value lines hold for the
+nearest placement: a rate of 524006.29 ppb and a spread of 3997584 ns. Where a placement is told, take these
+numbers from the detail lines.
+
+With `fits=none` a placement can be told too. In the run of section "What a capture needs to be judged", with
+a pause and frame 1200 late, it counts the entries of the pause, and the late frame has its reason:
+
+```
+lost 1 14 51 200 1796919296.897272418
+reason failure TIME-015 TOR-TXCAP-151 frame 1200 vl=0x0013 distance=300871
+```
+
+| Code | Place | Says |
+|---|---|---|
+| TIME-013 | run | no placement fits; in every run with `fits=no` |
+| TIME-014, TIME-015 | frame | out of range in a placement told: before its entry (014) or after it (015), by `distance` |
+| TIME-016 | entry | `count` TX entries in a row, from this one on, have no frame, and no loss of the link is marked there; `vl` and `at` are the VL and the time of the first |
+| TIME-017 | entry | `count` frames are in range at this one entry. Which of them is too many is not told |
+| TIME-018 | frame | not determined: the first frame with which no placement fits the capture up to it. Frames of TIME-020 count by their VL alone, not by their time |
+| TIME-019 | run | not determined: the frames before the first pause fit, those of TIME-020 again by their VL alone; the frames after it were not looked at (091 fails in a capture with a pause) |
+| TIME-020 | frame | too close to others of its VL, which keep the BAG without it. `other` is the nearest of them, `distance` the time between the two, `least` the shortest one allowed |
+| TIME-021 | frame | too close to the frame `other`; which of the two is out of its time is not determined |
+
+A time is `none` when it would lie below 0. TIME-018 and TIME-019 are of the kind `not-judged`, the others are
+failures.
+
+**Frames closer than the BAG allows.** A late frame is too close to each frame of its VL that comes soon after
+it. The file has one reason for it, at the late frame: TIME-015 where a placement is told, else TIME-020. When
+all other frames fit, there is no TIME-018 beside TIME-020; nor beside the only TIME-021 of a run, when all fit
+without the time of one of its two frames. In a capture with a pause that is asked of the frames before the
+first pause alone, and TIME-019 says so. In one without a pause TIME-020 then stands without both, as in the
+first 60 frames of the sample with frame 31 late by 300 us, too few for a placement to be told:
+
+```
+reason failure TIME-020 TOR-TXCAP-152 frame 31 other=38 distance=15700320 least=15797361
+```
+
+TIME-020 and TIME-021 also come with `fits=yes`, but not for a VL that has a frame out of range or an entry of
+two frames in a placement told. TIME-021 names one pair for each VL, the first. When several frames near each
+other are at fault, TIME-020 can name one that was sent in time.
+
+**When a placement is told.** It rests on something the capture cannot show: that the End System kept to one run
+of its table, that both clocks kept their tolerances (100 ppm and `timebase_ppb`), and that more than half of
+the frames were in time everywhere. If all frames but one were late by the same time, that one would be told as
+early. If you doubt this, use only the reasons of the other checks and TIME-013. What the capture has to show:
+
+- Of the VLs with the largest BAG, with m TX entries in a period, it has at least 2 x m + 1 frames, and of any
+  that many in a row more than half are in range. The same holds with n for all VLs whose BAG is long enough
+  that the drift of the clocks cannot hide an entry; at least two VLs have to be so, if the network has two. In
+  the sample table m is 8 and n is 56: a little more than two periods do.
+- No frame out of range could be in range at another entry.
+- Of the first two of these frames, and of the last two, at least one is in range.
+
+**"Not determined"** says that these conditions do not hold, not that the frame named is wrong: a frame in time
+can be the first that does not fit, after one that came late. The run fails as before. Such cases are a reset of
+the End System; a schedule that goes on earlier or later from some frame on; two frames in the wrong order, each
+in range; a silence of about 10 minutes with a BAG of 128 ms, or less with a large `timebase_ppb`; a short
+capture; half of the frames out of range in one place, however long the capture is; a frame a little out of
+range while the others use much of Ls. From a run in which every frame from 1101 on comes 300 us too early:
+
+```
+reason not-judged TIME-018 TOR-TXCAP-150 frame 1101
+reason failure TIME-021 TOR-TXCAP-153 frame 1101 other=1098 distance=7700080 least=7798201
+...
+reason failure TIME-013 TOR-TXCAP-050 run
+```
+
+**What a told placement leaves open:**
+
+- why a frame came late or not at all, and a frame sent at the wrong time that still fits with the others;
+- which entry a frame out of range was meant for. It gets one of the two of its VL beside its stamp: the one
+  without a frame in range, or the nearer. With a BAG of 4 ms a frame 3 ms late lies 3 ms after its entry when
+  the next frame is in time, but 1 ms before the next entry when it is the last of its VL;
+- entries before the first and after the last frame in range, and a frame missing where a loss is marked: it is
+  counted in the `lost` line;
+- a reset in the last few frames: each of these can be told as out of range.
+
+**Reasons that are missing.** In a run with a pause in which no placement fits, the file has no reason, before
+the pause or after it, of 036, 037, 038, 043 and 101, of the UDP length of a whole datagram and the UDP checksum
+(035), nor of a number after a pause (077) unless it is 0, also where a placement is told. With `fits=none`
+reasons of the kind `not-judged` say so at the run, with `fits=no` nothing does: there the output alone has
+these failures, by the nearest placement.
+
 ## Input errors
 
 The first that applies ends the run with one `ERROR` line, in this order:
 
-1. the command line, its first defect in the order of the words: an unknown option, an option given
-   twice, an option without its value, a `--net` other than `A`, a path that a line cannot show;
-   then a missing option;
+1. the command line, its first defect in the order of the words: an unknown option, `--net` or
+   `--capture` in a comparison, an option given twice, an option without its value, a `--net` other than
+   `A` or `B`, a path that a line cannot show; then a missing option;
 2. a table that cannot be read, a capture that cannot be read;
 3. the table: its form, the header first, then the VL, the port and the entry records, each record in
    turn; then the rules between its records;
@@ -648,30 +1038,51 @@ The first that applies ends the run with one `ERROR` line, in this order:
 7. after all checks and only when none failed, a step that could hide a missing frame (section "A step
    that could hide a missing frame").
 
-A missing option is always named, also when another defect is the cause.
+In the comparison the capture of A comes before that of B in 2 and in 4, each judged in full, and in place
+of 5 to 7 there are:
+
+- what cannot be compared: a capture without a clock block, two boots, a table without a transmit VL on
+  both networks;
+- after its checks and only when none failed, first 125, then 127 (section "The comparison of A and B").
+
+With `--result` there are two more. A file that cannot be made comes after the command line and before
+2. One that cannot be written takes the place of any other end of the run, a verdict too.
+
+A missing option is always named, also when another defect is the cause; `--result` is never missing.
 
 ```
 ERROR missing option --table --capture --net
 ERROR argument 1 is an unknown option; missing option --table --capture --net
-ERROR option --net value outside its set: A; missing option --capture
+ERROR option --net value outside its set: A or B; missing option --capture
 ERROR option --table path not UTF-8 or with a backslash or a control character
+ERROR option --result no new file can be made at its path
 ERROR table unreadable
 ERROR capture at byte 0: not a pcapng file, it begins with 0x4d3cb2a1
 ERROR capture snaplen 100, expected 0 or at least 1536, the largest lmax of the table + 18
 ERROR capture record 5 has 1537 captured bytes, expected at most the snaplen 1536
+ERROR table has no transmit VL on network B
 ERROR segment 2 of the capture has 30 ES frames, expected at least 56, the TX entries of a period
 ERROR the longest segment of the capture has 95 ES frames, expected at least 113, the TX entries of two periods + 1
 ERROR pause 1 of the capture lasts 3600457999280 ns, expected at most 3600000000000
 ERROR two fitting placements of the frames give a VL another number of TX entries in a pause
 ERROR the step from frame 150 to frame 151 is so long that the jitter could hide a missing frame
+ERROR option --net is none of the comparison; missing option --capture-b
+ERROR capture-a record 55 at byte 7788: stamp is 9000090 ns below that of a clock block before it, more than stamp_acc_ns
+ERROR capture-b at byte 6804: before_ns and after_ns do not fit an earlier clock block at the rates of the two clocks
+ERROR capture-a has no clock block, so it cannot be compared
+ERROR capture-a and capture-b are of two boots of the host
+ERROR table has no transmit VL on both networks
+ERROR frame A 57 1796919297.513015130 and its copy may lie more than 0.5 ms apart: B is 490486 to 508714 ns behind A
+ERROR VL 0x0012 has no frame with a copy in the time both captures cover
 ```
 
-`argument <n>` counts the words after the program's name from 1, `segment <n>` and `pause <n>` those
-of the capture in file order from 1; `record <n>` and `frame <n>` give the number of the record, as
-in a failure line. No cause repeats a word of the command line: a refused word is named by its place
-or its option. The lines before the cause show a refused path or `--net` value; an unknown option
-they do not show, so count the words to find it. One defect is named, the first one found, which
-within the header or a record need not be the first in the order of its bytes.
+`argument <n>` counts the words after the program's name from 1, `segment <n>` and `pause <n>` those of
+the capture in file order from 1; `record <n>` and `frame <n>` give the number of the record, as in a
+failure line, `frame` in the comparison with the network before it. No cause repeats a word of the
+command line: a refused word is named by its place or its option. The lines before the cause show a
+refused path or `--net` value; an unknown option they do not show, so count the words to find it. One
+defect is named, the first one found, which within the header or a record need not be the first in the
+order of its bytes.
 
 ## Exit status
 
@@ -684,15 +1095,15 @@ byte for byte, in any working folder and environment.
 
 ## Memory
 
-A run needs several times the memory its two files take, up to 29 times in the measurements below.
+A run needs several times the memory its files take, up to 29 times in the measurements below.
 Files that fit in the memory of the machine can still be too large for a run. It has no limit of its
 own and does not check beforehand: when the machine has too little memory, the run ends abnormally,
 without a verdict or an `ERROR` line and never with the exit status of `PASS`.
 
-A run holds both files whole, a record of each packet, the entry and the datagram of each frame of
-the End System, and every failure line until all are sorted. The search for the sizes of the pauses
+A run on one capture holds both files whole, a record of each packet, the entry and the datagram of each
+frame of the End System, and every failure line until all are sorted. The search for the sizes of the pauses
 takes up to about 1 GiB more for what it remembers (section "Runs that last long"), and gives it
-back before the checks. A correct capture takes about 370 bytes a frame beside the file. The most
+back before the checks; the second search of a run with `--result` comes after them. A correct capture takes about 370 bytes a frame beside the file. The most
 memory a run held, measured on macOS (Apple silicon, release build), against the size of its two
 files:
 
@@ -704,13 +1115,24 @@ files:
 | 100000 frames of 61 bytes, nearly each failing nine checks, six in seven a tenth | 9.6 MB | 274 MB, 29 times |
 | a table of 33.5 million schedule entries, refused by its header | 268 MB | 271 MB, 1.0 times |
 
+The comparison holds all three files whole at the same time. It was measured once, on Linux (x86-64, release
+build), with two captures of a million frames each: a right pair took about 0.9 GB, its files included, and
+0.6 s once they were decoded. Of the four shapes tried, three of them made up to be slow, the most was 1.7 GB.
+
+With `--result` a run also holds its reasons, and the place of each frame until the file is written. On
+captures of a million frames each (Linux, x86-64, release build) that was at most 251 MB more,
+and the run took at most 3.9 s longer than without the option, the time of the disk not counted.
+These captures were made up to cost much: comparisons with several reasons at every frame, whose largest file
+has 11 million lines and 873 MB, and runs without a pause in which no placement fits.
+
 ## The rules of the crate
 
 The analyzer has to give the same verdict on the same files everywhere, and may never pass over a
 defect of its input in silence. So its code keeps rules the rest of the repository does not. They
 hold for `crates/scope-analyze` and for `crates/scope-decode`, the library that decodes its frames
-and tables. The analyzer decodes only what a check of its own needs: the console log and the classic
-pcap, which only the viewer reads, are decoded in `scope-core` and `scope-file`.
+and tables and holds the rules between the records of a table. The analyzer decodes only what a check of
+its own needs: the console log and the classic pcap, which only the viewer reads, are decoded in
+`scope-core` and `scope-file`.
 
 - **A workspace of its own.** The analyzer is no member of the root workspace: it has its own
   `Cargo.lock` and release profile. That profile checks arithmetic overflow (`overflow-checks = true`)
@@ -738,9 +1160,13 @@ pcap, which only the viewer reads, are decoded in `scope-core` and `scope-file`.
   the network, so that the same input gives the same output on every machine; a test that has to run
   the binary under a deadline says so in an `#[expect(..., reason = "...")]` at that site. The two
   files have the same settings and repeat the workspace's two limits (function length, complexity).
-- **Strict input.** A decoder never skips input in silence. The table decoder returns what it read
-  and a list of diagnostics, each with its place (header offset or record); the capture decoder stops
-  at the first defect and gives its place (file offset and record).
+- **Strict input.** A decoder never skips input in silence; `table::read` of the library, for the
+  viewer, is the one exception. The table decoder returns what it read and a list of diagnostics,
+  each with its place (header offset or record); the capture decoder stops at the first defect and
+  gives its place (file offset and record).
+- **A copy of the dictionary.** The three files of `crates/scope-analyze/dictionary/` come from the
+  documents of the requirements and are never edited here. A test compares the codes in
+  `src/result/codes.rs` with the live ones there both ways, and another one asks that a run gives each.
 - **The `Implements:` line.** The doc comment of an item of the analyzer that implements a tool
   requirement ends with `Implements: TOR-TXCAP-nnn, ...`. The library has no such lines: they stand
   on the analyzer's functions that call it.

@@ -8,6 +8,7 @@ use scope_decode::table::{ACT_TX, Entry, NO_VL, Table};
 use super::super::tx_entries;
 use super::*;
 use crate::checks::testkit::{sample, with_tx100};
+use crate::cli::Net;
 
 /// An entry at `time_us` of VL record `vl` with the actions `action`.
 fn entry(time_us: u32, vl: u16, action: u8) -> Entry {
@@ -31,10 +32,10 @@ fn with_entries(entries: Vec<Entry>) -> Table {
 }
 
 #[test]
-fn the_tx_entries_of_network_a_in_schedule_order() {
+fn tor_txcap_050_the_tx_entries_of_each_network_in_schedule_order() {
     let t = with_entries(vec![
         entry(500, 1, ACT_TX),
-        // Not of the list: no TX bit; a VL of network B only; a receive VL.
+        // Of neither list: no TX bit; a receive VL. VL record 4 is on network B only, 0 on both.
         entry(600, NO_VL, 0),
         entry(700, 4, ACT_TX),
         entry(800, 3, ACT_TX),
@@ -42,14 +43,15 @@ fn the_tx_entries_of_network_a_in_schedule_order() {
         entry(3000, 2, ACT_TX),
     ]);
     assert_eq!(
-        tx_entries(&t),
+        tx_entries(&t, Net::A),
         [tx(0, 500, 1), tx(4, 1000, 0), tx(5, 3000, 2)]
     );
+    assert_eq!(tx_entries(&t, Net::B), [tx(2, 700, 4), tx(4, 1000, 0)]);
 }
 
 /// The schedule of the sample table: VL records 0, 1, 2 and 2 at 1, 2, 3 and 67 ms.
 fn sample_schedule() -> Schedule {
-    Schedule::new(tx_entries(&sample()))
+    Schedule::new(tx_entries(&sample(), Net::A))
 }
 
 /// The schedule of the VLs `vls` ([`entries_of`]).
@@ -114,7 +116,7 @@ fn the_shortest_part_a_schedule_repeats() {
 #[test]
 fn the_bench_schedule_repeats_seven_entries() {
     with_tx100(|inputs| {
-        let s = Schedule::new(tx_entries(&inputs.table));
+        let s = Schedule::new(tx_entries(&inputs.table, Net::A));
         assert_eq!((s.len(), repeat(&s)), (56, (7, 16_000)));
     });
 }

@@ -8,7 +8,7 @@ use crate::gui::capture::tests::states;
 use crate::gui::chooser::tests::StandIn;
 
 const OPEN: &str = "Open…";
-const HERE: &str = "From this computer…";
+const HERE: &str = "Choose file…";
 
 /// The viewer without a file, its chooser replaced.
 fn empty() -> (Window, StandIn) {

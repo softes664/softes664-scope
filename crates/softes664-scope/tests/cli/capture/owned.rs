@@ -10,8 +10,7 @@ use super::*;
 const REFUSED: &str = "es-1 is reserved by tester@";
 
 /// What a `capture` that lost its connection says of the capture it had started.
-const ENDS_SOON: &str =
-    "; the agent ends the capture x.scope.pcapng within about a minute and keeps the file";
+const ENDS_SOON: &str = "; the agent ends the capture x within about a minute and keeps its files";
 
 /// [`capture`] of `tester` at the socket of `env`.
 fn testers(env: &CaptureEnv) -> std::process::Command {
@@ -32,9 +31,9 @@ fn nobody_else_stops_or_captures_its_end_system() {
     let mut job = Job::spawn(testers(&env));
     job.until("started");
     let mut other = Client::connect(&env);
-    let file = other.recorded();
+    let running = other.recorded();
     for line in [
-        &format!(r#"{{"cmd":"stop","file":"{file}"}}"#),
+        &format!(r#"{{"cmd":"stop","capture":"{running}"}}"#),
         r#"{"cmd":"start","ports":["cap0"],"speed_mbps":100}"#,
     ] {
         let refused = other.cmd(line);
@@ -62,7 +61,7 @@ fn nobody_else_stops_or_captures_its_end_system() {
     assert!(!r.stderr.contains("started"), "{}", r.stderr);
     assert!(!env.path("second.scope.pcapng").exists());
 
-    assert_eq!(other.running()["file"], file.as_str());
+    assert_eq!(other.running()["capture"], running.as_str());
     job.ctrl_c();
     let r = job.end();
     assert_eq!(r.code, Some(0), "{}", r.stderr);
@@ -91,21 +90,14 @@ fn the_end_system_is_free_before_the_fetch() {
     assert_eq!(fetched_frames(&env), 2240);
     assert!(env.host_files().is_empty(), "{:?}", env.host_files());
 
-    let (_, cmds, r) = scripted(&[
-        ("status", RUNNING),
-        ("stop", STOPPED),
-        ("fetch", ABC),
-        ("delete", DELETED),
-    ]);
+    let (_, cmds, r) = scripted(&[("status", RUNNING), ("stop", STOPPED)]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let want = [
-        "hello", "list", "reserve", "start", "status", "stop", "release", "fetch", "delete",
-    ];
-    assert_eq!(cmds, want);
+    let begin = ["hello", "list", "reserve", "start", "status", "stop"];
+    assert_eq!(cmds, [&begin[..], &WAY_HOME].concat());
 }
 
 /// A capture that this one does not end, as somebody released its reservation by the id: the file
-/// is fetched, and the capture that another client has started since is left alone.
+/// are fetched, and the capture that another client has started since is left alone.
 #[test]
 fn a_capture_whose_reservation_was_released_is_fetched() {
     let env = CaptureEnv::new();
@@ -131,11 +123,9 @@ fn a_capture_whose_reservation_was_released_is_fetched() {
     assert!(r.stdout.contains("2240 frames"), "{}", r.stdout);
     assert_eq!(fetched_frames(&env), 2240);
     let running = other.running();
-    assert_eq!(running["file"], started["file"], "{running}");
-    let mut left = env.host_files();
-    // the recorder's file of the running capture
-    left.retain(|f| !f.starts_with('.'));
-    assert_eq!(left, [started["file"].as_str().unwrap()]);
+    assert_eq!(running["capture"], started["capture"], "{running}");
+    let name = started["capture"].as_str().unwrap();
+    assert_eq!(env.host_files(), [format!(".{name}-A.rec")]);
     drop(server);
     env.assert_no_leftovers();
 }
@@ -146,7 +136,7 @@ fn a_refused_reservation_starts_nothing() {
         "{\"ev\":\"error\",\"cmd\":\"reserve\",\
           \"msg\":\"es-1 is reserved by alice@laptop: board test\"}\n",
         "{\"ev\":\"error\",\"cmd\":\"reserve\",\
-          \"msg\":\"End System es-1 is being captured (y.scope.pcapng); stop it first\"}\n",
+          \"msg\":\"End System es-1 is being captured (y); stop it first\"}\n",
     ] {
         let (_, cmds, r) = scripted(&[("reserve", answer)]);
         assert_eq!(r.code, Some(1), "{}", r.stderr);
@@ -179,48 +169,41 @@ fn a_refused_start_leaves_the_end_system_free() {
 }
 
 #[test]
-fn a_killed_capture_leaves_its_file_and_a_free_end_system() {
+fn a_killed_capture_leaves_its_files_and_a_free_end_system() {
     let env = CaptureEnv::new();
     let server = env.serve(FAST);
     let mut job = Job::spawn(testers(&env));
     job.until("started");
     let mut other = Client::connect(&env);
-    let file = other.recorded();
+    let running = other.recorded();
     job.signal(libc::SIGKILL);
     let deadline = Instant::now() + WAIT;
     loop {
         let status = other.cmd(r#"{"cmd":"status"}"#);
         if status["reservations"] == json!([]) && status["captures"] == json!([]) {
-            assert_eq!(status["last"][0]["file"], file.as_str(), "{status}");
+            assert_eq!(status["last"][0]["capture"], running.as_str(), "{status}");
             break;
         }
         assert!(Instant::now() < deadline, "{status}");
         thread::sleep(Duration::from_millis(20));
     }
-    // The file is whole: it has its `stats`.
-    let kept = env.path("home/captures").join(&file);
-    let kept = scope_file::pcapng::read(&fs::read(kept).unwrap()).unwrap();
-    assert_eq!(kept.stats.expect("finished stats").drops, [0]);
+    // With the note it is whole: its recorder ended well.
+    let names = ["-A.pcapng", ".capture.json"].map(|end| format!("{running}{end}"));
+    let mut left = env.host_files();
+    left.sort();
+    assert_eq!(left, names);
+    let kept = scope_file::open(&env.path("home/captures").join(&names[0])).unwrap();
+    assert_eq!(kept.channels[0].frames.len(), 2240);
     drop((job, server));
     env.assert_no_leftovers();
 }
 
 #[test]
 fn inside_a_reservation_it_takes_and_releases_nothing() {
-    let (_, cmds, r) = scripted_in(
-        "b-7",
-        &[
-            ("status", RUNNING),
-            ("stop", STOPPED),
-            ("fetch", ABC),
-            ("delete", DELETED),
-        ],
-    );
+    let (_, cmds, r) = scripted_in("b-7", &[("status", RUNNING), ("stop", STOPPED)]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let want = [
-        "hello", "list", "start", "status", "stop", "fetch", "delete",
-    ];
-    assert_eq!(cmds, want);
+    let begin = ["hello", "list", "start", "status", "stop"];
+    assert_eq!(cmds, [&begin[..], &WAY_HOME[1..]].concat());
 
     let (_, cmds, r) = scripted_in("b-7", &[("start", REFUSED_START)]);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
@@ -242,8 +225,8 @@ fn a_lost_connection_says_what_becomes_of_the_capture() {
     let own = lost_at("status", "");
     assert!(own.ends_with(ENDS_SOON), "{own}");
     let inside = lost_at("status", "b-7");
-    let want = "; the capture x.scope.pcapng lasts as long as the reservation b-7, and the agent \
-                keeps the file (`softes664-scope status` shows both while they last)";
+    let want = "; the capture x lasts as long as the reservation b-7, and the agent \
+                keeps its files (`softes664-scope status` shows both while they last)";
     assert!(inside.ends_with(want), "{inside}");
 }
 
@@ -258,10 +241,10 @@ fn a_connection_lost_at_the_stop_or_the_release_fetches_nothing() {
     };
     let stop = last(&[("stop", CLOSE)]);
     assert!(stop.ends_with(ENDS_SOON), "{stop}");
-    // The capture has ended, and its file is whole.
+    // The capture has ended, and its files are whole.
     for answer in [CLOSE, STARTED] {
         let release = last(&[("stop", STOPPED), ("release", answer)]);
-        let want = "; x.scope.pcapng stays on the agent";
+        let want = "; the files of x stay on the agent";
         assert!(release.ends_with(want), "{release}");
     }
 }
@@ -271,10 +254,10 @@ fn a_connection_lost_at_the_stop_or_the_release_fetches_nothing() {
 fn a_start_without_an_answer_may_have_started_a_capture() {
     let own = lost_at("start", "");
     let want =
-        "; if a capture has started, the agent ends it within about a minute and keeps the file";
+        "; if a capture has started, the agent ends it within about a minute and keeps its files";
     assert!(own.ends_with(want), "{own}");
     let inside = lost_at("start", "b-7");
     let want = "; if a capture has started, it lasts as long as the reservation b-7, and the \
-                agent keeps the file (`softes664-scope status` shows both while they last)";
+                agent keeps its files (`softes664-scope status` shows both while they last)";
     assert!(inside.ends_with(want), "{inside}");
 }

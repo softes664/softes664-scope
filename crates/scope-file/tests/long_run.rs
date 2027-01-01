@@ -8,28 +8,31 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use scope_core::model::{CopySkew, Meta, RawChannel, Run, Warning, WarningKind};
+use scope_core::frame::FrameKind;
+use scope_core::model::{Fact, FactKind, Meta, RawChannel, Run};
 use scope_core::view::{ViewWindow, density, visible_range};
 use scope_file::{open, synth};
 
 /// Timeline width of the check, px.
 const WIDTH_PX: f32 = 1600.0;
 
-/// Checks that the synthetic `run` is on one time base: every frame paired with its copy, at the
-/// distance written, none over the limit.
-fn assert_copies_measured(run: &Run) {
-    let CopySkew::Measured {
-        pairs,
-        max_ns: Some(max_ns),
-        ..
-    } = run.copy_skew
-    else {
-        panic!("{:?}", run.copy_skew);
+/// Checks that the synthetic `run` is on one time base: every frame of A has its copy on B, at the
+/// distance written.
+fn assert_copies_at_their_distance(run: &Run) {
+    let [a, b] = &run.channels[..] else {
+        panic!("{} channels", run.channels.len());
     };
-    assert_eq!(pairs, run.channels[0].frames.len());
-    assert_eq!(run.count(WarningKind::CopySkew), 0);
-    let written = synth::SKEW_B_NS + synth::JITTER_NS.cast_signed();
-    assert!((synth::SKEW_B_NS..=written).contains(&max_ns), "{max_ns}");
+    assert_eq!(a.frames.len(), b.frames.len());
+    let jitter = synth::JITTER_NS.cast_signed();
+    let mut most = i64::MIN;
+    for (i, (a, b)) in a.frames.iter().zip(&b.frames).enumerate() {
+        assert_eq!((a.vl, a.sn, a.frag_k), (b.vl, b.sn, b.frag_k), "frame {i}");
+        let apart = b.t_ns - a.t_ns;
+        assert!(apart >= synth::SKEW_B_NS - jitter, "frame {i}: {apart}");
+        most = most.max(apart);
+    }
+    let written = synth::SKEW_B_NS..=synth::SKEW_B_NS + jitter;
+    assert!(written.contains(&most), "{most}");
 }
 
 #[test]
@@ -57,28 +60,13 @@ fn ten_minute_run_builds_under_5_s() {
     assert_eq!(written, 4687 * 56 * 2);
     assert!(open_s < 5.0, "model built in {open_s:.3} s, limit 5 s");
 
-    // all frames matched, no slot empty, both clocks fitted at −0.16 ppm
-    assert_eq!(run.channels.len(), 2);
+    // the synthetic run has no count of lost frames
+    let no_counts = FactKind::DropsUnknown { partly: false };
+    assert_eq!(run.facts, [Fact::of_run(no_counts)]);
     for c in &run.channels {
-        assert!(c.frames.iter().all(|f| f.slot.is_some()), "{:?}", c.net);
-        assert!(c.frames.iter().all(|f| f.twin.is_some()), "{:?}", c.net);
-        let fit = c.fit.as_ref().unwrap();
-        assert!((fit.drift_ppm + 0.16).abs() < 0.01, "{}", fit.drift_ppm);
-        // jitter 0..=1570 ns; the fitted line may sit a few ns off the generated one
-        assert!((1500..=1600).contains(&fit.spread_ns), "{}", fit.spread_ns);
+        assert!(c.frames.iter().all(|f| f.kind == FrameKind::Data));
     }
-    for k in [
-        WarningKind::Unmatched,
-        WarningKind::Missing,
-        WarningKind::CopyMissing,
-        WarningKind::PhaseAmbiguous,
-        WarningKind::NoFit,
-        WarningKind::Unparsed,
-        WarningKind::IncompleteMessage,
-    ] {
-        assert_eq!(run.count(k), 0, "{k:?}");
-    }
-    assert_copies_measured(&run);
+    assert_copies_at_their_distance(&run);
 
     // density over the whole span: at most one cell per pixel column of every row
     let t0 = run.channels.iter().map(|c| c.frames[0].t_ns).min().unwrap();
@@ -127,7 +115,7 @@ fn ten_minute_run_builds_under_5_s() {
 }
 
 #[test]
-fn one_minute_ab_run_pairs_every_fragment() {
+fn one_minute_ab_run_has_every_copy() {
     // the only A+B check with fragmented VLs, jitter and drift that runs by default
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("short_run");
     let _ = fs::remove_dir_all(&dir);
@@ -138,25 +126,11 @@ fn one_minute_ab_run_pairs_every_fragment() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(written, u64::from(synth::periods(1)) * 56 * 2);
     // the synthetic run has no count of lost frames
-    let no_counts = WarningKind::DropsUnknown { partly: false };
-    assert_eq!(run.warnings, [Warning::run(no_counts)]);
-    assert_copies_measured(&run);
-    let (a, b) = (&run.channels[0], &run.channels[1]);
-    assert_eq!((a.twins, b.twins), (Some(1), Some(0)));
-    for (c, other) in [(a, b), (b, a)] {
-        assert!(c.frames.iter().all(|f| f.slot.is_some()), "{:?}", c.net);
-        // every twin sits at the same (period, entry) on the other network
-        for f in &c.frames {
-            let tw = &other.frames[f.twin.expect("twin") as usize];
-            let at = |ch: &scope_core::model::Channel, s: (u16, u32)| {
-                let s = ch.vls[usize::from(s.0)].slots[s.1 as usize];
-                (s.period, s.entry)
-            };
-            assert_eq!(at(c, f.slot.unwrap()), at(other, tw.slot.unwrap()));
-        }
-    }
+    let no_counts = FactKind::DropsUnknown { partly: false };
+    assert_eq!(run.facts, [Fact::of_run(no_counts)]);
+    assert_copies_at_their_distance(&run);
     // some VL is fragmented
-    assert!(a.frames.iter().any(|f| f.frag_n > 1));
+    assert!(run.channels[0].frames.iter().any(|f| f.frag_n > 1));
 }
 
 /// FNV-1a 64 of the first `n` frames (stamp and bytes) of every channel of `cap`.

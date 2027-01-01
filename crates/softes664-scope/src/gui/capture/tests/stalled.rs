@@ -12,7 +12,7 @@ use std::thread;
 
 use egui_kittest::Harness;
 
-use super::live::{Live, act, click, copies, live, machine, reply, until};
+use super::live::{Live, act, click, copies, here, live, machine, reply, until};
 use super::worker::{LIMIT, line, said};
 use super::*;
 use crate::gui::capture::form::Action;
@@ -25,7 +25,7 @@ use crate::remote::proto::{self, Event};
 /// answers that do not come are waited for.
 const SOON: Duration = Duration::from_secs(15);
 
-/// The file of the capture.
+/// The recording of the capture, which has no note.
 const BYTES: &[u8] = b"file";
 
 /// Where the agent falls silent: it has answered `cmd` as often as `before` says, and gives
@@ -50,18 +50,19 @@ const fn at(cmd: &'static str, before: usize) -> Stall {
     }
 }
 
-/// The three waits of a `fetch`: for `data`, for more of the file and for `done`.
+/// The three waits of the `fetch` of the recording, the second one: for `data`, for more of the file and
+/// for `done`.
 const FETCH: [Stall; 3] = [
-    at("fetch", 0),
+    at("fetch", 1),
     Stall {
         bytes: "{\"ev\":\"data\",\"size\":4}\nf",
         copied: 1,
-        ..at("fetch", 0)
+        ..at("fetch", 1)
     },
     Stall {
         bytes: "{\"ev\":\"data\",\"size\":4}\nfile",
         copied: 4,
-        ..at("fetch", 0)
+        ..at("fetch", 1)
     },
 ];
 
@@ -86,17 +87,18 @@ struct Stalled {
 }
 
 /// What the agent answers to `cmd` when the dialog `had` this on it.
-fn answer_to(cmd: &str, had: Had) -> Vec<u8> {
+fn answer_to(cmd: &serde_json::Value, had: Had) -> Vec<u8> {
     use sha2::Digest as _;
-    match cmd {
+    match cmd["cmd"].as_str().unwrap() {
         "resume" if had == Had::Ended => line(&Event::error("resume", "not held")),
         "status" if had != Had::Running => line(&Event::Status {
             captures: Vec::new(),
             last: Vec::new(),
             reservations: Vec::new(),
+            max_capture_mb: 2000,
             owed: Vec::new(),
         }),
-        "fetch" => {
+        "fetch" if cmd["file"] == RECORDING => {
             let size = BYTES.len() as u64;
             let sha256 = proto::hex(&sha2::Sha256::digest(BYTES));
             let (data, done) = (Event::Data { size }, Event::Done { sha256 });
@@ -132,9 +134,9 @@ impl Stalled {
             let mut silent = false;
             for text in lines.map_while(Result::ok) {
                 let cmd: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let cmd = cmd["cmd"].as_str().unwrap();
-                let stalls = cmd == stall.cmd && count(&seen, cmd) == stall.before;
-                seen.lock().unwrap().push(cmd.to_owned());
+                let name = cmd["cmd"].as_str().unwrap();
+                let stalls = name == stall.cmd && count(&seen, name) == stall.before;
+                seen.lock().unwrap().push(name.to_owned());
                 if silent {
                     continue;
                 }
@@ -145,7 +147,7 @@ impl Stalled {
                 let bytes = if silent {
                     stall.bytes.into()
                 } else {
-                    answer_to(cmd, had)
+                    answer_to(&cmd, had)
                 };
                 // the client may have gone
                 let _ = stream.write_all(&bytes);
@@ -157,6 +159,8 @@ impl Stalled {
         if had == Had::Ended {
             d.m.choose_end_system("es-1");
             begun(&mut d.m);
+            let place = Place::under(dir.path().join("mac"));
+            d.m.on(Report::Kept(place));
             d.m.on(Report::Failed(Vec::new()));
             d.m.connect().unwrap();
         }
@@ -166,6 +170,7 @@ impl Stalled {
             d.m.back(),
             Arc::clone(&d.cancel),
             Box::new(|| {}),
+            Arc::clone(&d.commands),
         ));
         Self {
             dir,
@@ -185,12 +190,11 @@ impl Stalled {
             copied,
             ..
         } = self.stall;
-        let first = ["resume", "list", "tables", "status", "files"].contains(&cmd);
+        let first = ["resume", "list", "status", "files"].contains(&cmd);
         if !first || before > 0 {
             until(&mut self.h, "connected", |h| machine(h).connected());
         }
         match cmd {
-            "table" => act(&mut self.h, Action::Table("/t.bin".into())),
             "reserve" | "start" => {
                 let table = ChosenTable::here(&data("tx_100.table.bin"));
                 self.h.state_mut().d.m.set_table(table);
@@ -204,6 +208,12 @@ impl Stalled {
         let dir = self.dir.path().to_owned();
         let here = |_: &Harness<'_, Live>| copied == 0 || copies(&dir) == [copied];
         until(&mut self.h, "the bytes", here);
+        if cmd == "files" {
+            // its Cancel is another button than that of the Connect
+            until(&mut self.h, "the copy", |h| {
+                matches!(machine(h).phase, Phase::Fetching { .. })
+            });
+        }
     }
 
     fn got(&self, cmd: &str) -> bool {
@@ -238,7 +248,6 @@ fn cancel_is_not_held_wherever_the_dialog_waits() {
     let [a, b, c] = FETCH;
     let cases = [
         (at("list", 0), Had::Running),
-        (at("tables", 0), Had::Running),
         (at("status", 0), Had::Running),
         (at("resume", 0), Had::Running),
         (at("resume", 0), Had::Ended),
@@ -256,12 +265,13 @@ fn cancel_is_not_held_wherever_the_dialog_waits() {
         assert_soon(t0, &format!("Cancel, {stall:?}"));
         let words = match stall.cmd {
             "fetch" => words::COPY_CANCELLED,
+            "files" => words::ENDED_AWAY,
             _ => "",
         };
         assert_eq!(said(machine(&s.h)), words, "{stall:?}");
         until(&mut s.h, "the thread", |h| h.state().d.worker.is_none());
         s.ssh.assert_none_left(2);
-        assert_eq!(copies(s.dir.path()), [0; 0], "{stall:?}");
+        assert_eq!(here(s.dir.path()), [""; 0], "{stall:?}");
         assert!(!s.got("delete"), "{stall:?}");
     });
 }
@@ -275,13 +285,11 @@ fn the_end_of_the_viewer_leaves_no_ssh_whatever_is_waited_for() {
         (at("list", 0), runs),
         (at("list", 1), runs),
         (at("list", 1), none),
-        (at("tables", 0), runs),
         (at("status", 0), runs),
         (at("status", 1), runs),
         (at("status", 1), none),
         (at("resume", 0), runs),
         (at("files", 0), Had::Ended),
-        (at("table", 0), none),
         (at("reserve", 0), none),
         (at("start", 0), none),
         (at("stop", 0), runs),
@@ -299,11 +307,11 @@ fn the_end_of_the_viewer_leaves_no_ssh_whatever_is_waited_for() {
         assert_soon(t0, &format!("the end, {stall:?}"));
         s.ssh.assert_none_left(2);
         // a copy that is complete stays, whatever becomes of the agent's
-        let whole: &[u64] = match stall.cmd {
-            "delete" => &[BYTES.len() as u64],
+        let whole: &[&str] = match stall.cmd {
+            "delete" => &["-A.pcapng"],
             _ => &[],
         };
-        assert_eq!(copies(s.dir.path()), whole, "{stall:?}");
+        assert_eq!(here(s.dir.path()), whole, "{stall:?}");
         assert_eq!(count(&s.got, "delete"), usize::from(stall.cmd == "delete"));
     });
 }
@@ -359,7 +367,6 @@ fn a_session_let_go_of_leaves_no_ssh_whatever_is_waited_for() {
     let mut cases = Vec::new();
     for (stall, had) in [
         (at("list", 1), Had::Nothing),
-        (at("table", 0), Had::Nothing),
         (at("status", 1), Had::Running),
     ] {
         cases.extend([false, true].map(|quit| (stall, had, quit)));

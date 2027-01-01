@@ -12,10 +12,9 @@
 # that it can record with. With a port whose card has none the agent does not start.
 #recorder = "/usr/local/bin/softes664-capture-agent"
 #recorder_config = "/etc/softes664-scope/capture-recorder.conf"
-
-# Folders of configuration tables besides `tables` in the data folder; `*` and `?` match within one
-# path component, e.g. ["/srv/builds/*/tables"].
-#table_roots = []
+# The maximum size of one capture in MB (10^6 bytes), its recordings of A and B together. The agent
+# stops a capture that reaches it, unless the capture was started with a maximum of its own.
+#max_capture_mb = 2000
 
 # One entry per capture port: the host's interface, the End System it is cabled to, and the network
 # ("A" or "B") of that cable. An End System has at most one port per network.

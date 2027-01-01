@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStderr, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 
 use super::recording::FileEnd;
 use crate::agent::guard::PID_LINE;
@@ -28,14 +28,19 @@ pub(super) struct Live {
     /// The guard running the recorder.
     pub guard: Child,
     pub log: Arc<Mutex<ErrLog>>,
-    pub reader: Option<JoinHandle<()>>,
     /// The lock of the port, held as long as guard or recorder runs.
     pub lock: Arc<Watch>,
     pub network: Network,
     /// The bare name of the recorder's file while it is written.
     pub recording: String,
-    /// Its file has its first two blocks: it records.
-    pub started: bool,
+    /// The frames read in it so far.
+    pub frames: Arc<AtomicU64>,
+    /// Not all of its frames are among them: the file cannot be read any more, or was not to its end.
+    pub uncounted: bool,
+    /// When its file was seen to have its first two blocks: it records.
+    pub started: Option<String>,
+    /// When guard and recorder were seen to be gone.
+    pub ended_at: Option<String>,
     /// Its recorder was asked to end while it still ran, or the agent itself has got its signal.
     pub asked: bool,
     /// Its recorder, which has lost its guard, got its SIGINT ([`Live::interrupt`]).
@@ -64,8 +69,6 @@ pub(super) enum When {
     Early,
     /// It recorded until the stop and failed then.
     AtStop,
-    /// Its recorder went on, but from then on no frame was taken from its file.
-    Unread,
 }
 
 impl Live {
@@ -155,26 +158,15 @@ impl Live {
         let _ = self.guard.kill();
     }
 
-    /// The capture file misses frames, or may miss some, that the recorder's own file holds. It misses
-    /// none when the recorder gave up: every frame that such a file still got was read.
-    pub fn lost_frames(&self) -> bool {
-        let unread = self.failed.as_ref().is_some_and(|f| f.when == When::Unread);
-        unread || (self.ended_with_0() && self.end == Some(FileEnd::Cut))
-    }
-
-    /// Judges the end of the port, whose guard was given time to exit. An earlier failure stays; when it
-    /// was one of reading the file, what the recorder itself failed of is added to it.
+    /// Judges the end of the port, whose guard was given time to exit. An earlier failure stays.
     pub fn judge(&mut self) {
         self.exited();
-        let fault = recorder::fault(self.status, self.asked, &lock(&self.log).tail());
-        if let Some(earlier) = &mut self.failed {
-            if let Some(Fault { why, .. }) = fault.filter(|_| earlier.when == When::Unread) {
-                earlier.why = format!("{}; {why}", earlier.why);
-            }
+        if self.failed.is_some() {
             return;
         }
+        let fault = recorder::fault(self.status, self.asked, &lock(&self.log).tail());
         let when = match &fault {
-            Some(Fault { refused: true, .. }) if !self.started => When::Refused,
+            Some(Fault { refused: true, .. }) if self.started.is_none() => When::Refused,
             _ if self.asked => When::AtStop,
             _ => When::Early,
         };
@@ -187,6 +179,11 @@ impl Live {
             }),
             (None, _) => None,
         };
+    }
+
+    /// The frames counted; `None` when those are not all.
+    pub fn counted(&self) -> Option<u64> {
+        (!self.uncounted).then(|| self.frames.load(Ordering::Relaxed))
     }
 
     /// The frames that socket and card dropped; `None` when not known: only the totals of a

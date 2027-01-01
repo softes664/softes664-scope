@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! The capture analyzer of softes664-scope: the strict decoder of a capture, the rules and limits
-//! of a table, and the checks of a run.
+//! of a table, the checks of a run and the comparison of the captures of both networks.
 //!
 //! Its frames and tables are read by `scope_decode`, its only dependency. The crate reads no clock,
 //! environment or network, keeps its collections in input order and never ends abnormally on its
@@ -28,12 +28,16 @@
 
 pub mod checks;
 pub mod cli;
+pub mod compare;
+pub mod host;
 pub mod inputs;
 pub mod limits;
 pub mod out;
 pub mod pcapng;
+pub mod result;
 pub mod rules;
 pub mod run;
+pub mod sha256;
 pub mod word;
 
 #[cfg(test)]
@@ -43,6 +47,9 @@ pub mod word;
 )]
 #[path = "../tests/common/pcapng.rs"]
 mod agent_capture;
+#[cfg(test)]
+#[path = "../tests/common/result_form.rs"]
+mod form;
 
 /// Parts per billion in one.
 const PPB_IN_ONE: i64 = 1_000_000_000;

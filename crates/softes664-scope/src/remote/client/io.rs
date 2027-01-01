@@ -2,17 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // softes664-scope: capture and visualization tool of softes664
 //! Helpers of the session: the reader of the agent's events, the protocol errors for an unexpected
-//! answer and a bad file name, file names and the exclusive rename.
+//! answer and a bad file name, file names, new files and the exclusive rename.
 
-use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::SyncSender;
 
 use super::part_path;
 use super::session::{Error, Item};
-use crate::remote::proto::{self, Beside, Event, Network, Recorded, Totals, valid_file_name};
+use crate::remote::proto::{self, Event, Finished};
 
 /// Largest payload chunk handed from the reader thread.
 const CHUNK: usize = 1 << 16;
@@ -79,18 +78,18 @@ pub(super) fn unexpected(cmd: &str, ev: &Event) -> Error {
     Error::Protocol(format!("unexpected answer to `{cmd}`: {ev:?}"))
 }
 
-/// A file name from the agent must be a bare capture file name: it becomes a local path.
+/// The name of a capture from the agent must be a bare one: local paths begin with it.
 pub(super) fn bare(cmd: &str, name: &str) -> Result<(), Error> {
-    if valid_file_name(name) {
+    if proto::valid_capture(name) {
         Ok(())
     } else {
         Err(Error::Protocol(format!(
-            "`{cmd}` answered the file name {name:?}, not a bare capture file name"
+            "`{cmd}` answered the capture name {name:?}, not a bare name"
         )))
     }
 }
 
-/// A file name in `files` must be a bare one of a capture file or of a file beside one.
+/// A file name in `files` must be a bare one of a recording or a note.
 pub(super) fn bare_stored(cmd: &str, name: &str) -> Result<(), Error> {
     if proto::valid_stored_name(name) {
         Ok(())
@@ -101,66 +100,75 @@ pub(super) fn bare_stored(cmd: &str, name: &str) -> Result<(), Error> {
     }
 }
 
-/// The files beside a capture file, the pcaps of `totals` and the recordings of `recorded`, must have
-/// the bare names of their kind: each becomes a local path.
-pub(super) fn bare_beside(
-    cmd: &str,
-    totals: Option<&Totals>,
-    recorded: Option<&Recorded>,
-) -> Result<(), Error> {
-    let pcaps = totals.map_or(&[][..], |t| &t.pcap);
-    let recordings = recorded.map_or(&[][..], |r| &r.recording);
-    for (kind, what, files) in [
-        (Beside::Pcap, "pcap", pcaps),
-        (Beside::Recording, "recording", recordings),
-    ] {
-        if let Some(f) = files.iter().find(|f| !kind.is_name(&f.name)) {
-            return Err(Error::Protocol(format!(
-                "`{cmd}` answered the {what} name {:?}, not a bare {what} name",
+/// The capture of a result and its recordings must have bare names of their kind: each becomes a local
+/// path.
+pub(super) fn bare_result(cmd: &str, finished: &Finished) -> Result<(), Error> {
+    bare(cmd, &finished.capture)?;
+    let mut files = finished.recordings.iter();
+    files
+        .find(|f| !proto::valid_recording(&f.name))
+        .map_or(Ok(()), |f| {
+            Err(Error::Protocol(format!(
+                "`{cmd}` answered the recording name {:?}, not a bare recording name",
                 f.name
-            )));
-        }
+            )))
+        })
+}
+
+/// Something is at `path`, be it a link that leads nowhere.
+pub(super) fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// The error of the file or folder `path`.
+pub(super) fn failed(path: &Path, e: &io::Error) -> Error {
+    Error::Io(if e.kind() == io::ErrorKind::AlreadyExists {
+        format!("{}: exists", path.display())
+    } else {
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Makes the folder `dir`, and those above it, where there is none.
+pub(super) fn make_folder(dir: &Path) -> Result<(), Error> {
+    // an error that something exists speaks of a file in place of a folder: said in full
+    fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))
+}
+
+/// Makes the file `dest`, and its folder when there is none, through `<dest>.part`: `write` gets that
+/// file and its name for messages. The file has its name only when it is whole and synced; after an
+/// error nothing of it is left. Neither file may exist before: `<dest>.part` is created new, so two
+/// never write one, and a `dest` that appears meanwhile is not replaced.
+///
+/// # Errors
+/// That of `write`; `dest` or `<dest>.part` exists; [`Error::Io`].
+pub fn write_new<T>(
+    dest: &Path,
+    write: impl FnOnce(&mut File, &str) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if exists(dest) {
+        return Err(failed(dest, &io::ErrorKind::AlreadyExists.into()));
     }
-    Ok(())
-}
-
-/// `dir/<file>`, or `dir/<stem>-2.scope.pcapng` (`-3`, ...) when that exists: where a fetch of
-/// the host's `file` goes without overwriting an earlier local copy. With the files `beside` it the
-/// whole set must be free ([`taken`]).
-#[must_use]
-pub fn free_set(dir: &Path, file: &str, beside: &[(Beside, Network)]) -> PathBuf {
-    let stem = file.strip_suffix(proto::CAPTURE_SUFFIX).unwrap_or(file);
-    let mut dest = dir.join(file);
-    let mut n = 2;
-    while taken(&dest, beside).is_some() {
-        dest = dir.join(proto::numbered_name(stem, n));
-        n += 1;
+    if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+        make_folder(dir)?;
     }
-    dest
-}
-
-/// The first file of the set of `dest` that exists: `dest`, then each of the files `beside` it
-/// under every name it may get ([`Beside::suffixes`]), each also as its `.part`.
-#[must_use]
-pub fn taken(dest: &Path, beside: &[(Beside, Network)]) -> Option<PathBuf> {
-    let suffixes = beside.iter().flat_map(|&(kind, net)| kind.suffixes(net));
-    let set = std::iter::once(dest.to_path_buf()).chain(suffixes.map(|s| beside_dest(dest, &s)));
-    set.flat_map(|p| [part_path(&p), p])
-        .find(|p| p.symlink_metadata().is_ok())
-}
-
-/// Where the file whose name ends in `suffix` (one of [`Beside::suffixes`]) goes beside a capture
-/// fetched to `dest`: `<stem>-A.pcap`, the stem being the name of `dest` without `.scope.pcapng`
-/// (its whole name when it does not end so).
-#[must_use]
-pub fn beside_dest(dest: &Path, suffix: &str) -> PathBuf {
-    let name = dest.file_name().unwrap_or_default();
-    let stem = name
-        .to_str()
-        .and_then(|n| n.strip_suffix(proto::CAPTURE_SUFFIX));
-    let mut local = stem.map_or_else(|| name.to_owned(), OsString::from);
-    local.push(suffix);
-    dest.with_file_name(local)
+    let part = part_path(dest);
+    let shown = part.display().to_string();
+    let mut f = File::create_new(&part).map_err(|e| match failed(&part, &e) {
+        Error::Io(said) if e.kind() == io::ErrorKind::AlreadyExists => Error::Io(format!(
+            "{said} (another fetch writes it, or one left it: remove it)"
+        )),
+        e => e,
+    })?;
+    let written = write(&mut f, &shown).and_then(|written| {
+        f.sync_all().map_err(|e| failed(&part, &e))?;
+        rename_new(&part, dest).map_err(|e| failed(dest, &e))?;
+        Ok(written)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    written
 }
 
 /// Reads the agent's events from `from` into `tx`, a `data` event followed by its payload in

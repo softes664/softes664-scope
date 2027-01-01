@@ -255,6 +255,11 @@ fn interface_id(byte: u8) -> String {
     }
 }
 
+/// Where the IPv4 header of record `b` ends, its options included.
+fn ipv4_end(b: &[u8]) -> usize {
+    ETH_HDR + decode(b).ipv4.map_or(IP_HDR, |ip| ip.header_len)
+}
+
 /// Whether record `b` is a first fragment (offset 0), or holds no IPv4 header to say otherwise.
 fn first_fragment(b: &[u8]) -> bool {
     decode(b).ipv4.is_none_or(|ip| ip.frag_units == 0)
@@ -284,7 +289,7 @@ fn protocol(p: u8) -> String {
     }
 }
 
-/// IPv4 header fields (bytes 14..34). `vl` marks the P7 address structure.
+/// IPv4 header fields (from byte 14). `vl` marks the P7 address structure.
 fn ipv4_fields(b: &[u8], limit: usize, vl: bool) -> Vec<FieldSpan> {
     let mut f = Vec::new();
     let flags = u16_of(b, IP_FLAGS_FRAG);
@@ -328,27 +333,28 @@ fn ipv4_fields(b: &[u8], limit: usize, vl: bool) -> Vec<FieldSpan> {
         address(&dst, vl)
     };
     push(&mut f, limit, "Destination address", IP_DST, dst);
+    let options = IP_DST.end..ipv4_end(b);
+    let len = format!("{} B", options.len());
+    push(&mut f, limit, "Options", options, len);
     f
 }
 
-/// UDP header fields (bytes 34..42).
+/// UDP header fields, the 8 bytes after the IPv4 header.
 fn udp_fields(b: &[u8], limit: usize) -> Vec<FieldSpan> {
+    // the ranges are those behind an IPv4 header without options
+    let options = ipv4_end(b) - UDP_SRC.start;
+    let at = |field: Range<usize>| field.start + options..field.end + options;
     let mut f = Vec::new();
-    let src = u16_of(b, UDP_SRC).to_string();
-    push(&mut f, limit, "Source port", UDP_SRC, src);
-    let dst = u16_of(b, UDP_DST).to_string();
-    push(&mut f, limit, "Destination port", UDP_DST, dst);
-    let len = u16_of(b, UDP_LENGTH).to_string();
-    push(&mut f, limit, "Length", UDP_LENGTH, len);
-    let sum = u16_of(b, UDP_CHECKSUM);
+    let src = u16_of(b, at(UDP_SRC)).to_string();
+    push(&mut f, limit, "Source port", at(UDP_SRC), src);
+    let dst = u16_of(b, at(UDP_DST)).to_string();
+    push(&mut f, limit, "Destination port", at(UDP_DST), dst);
+    let len = u16_of(b, at(UDP_LENGTH)).to_string();
+    push(&mut f, limit, "Length", at(UDP_LENGTH), len);
+    let sum = u16_of(b, at(UDP_CHECKSUM));
     let note = if sum == 0 { " (not used)" } else { "" };
-    push(
-        &mut f,
-        limit,
-        "Checksum",
-        UDP_CHECKSUM,
-        format!("0x{sum:04x}{note}"),
-    );
+    let sum = format!("0x{sum:04x}{note}");
+    push(&mut f, limit, "Checksum", at(UDP_CHECKSUM), sum);
     f
 }
 
@@ -365,21 +371,18 @@ fn vl_groups(b: &[u8], groups: &mut Vec<Group>) {
         push_group(groups, "UDP", Tint::Udp, udp_fields(b, limit));
     }
     // the payload starts after the UDP header of the first fragment, else after the IPv4 header
-    let start = if first {
-        ETH_HDR + IP_HDR + UDP_HDR
-    } else {
-        ETH_HDR + IP_HDR
-    };
+    let start = ipv4_end(b) + if first { UDP_HDR } else { 0 };
     // the IPv4 total length counts from byte 14; the padding follows it up to the SN
     let end = (ETH_HDR + usize::from(u16_of(b, IP_TOTAL_LEN))).max(start);
     let mut pay = Vec::new();
     let shown = end.min(limit).saturating_sub(start);
-    let value = if end > limit {
-        format!("{shown} B, truncated ({} B missing)", end - limit)
-    } else {
-        format!("{shown} B")
-    };
-    push(&mut pay, limit, "UDP payload", start..end, value);
+    push(
+        &mut pay,
+        limit,
+        "UDP payload",
+        start..end,
+        format!("{shown} B"),
+    );
     push(
         &mut pay,
         limit,
@@ -478,14 +481,16 @@ fn arp_fields(b: &[u8], limit: usize) -> Vec<FieldSpan> {
     f
 }
 
-/// TFTP opcode (bytes 42..44) and, for a request, its file name (NUL-terminated). A record
+/// TFTP opcode, after the UDP header, and, for a request, its file name (NUL-terminated). A record
 /// that ends before the opcode has none: its bytes are `Data`.
 fn tftp_fields(b: &[u8], limit: usize) -> Vec<FieldSpan> {
     let mut f = Vec::new();
-    if limit < 44 {
+    let opcode = ipv4_end(b) + UDP_HDR;
+    let start = opcode + 2;
+    if limit < start {
         return f;
     }
-    let op = u16_of(b, 42..44);
+    let op = u16_of(b, opcode..start);
     let name = match op {
         1 => "RRQ".to_string(),
         2 => "WRQ".to_string(),
@@ -495,9 +500,9 @@ fn tftp_fields(b: &[u8], limit: usize) -> Vec<FieldSpan> {
         6 => "OACK".to_string(),
         other => other.to_string(),
     };
-    push(&mut f, limit, "Opcode", 42..44, format!("{op} {name}"));
+    let value = format!("{op} {name}");
+    push(&mut f, limit, "Opcode", opcode..start, value);
     if op == TFTP_RRQ || op == TFTP_WRQ {
-        let start = 44;
         let (text_end, field_end) = match b[start..limit].iter().position(|&c| c == 0) {
             Some(p) => (start + p, start + p + 1),
             None => (limit, limit),
